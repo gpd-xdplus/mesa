@@ -375,6 +375,8 @@ read_variable(read_ctx *ctx)
 
    if (flags.u.data_encoding == var_encode_full) {
       blob_copy_bytes(ctx->blob, (uint8_t *)&var->data, sizeof(var->data));
+      /* The writer's pointer means nothing here. */
+      var->data.node_name_slot = 0;
       ctx->last_var_data = var->data;
    } else { /* var_encode_location_diff */
       union packed_var_data_diff diff;

@@ -902,7 +902,8 @@ typedef struct nir_variable {
       };
 
       /** Name of the node this payload will be enqueued to. */
-      const char *node_name;
+      /* Fixed 8-byte slot: serialized blobs cross 32/64-bit. */
+      union { const char *node_name; uint64_t node_name_slot; };
    } data;
 
    /**

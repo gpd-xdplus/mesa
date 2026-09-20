@@ -44,10 +44,12 @@ enum shader_info_hash_type {
 };
 
 typedef struct shader_info {
-   const char *name;
+   /* Fixed 8-byte slot: serialized blobs cross 32/64-bit. */
+   union { const char *name; uint64_t name_slot; };
 
    /* Descriptive name provided by the client; may be NULL */
-   const char *label;
+   /* Fixed 8-byte slot: serialized blobs cross 32/64-bit. */
+   union { const char *label; uint64_t label_slot; };
 
    /* Shader is internal, and should be ignored by things like NIR_DEBUG=print */
    bool internal;
@@ -56,7 +58,8 @@ typedef struct shader_info {
    blake3_hash source_blake3;
 
    /* Human-readable description of specialization constants passed to shader. */
-   const char *spec;
+   /* Fixed 8-byte slot: serialized blobs cross 32/64-bit. */
+   union { const char *spec; uint64_t spec_slot; };
 
    /** The shader stage, such as MESA_SHADER_VERTEX. */
    mesa_shader_stage stage:8;
