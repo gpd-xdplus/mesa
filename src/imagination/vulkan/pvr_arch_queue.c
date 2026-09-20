@@ -30,6 +30,7 @@
  */
 
 #include "pvr_queue.h"
+#include "util/os_misc.h"
 
 #include <assert.h>
 #include <stdbool.h>
@@ -73,6 +74,88 @@ pvr_winsys_from_vk_queue_priority(const VkQueueGlobalPriority priority)
    default:
       UNREACHABLE("Invalid queue global priority.");
    }
+}
+
+/* Wait for the submit that is submit_depth back, then drop it. */
+static VkResult pvr_queue_throttle(struct pvr_queue *queue)
+{
+   struct vk_sync *oldest = queue->submit_done_sync[0];
+   VkResult result;
+
+   if (!oldest)
+      return VK_SUCCESS;
+
+   result = vk_sync_wait(&queue->device->vk,
+                         oldest,
+                         0,
+                         VK_SYNC_WAIT_COMPLETE,
+                         UINT64_MAX);
+   if (result != VK_SUCCESS)
+      return vk_error(queue, result);
+
+   vk_sync_destroy(&queue->device->vk, oldest);
+   memmove(&queue->submit_done_sync[0],
+           &queue->submit_done_sync[1],
+           sizeof(queue->submit_done_sync[0]) * (queue->submit_depth - 1));
+   queue->submit_done_sync[queue->submit_depth - 1] = NULL;
+
+   return VK_SUCCESS;
+}
+
+/* Record a sync that signals once every job submitted so far is done. */
+static VkResult pvr_queue_record_submit_done(struct pvr_queue *queue)
+{
+   struct vk_sync_wait waits[PVR_JOB_TYPE_MAX];
+   struct pvr_device *device = queue->device;
+   struct vk_sync_signal signal;
+   uint32_t wait_count = 0;
+   struct vk_sync *done;
+   VkResult result;
+   uint32_t slot;
+
+   for (slot = 0; slot < queue->submit_depth; slot++) {
+      if (!queue->submit_done_sync[slot])
+         break;
+   }
+   assert(slot < queue->submit_depth);
+
+   for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
+      if (!queue->last_job_signal_sync[i])
+         continue;
+
+      waits[wait_count++] = (struct vk_sync_wait){
+         .sync = queue->last_job_signal_sync[i],
+         .stage_mask = ~(VkPipelineStageFlags2)0,
+         .wait_value = 0,
+      };
+   }
+
+   result = vk_sync_create(&device->vk,
+                           &device->pdevice->ws->syncobj_type,
+                           0U,
+                           0UL,
+                           &done);
+   if (result != VK_SUCCESS)
+      return result;
+
+   signal = (struct vk_sync_signal){
+      .sync = done,
+      .stage_mask = ~(VkPipelineStageFlags2)0,
+      .signal_value = 0,
+   };
+
+   result = device->ws->ops->null_job_submit(device->ws,
+                                             waits,
+                                             wait_count,
+                                             &signal);
+   if (result != VK_SUCCESS) {
+      vk_sync_destroy(&device->vk, done);
+      return result;
+   }
+
+   queue->submit_done_sync[slot] = done;
+
+   return VK_SUCCESS;
 }
 
 static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
@@ -213,6 +296,11 @@ err_queues_finish:
 
 static void pvr_queue_finish(struct pvr_queue *queue)
 {
+   for (uint32_t i = 0; i < ARRAY_SIZE(queue->submit_done_sync); i++) {
+      if (queue->submit_done_sync[i])
+         vk_sync_destroy(&queue->device->vk, queue->submit_done_sync[i]);
+   }
+
    for (uint32_t i = 0; i < ARRAY_SIZE(queue->next_job_wait_sync); i++) {
       if (queue->next_job_wait_sync[i])
          vk_sync_destroy(&queue->device->vk, queue->next_job_wait_sync[i]);
@@ -1009,11 +1097,12 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
    struct pvr_device *device = queue->device;
    VkResult result;
 
-   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count);
+   STACK_ARRAY(struct vk_sync_wait, stage_waits, wait_count + 1);
    if (!stage_waits)
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
+      struct vk_sync *prev_wait_sync = queue->next_job_wait_sync[i];
       struct vk_sync_signal next_job_wait_signal_sync;
       uint32_t stage_wait_count = 0;
 
@@ -1032,6 +1121,15 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
 
       if (!stage_wait_count)
          continue;
+
+      /* A wait no job consumed yet still has to hold. */
+      if (prev_wait_sync) {
+         stage_waits[stage_wait_count++] = (struct vk_sync_wait){
+            .sync = prev_wait_sync,
+            .stage_mask = ~(VkPipelineStageFlags2)0,
+            .wait_value = 0,
+         };
+      }
 
       result = vk_sync_create(&device->vk,
                               &device->pdevice->ws->syncobj_type,
@@ -1053,6 +1151,9 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
                                                 &next_job_wait_signal_sync);
       if (result != VK_SUCCESS)
          goto err_free_waits;
+
+      if (prev_wait_sync)
+         vk_sync_destroy(&device->vk, prev_wait_sync);
    }
 
    STACK_ARRAY_FINISH(stage_waits);
@@ -1072,9 +1173,21 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
    struct pvr_device *device = driver_queue->device;
    VkResult result;
 
-   result = pvr_clear_last_submits_syncs(driver_queue);
-   if (result != VK_SUCCESS)
-      return result;
+   /* The syncs left by the previous submit stay as dependencies of this
+    * one's jobs; waiting for them here stalls the CPU on the GPU per submit.
+    */
+   if (device->cache_disable & 32) {
+      result = pvr_clear_last_submits_syncs(driver_queue);
+      if (result != VK_SUCCESS)
+         return result;
+   } else if (driver_queue->submit_depth) {
+      /* Full: every slot holds a submit that may still be running. */
+      if (driver_queue->submit_done_sync[driver_queue->submit_depth - 1]) {
+         result = pvr_queue_throttle(driver_queue);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+   }
 
    if (submit->wait_count) {
       result = pvr_process_queue_waits(driver_queue,
@@ -1103,6 +1216,9 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
                                       submit->signal_count);
    if (result != VK_SUCCESS)
       return result;
+
+   if (!(device->cache_disable & 32) && driver_queue->submit_depth)
+      return pvr_queue_record_submit_done(driver_queue);
 
    return VK_SUCCESS;
 }
