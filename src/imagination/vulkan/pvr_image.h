@@ -64,6 +64,11 @@ struct pvr_image {
    VkDeviceSize alignment;
    VkDeviceSize total_size;
 
+   /* Where an imported plane starts inside its dma-buf; chroma planes of a
+    * YUV buffer share one and are imported as images of their own.
+    */
+   VkDeviceSize import_offset;
+
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
 };

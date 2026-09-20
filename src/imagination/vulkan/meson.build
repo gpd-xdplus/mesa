@@ -161,6 +161,7 @@ foreach arch : ['rogue']
       inc_src,
     ],
     dependencies : [
+      dep_libdrm.partial_dependency(compile_args : true, includes : true),
       dep_valgrind,
       idep_nir_headers,
       idep_pco_uscgen_programs_headers,
