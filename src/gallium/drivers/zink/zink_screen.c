@@ -3895,6 +3895,13 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    }
 
    memset(&screen->heap_map, UINT8_MAX, sizeof(screen->heap_map));
+   screen->no_cached_mem = true;
+   for (unsigned j = 0; j < screen->info.mem_props.memoryTypeCount; j++) {
+      if (screen->info.mem_props.memoryTypes[j].propertyFlags &
+          VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+         screen->no_cached_mem = false;
+   }
+
    for (enum zink_heap i = 0; i < ZINK_HEAP_MAX; i++) {
       for (unsigned j = 0; j < screen->info.mem_props.memoryTypeCount; j++) {
          VkMemoryPropertyFlags domains = vk_domain_from_heap(i);

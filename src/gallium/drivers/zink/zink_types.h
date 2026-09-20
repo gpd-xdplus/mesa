@@ -1648,6 +1648,8 @@ struct zink_screen {
    bool have_full_ds3;
    bool have_X8_D24_UNORM_PACK32;
    bool have_D24_UNORM_S8_UINT;
+   /* No memory type is HOST_CACHED: reads cannot be steered to one. */
+   bool no_cached_mem;
    bool have_D32_SFLOAT_S8_UINT;
    bool have_dynamic_state_vertex_input_binding_stride;
    bool need_decompose_attrs;
