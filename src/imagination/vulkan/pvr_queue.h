@@ -26,6 +26,8 @@ struct pvr_render_ctx;
 struct pvr_compute_ctx;
 struct pvr_transfer_ctx;
 
+#define PVR_QUEUE_MAX_SUBMIT_DEPTH 4
+
 struct pvr_queue {
    struct vk_queue vk;
 
@@ -38,6 +40,12 @@ struct pvr_queue {
 
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
+
+   /* Completion of the most recent submits, oldest first. A submit waits
+    * for the oldest, which bounds how far the CPU runs ahead of the GPU.
+    */
+   struct vk_sync *submit_done_sync[PVR_QUEUE_MAX_SUBMIT_DEPTH];
+   uint32_t submit_depth;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
