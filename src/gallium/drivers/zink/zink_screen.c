@@ -902,7 +902,8 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->max_render_targets = screen->info.props.limits.maxColorAttachments;
 
-   caps->occlusion_query = screen->info.feats.features.occlusionQueryPrecise;
+   /* Boolean queries never ask for precise; only GL sample counts would be off. */
+   caps->occlusion_query = true;
 
    caps->programmable_sample_locations =
       screen->info.have_EXT_sample_locations &&
