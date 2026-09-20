@@ -135,6 +135,40 @@ close_in_fence_fd(struct dri2_egl_surface *dri2_surf)
    dri2_surf->in_fence_fd = -1;
 }
 
+/* Window buffers cycle through a few slots, so their imports are kept per
+ * slot; the slot holds a buffer reference so the pointer cannot be recycled.
+ */
+static void
+droid_slot_set_buffer(struct dri2_egl_surface *dri2_surf, int i,
+                      struct ANativeWindowBuffer *buffer)
+{
+   if (dri2_surf->color_buffers[i].image) {
+      if (dri2_surf->dri_image_back == dri2_surf->color_buffers[i].image)
+         dri2_surf->dri_image_back = NULL;
+      dri2_destroy_image(dri2_surf->color_buffers[i].image);
+      dri2_surf->color_buffers[i].image = NULL;
+   }
+   if (dri2_surf->color_buffers[i].buffer)
+      dri2_surf->color_buffers[i].buffer->common.decRef(
+         &dri2_surf->color_buffers[i].buffer->common);
+   if (buffer)
+      buffer->common.incRef(&buffer->common);
+   dri2_surf->color_buffers[i].buffer = buffer;
+}
+
+static void
+droid_release_back_image(struct dri2_egl_surface *dri2_surf)
+{
+   if (!dri2_surf->dri_image_back)
+      return;
+   bool cached = false;
+   for (int i = 0; i < dri2_surf->color_buffers_count; i++)
+      cached |= dri2_surf->color_buffers[i].image == dri2_surf->dri_image_back;
+   if (!cached)
+      dri2_destroy_image(dri2_surf->dri_image_back);
+   dri2_surf->dri_image_back = NULL;
+}
+
 static EGLBoolean
 droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
 {
@@ -156,7 +190,7 @@ droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
    EGLBoolean updated = EGL_FALSE;
    for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
       if (!dri2_surf->color_buffers[i].buffer) {
-         dri2_surf->color_buffers[i].buffer = dri2_surf->buffer;
+         droid_slot_set_buffer(dri2_surf, i, dri2_surf->buffer);
       }
       if (dri2_surf->color_buffers[i].buffer == dri2_surf->buffer) {
          dri2_surf->back = &dri2_surf->color_buffers[i];
@@ -170,10 +204,10 @@ droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
        * the color_buffers
        */
       for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
-         dri2_surf->color_buffers[i].buffer = NULL;
+         droid_slot_set_buffer(dri2_surf, i, NULL);
          dri2_surf->color_buffers[i].age = 0;
       }
-      dri2_surf->color_buffers[0].buffer = dri2_surf->buffer;
+      droid_slot_set_buffer(dri2_surf, 0, dri2_surf->buffer);
       dri2_surf->back = &dri2_surf->color_buffers[0];
    }
 
@@ -201,10 +235,7 @@ droid_window_enqueue_buffer(struct _egl_display *disp,
    dri2_surf->buffer = NULL;
    dri2_surf->back = NULL;
 
-   if (dri2_surf->dri_image_back) {
-      dri2_destroy_image(dri2_surf->dri_image_back);
-      dri2_surf->dri_image_back = NULL;
-   }
+   droid_release_back_image(dri2_surf);
 
    return EGL_TRUE;
 }
@@ -402,9 +433,10 @@ droid_destroy_surface(struct _egl_display *disp, struct _egl_surface *surf)
    if (dri2_surf->dri_image_back) {
       _eglLog(_EGL_DEBUG, "%s : %d : destroy dri_image_back", __func__,
               __LINE__);
-      dri2_destroy_image(dri2_surf->dri_image_back);
-      dri2_surf->dri_image_back = NULL;
+      droid_release_back_image(dri2_surf);
    }
+   for (int i = 0; i < dri2_surf->color_buffers_count; i++)
+      droid_slot_set_buffer(dri2_surf, i, NULL);
 
    if (dri2_surf->dri_image_front) {
       _eglLog(_EGL_DEBUG, "%s : %d : destroy dri_image_front", __func__,
@@ -507,8 +539,14 @@ get_back_bo(struct dri2_egl_surface *dri2_surf)
          return -1;
       }
 
-      dri2_surf->dri_image_back =
-         droid_create_image_from_native_buffer(disp, dri2_surf->buffer, NULL);
+      if (dri2_surf->back && dri2_surf->back->image) {
+         dri2_surf->dri_image_back = dri2_surf->back->image;
+      } else {
+         dri2_surf->dri_image_back =
+            droid_create_image_from_native_buffer(disp, dri2_surf->buffer, NULL);
+         if (dri2_surf->back)
+            dri2_surf->back->image = dri2_surf->dri_image_back;
+      }
       if (!dri2_surf->dri_image_back) {
          _eglLog(_EGL_WARNING, "failed to create DRI image from FD");
          return -1;
@@ -933,10 +971,7 @@ droid_display_shared_buffer(struct dri_drawable *driDrawable, int fence_fd,
       dri2_surf->buffer = NULL;
       dri2_surf->back = NULL;
 
-      if (dri2_surf->dri_image_back) {
-         dri2_destroy_image(dri2_surf->dri_image_back);
-         dri2_surf->dri_image_back = NULL;
-      }
+      droid_release_back_image(dri2_surf);
 
       dri_invalidate_drawable(dri2_surf->dri_drawable);
       return;
