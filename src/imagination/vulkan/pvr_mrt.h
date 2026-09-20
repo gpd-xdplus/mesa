@@ -104,6 +104,9 @@ struct usc_mrt_setup {
 struct pvr_load_op {
    bool is_hw_object;
 
+   /* Programs are owned by the device's load-op cache. */
+   bool programs_cached;
+
    struct pvr_suballoc_bo *usc_frag_prog_bo;
    uint32_t const_shareds_count;
    uint32_t shareds_count;
@@ -154,6 +157,11 @@ struct pvr_load_op_state {
     */
    struct pvr_load_op *load_ops;
 };
+
+#ifdef PVR_PER_ARCH
+void PVR_PER_ARCH(load_op_cache_finish)(struct pvr_device *device);
+#   define pvr_arch_load_op_cache_finish PVR_PER_ARCH(load_op_cache_finish)
+#endif
 
 #define CHECK_MASK_SIZE(_struct_type, _field_name, _nr_bits)               \
    static_assert(sizeof(((struct _struct_type *)NULL)->_field_name) * 8 >= \

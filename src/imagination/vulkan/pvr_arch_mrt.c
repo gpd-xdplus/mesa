@@ -22,6 +22,7 @@
 #include "pdsc/programs/pdsc_kick_usc.h"
 
 #include "hwdef/rogue_hw_utils.h"
+#include "util/hash_table.h"
 #include "util/macros.h"
 #include "vulkan/vulkan_core.h"
 #include "vulkan/runtime/vk_graphics_state.h"
@@ -300,6 +301,167 @@ pvr_rendering_info_needs_load(const struct pvr_dynamic_render_info *dr_info)
    return false;
 }
 
+/* Everything pvr_uscgen_loadop() reads, with no padding left unset. */
+struct pvr_load_op_key {
+   uint16_t rt_clear_mask;
+   uint16_t rt_load_mask;
+   uint16_t rt_2d_view_3d_mask;
+   uint16_t unresolved_msaa_mask;
+   int32_t depth_clear_to_reg;
+   uint32_t num_render_targets;
+   uint32_t dest_vk_format[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
+   struct {
+      uint32_t type;
+      uint32_t intermediate_size;
+      uint32_t loc[2];
+   } resources[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS + 1];
+};
+
+struct pvr_load_op_cache_entry {
+   struct pvr_load_op_key key;
+   struct pvr_suballoc_bo *usc_frag_prog_bo;
+   struct pvr_pds_upload pds_frag_prog;
+   struct pvr_pds_upload pds_tex_state_prog;
+   uint32_t temps_count;
+   /* Written into the load op by the generator as well. */
+   uint32_t const_shareds_count;
+   uint32_t shareds_count;
+   uint32_t num_tile_buffers;
+};
+
+static uint32_t pvr_load_op_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct pvr_load_op_key));
+}
+
+static bool pvr_load_op_key_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, sizeof(struct pvr_load_op_key));
+}
+
+static bool pvr_load_op_key_init(const struct pvr_load_op *load_op,
+                                 struct pvr_load_op_key *key)
+{
+   const struct usc_mrt_setup *setup = load_op->clears_loads_state.mrt_setup;
+
+   if (setup->num_render_targets > ARRAY_SIZE(key->resources))
+      return false;
+
+   memset(key, 0, sizeof(*key));
+   key->rt_clear_mask = load_op->clears_loads_state.rt_clear_mask;
+   key->rt_load_mask = load_op->clears_loads_state.rt_load_mask;
+   key->rt_2d_view_3d_mask = load_op->clears_loads_state.rt_2d_view_3d_mask;
+   key->unresolved_msaa_mask =
+      load_op->clears_loads_state.unresolved_msaa_mask;
+   key->depth_clear_to_reg = load_op->clears_loads_state.depth_clear_to_reg;
+   key->num_render_targets = setup->num_render_targets;
+
+   u_foreach_bit (rt_idx, key->rt_clear_mask | key->rt_load_mask)
+      key->dest_vk_format[rt_idx] =
+         load_op->clears_loads_state.dest_vk_format[rt_idx];
+
+   for (uint32_t i = 0; i < setup->num_render_targets; i++) {
+      const struct usc_mrt_resource *resource = &setup->mrt_resources[i];
+
+      key->resources[i].type = resource->type;
+      key->resources[i].intermediate_size = resource->intermediate_size;
+      if (resource->type == USC_MRT_RESOURCE_TYPE_OUTPUT_REG) {
+         key->resources[i].loc[0] = resource->reg.output_reg;
+         key->resources[i].loc[1] = resource->reg.offset;
+      } else {
+         key->resources[i].loc[0] = resource->mem.tile_buffer;
+         key->resources[i].loc[1] = resource->mem.offset_dw;
+      }
+   }
+
+   return true;
+}
+
+static VkResult pvr_load_op_shader_get(struct pvr_device *device,
+                                       const VkAllocationCallbacks *alloc,
+                                       struct pvr_load_op *load_op)
+{
+   struct pvr_load_op_cache_entry *entry;
+   struct pvr_load_op_key key;
+   struct hash_entry *he;
+   VkResult result;
+
+   if ((device->cache_disable & 2) || !pvr_load_op_key_init(load_op, &key))
+      return pvr_arch_load_op_shader_generate(device, alloc, load_op);
+
+   simple_mtx_lock(&device->load_op_cache_mtx);
+
+   if (!device->load_op_cache) {
+      device->load_op_cache = _mesa_hash_table_create(NULL,
+                                                      pvr_load_op_key_hash,
+                                                      pvr_load_op_key_equal);
+   }
+
+   he = device->load_op_cache
+           ? _mesa_hash_table_search(device->load_op_cache, &key)
+           : NULL;
+   if (he) {
+      entry = he->data;
+      result = VK_SUCCESS;
+      goto out_use_entry;
+   }
+
+   /* Generated with the device allocator: the entry outlives this render. */
+   result = pvr_arch_load_op_shader_generate(device, NULL, load_op);
+   if (result != VK_SUCCESS || !device->load_op_cache)
+      goto out_unlock;
+
+   entry = vk_zalloc(&device->vk.alloc,
+                     sizeof(*entry),
+                     8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!entry)
+      goto out_unlock;
+
+   entry->key = key;
+   entry->usc_frag_prog_bo = load_op->usc_frag_prog_bo;
+   entry->pds_frag_prog = load_op->pds_frag_prog;
+   entry->pds_tex_state_prog = load_op->pds_tex_state_prog;
+   entry->temps_count = load_op->temps_count;
+   entry->const_shareds_count = load_op->const_shareds_count;
+   entry->shareds_count = load_op->shareds_count;
+   entry->num_tile_buffers = load_op->num_tile_buffers;
+   _mesa_hash_table_insert(device->load_op_cache, &entry->key, entry);
+
+out_use_entry:
+   load_op->usc_frag_prog_bo = entry->usc_frag_prog_bo;
+   load_op->pds_frag_prog = entry->pds_frag_prog;
+   load_op->pds_tex_state_prog = entry->pds_tex_state_prog;
+   load_op->temps_count = entry->temps_count;
+   load_op->const_shareds_count = entry->const_shareds_count;
+   load_op->shareds_count = entry->shareds_count;
+   load_op->num_tile_buffers = entry->num_tile_buffers;
+   load_op->programs_cached = true;
+
+out_unlock:
+   simple_mtx_unlock(&device->load_op_cache_mtx);
+
+   return result;
+}
+
+void PVR_PER_ARCH(load_op_cache_finish)(struct pvr_device *device)
+{
+   if (device->load_op_cache) {
+      hash_table_foreach (device->load_op_cache, he) {
+         struct pvr_load_op_cache_entry *entry = he->data;
+
+         pvr_bo_suballoc_free(entry->pds_tex_state_prog.pvr_bo);
+         pvr_bo_suballoc_free(entry->pds_frag_prog.pvr_bo);
+         pvr_bo_suballoc_free(entry->usc_frag_prog_bo);
+         vk_free(&device->vk.alloc, entry);
+      }
+
+      _mesa_hash_table_destroy(device->load_op_cache, NULL);
+   }
+
+   simple_mtx_destroy(&device->load_op_cache_mtx);
+}
+
 static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
                                      const VkAllocationCallbacks *alloc,
                                      const struct pvr_render_pass_info *rp_info,
@@ -354,7 +516,7 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
 
    load_op->clears_loads_state.mrt_setup = &dr_info->hw_render.init_setup;
 
-   result = pvr_arch_load_op_shader_generate(device, alloc, load_op);
+   result = pvr_load_op_shader_get(device, alloc, load_op);
    if (result != VK_SUCCESS) {
       vk_free2(&device->vk.alloc, alloc, load_op);
       return result;
@@ -371,6 +533,9 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
 
 static void pvr_load_op_fini(struct pvr_load_op *load_op)
 {
+   if (load_op->programs_cached)
+      return;
+
    pvr_bo_suballoc_free(load_op->pds_tex_state_prog.pvr_bo);
    pvr_bo_suballoc_free(load_op->pds_frag_prog.pvr_bo);
    pvr_bo_suballoc_free(load_op->usc_frag_prog_bo);
