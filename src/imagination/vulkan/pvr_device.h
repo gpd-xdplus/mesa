@@ -50,6 +50,8 @@ struct pvr_compute_query_shader {
    uint32_t primary_num_temps;
 };
 
+#define PVR_RT_DATASET_POOL_SIZE 8
+
 struct pvr_device {
    struct vk_device vk;
    struct pvr_instance *instance;
@@ -206,6 +208,34 @@ struct pvr_device {
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
+   /* Idle RT datasets kept for reuse; dynamic rendering would otherwise
+    * rebuild them for every render.
+    */
+   /* Load-op shaders by shape; dynamic rendering would otherwise compile
+    * one for every render.
+    */
+   simple_mtx_t load_op_cache_mtx;
+   struct hash_table *load_op_cache;
+
+   /* End-of-tile programs by content, for the same reason. */
+   simple_mtx_t eot_cache_mtx;
+   struct hash_table *eot_cache;
+
+   /* PVR_CACHE_DISABLE bits: 1 RT dataset pool, 2 load-op, 4 EOT,
+    * 8 check every EOT hit against a fresh compile, 16 BO cache,
+    * 32 wait for the previous submit inside each submit (the old way).
+    */
+   uint32_t cache_disable;
+
+   /* Freed CPU-mapped BOs, kept with their mappings; command buffers
+    * would otherwise create and map a fresh set for every frame.
+    */
+   simple_mtx_t bo_cache_mtx;
+   struct list_head bo_cache;
+   uint64_t bo_cache_size;
+
+   simple_mtx_t rt_pool_mtx;
+   struct pvr_rt_dataset *rt_pool[PVR_RT_DATASET_POOL_SIZE];
 };
 
 struct pvr_device_memory {

@@ -65,6 +65,8 @@ struct pvr_spm_eot_state {
                          [ROGUE_NUM_PBESTATE_REG_WORDS];
 
    struct pvr_suballoc_bo *usc_eot_program;
+   /* The program is owned by the device's EOT cache. */
+   bool usc_eot_program_cached;
 
    /* TODO: Make this struct pvr_pds_upload? */
    /* This is only the data section upload. The code was uploaded at device
@@ -147,5 +149,20 @@ VkResult PVR_PER_ARCH(spm_init_bgobj_state)(
 #   define pvr_arch_spm_init_bgobj_state PVR_PER_ARCH(spm_init_bgobj_state)
 
 #endif /* PVR_PER_ARCH */
+
+#ifdef PVR_PER_ARCH
+struct pvr_eot_props;
+
+VkResult PVR_PER_ARCH(eot_program_get)(struct pvr_device *device,
+                                       struct pvr_eot_props *props,
+                                       uint32_t alignment,
+                                       struct pvr_suballoc_bo **bo_out,
+                                       uint32_t *temps_out,
+                                       bool *cached_out);
+#   define pvr_arch_eot_program_get PVR_PER_ARCH(eot_program_get)
+
+void PVR_PER_ARCH(eot_cache_finish)(struct pvr_device *device);
+#   define pvr_arch_eot_cache_finish PVR_PER_ARCH(eot_cache_finish)
+#endif
 
 #endif /* PVR_SPM_H */

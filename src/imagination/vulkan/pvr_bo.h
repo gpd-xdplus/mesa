@@ -57,7 +57,15 @@ struct pvr_bo {
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
+
+   /* Allocation parameters, which key the device's BO cache. */
+   struct pvr_winsys_heap *heap;
+   uint64_t size;
+   uint64_t alignment;
+   uint64_t flags;
 };
+
+void pvr_bo_cache_finish(struct pvr_device *device);
 
 struct pvr_suballocator {
    /* Pointer to the pvr_device this allocator is associated with */
