@@ -37,6 +37,7 @@
 #include "pvr_macros.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
+#include "vk_android.h"
 
 #define VK_VENDOR_ID_IMAGINATION 0x1010
 
@@ -241,6 +242,10 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_transform_feedback = true,
       .EXT_vertex_attribute_divisor = true,
       .EXT_zero_initialize_device_memory = true,
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      /* The Android loader turns this into VK_KHR_swapchain. */
+      .ANDROID_native_buffer = vk_android_get_ugralloc() != NULL,
+#endif
 #ifdef PVR_USE_WSI_PLATFORM
       .GOOGLE_display_timing =
          wsi_instance_supports_google_display_timing(&instance->vk,

@@ -43,8 +43,8 @@
 #include "vk_instance.h"
 #include "wsi_common.h"
 
-static PFN_vkVoidFunction pvr_wsi_proc_addr(VkPhysicalDevice physicalDevice,
-                                            const char *pName)
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+pvr_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
 {
    VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
 

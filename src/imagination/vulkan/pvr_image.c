@@ -46,6 +46,11 @@
 #include "vk_util.h"
 #include "wsi_common.h"
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+#   include "vk_android.h"
+#   include "vulkan/vk_android_native_buffer.h"
+#endif
+
 static void pvr_image_init_memlayout(struct pvr_image *image)
 {
    switch (image->vk.tiling) {
@@ -108,6 +113,8 @@ static void pvr_image_plane_init_physical_extent(
               vk_format_get_blocksize(image->vk.format);
             plane->physical_extent.width =
               explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
+            if (i == 0)
+               image->import_offset = explicit_mod->pPlaneLayouts[0].offset;
          }
       }
    }
@@ -241,9 +248,6 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
              explicit_mod->drmFormatModifierPlaneCount == 1);
       *modifier = explicit_mod->drmFormatModifier;
 
-      if (explicit_mod->pPlaneLayouts[0].offset != 0)
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
-
       if (explicit_mod->pPlaneLayouts[0].rowPitch %
           (bpp * pbe_stride_align) != 0) {
          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
@@ -258,6 +262,136 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
    return VK_SUCCESS;
 }
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+/* pCreateInfo must chain the VkNativeBufferANDROID to take the layout from. */
+static VkResult pvr_image_init_anb(struct pvr_device *device,
+                                   const VkImageCreateInfo *pCreateInfo,
+                                   struct pvr_image *image)
+{
+   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
+   VkImageCreateInfo create_info = *pCreateInfo;
+   VkSubresourceLayout layout;
+   uint64_t modifier;
+   VkResult result;
+
+   result = vk_android_get_anb_layout(pCreateInfo, &mod_info, &layout, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Some gralloc versions report linear buffers with no modifier at all. */
+   if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID)
+      mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+
+   if (mod_info.drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
+       mod_info.drmFormatModifierPlaneCount != 1) {
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
+
+   mod_info.pNext = pCreateInfo->pNext;
+   create_info.pNext = &mod_info;
+   create_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+
+   /* pvr_image_init() only asserts on the layout, so reject it here. */
+   result = pvr_pick_modifier(&create_info,
+                              get_pbe_stride_align(&device->pdevice->dev_info),
+                              &modifier);
+   if (result != VK_SUCCESS)
+      return result;
+
+   image->vk.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   pvr_image_init(device, &create_info, image);
+
+   return VK_SUCCESS;
+}
+
+static bool pvr_image_is_gralloc(const VkImageCreateInfo *pCreateInfo)
+{
+   const VkImageSwapchainCreateInfoKHR *swapchain_info =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+
+   if (vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID))
+      return true;
+
+   return swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE;
+}
+
+static VkResult pvr_create_gralloc_image(struct pvr_device *device,
+                                         const VkImageCreateInfo *pCreateInfo,
+                                         const VkAllocationCallbacks *pAllocator,
+                                         VkImage *pImage)
+{
+   struct pvr_image *image;
+   VkResult result;
+
+   image =
+      vk_image_create(&device->vk, pCreateInfo, pAllocator, sizeof(*image));
+   if (!image)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (vk_image_is_android_native_buffer(&image->vk)) {
+      result = pvr_image_init_anb(device, pCreateInfo, image);
+      if (result == VK_SUCCESS) {
+         /* The imported memory is owned by the image. */
+         result = vk_android_import_anb(&device->vk,
+                                        pCreateInfo,
+                                        pAllocator,
+                                        &image->vk);
+      }
+   } else {
+      /* Swapchain alias: the buffer only shows up at bind time. */
+      result = vk_android_init_deferred_image(&device->vk,
+                                              &image->vk,
+                                              pCreateInfo,
+                                              pAllocator);
+   }
+
+   if (result != VK_SUCCESS) {
+      pvr_DestroyImage(pvr_device_to_handle(device),
+                       pvr_image_to_handle(image),
+                       pAllocator);
+      return vk_error(device, result);
+   }
+
+   *pImage = pvr_image_to_handle(image);
+
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_bind_gralloc_alias(struct pvr_device *device,
+                                       const VkBindImageMemoryInfo *bind_info,
+                                       struct pvr_image *image,
+                                       VkDeviceMemory *mem_out)
+{
+   VkImageCreateInfo *create_info = image->vk.android_deferred_create_info;
+   const VkNativeBufferANDROID *anb =
+      vk_find_struct_const(bind_info->pNext, NATIVE_BUFFER_ANDROID);
+   VkNativeBufferANDROID local_anb;
+   VkResult result;
+
+   if (!create_info || !anb)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   local_anb = *anb;
+   local_anb.pNext = create_info->pNext;
+   create_info->pNext = &local_anb;
+   result = pvr_image_init_anb(device, create_info, image);
+   create_info->pNext = local_anb.pNext;
+   if (result != VK_SUCCESS)
+      return vk_error(device, result);
+
+   result = vk_android_import_anb_memory(&device->vk,
+                                         &image->vk,
+                                         anb,
+                                         &device->vk.alloc);
+   if (result != VK_SUCCESS)
+      return vk_error(device, result);
+
+   *mem_out = image->vk.anb_memory;
+
+   return VK_SUCCESS;
+}
+#endif /* VK_USE_PLATFORM_ANDROID_KHR */
+
 VkResult pvr_CreateImage(VkDevice _device,
                          const VkImageCreateInfo *pCreateInfo,
                          const VkAllocationCallbacks *pAllocator,
@@ -265,6 +399,13 @@ VkResult pvr_CreateImage(VkDevice _device,
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    struct pvr_image *image;
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   /* On Android the swapchain handle belongs to the loader, not to wsi. */
+   if (pvr_image_is_gralloc(pCreateInfo)) {
+      return pvr_create_gralloc_image(device, pCreateInfo, pAllocator, pImage);
+   }
+#endif
 
    if (wsi_common_is_swapchain_image(pCreateInfo)) {
       return wsi_common_create_swapchain_image(&device->pdevice->wsi_device,
@@ -373,7 +514,21 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       VkDeviceSize offset = pBindInfos[i].memoryOffset;
       VkResult result;
 
-#if defined(PVR_USE_WSI_PLATFORM)
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      if (vk_image_is_android_native_buffer_alias(&image->vk)) {
+         VkDeviceMemory _anb_memory;
+
+         result = pvr_bind_gralloc_alias(device,
+                                         &pBindInfos[i],
+                                         image,
+                                         &_anb_memory);
+         if (result != VK_SUCCESS)
+            goto err_unbind;
+
+         mem = pvr_device_memory_from_handle(_anb_memory);
+         offset = 0;
+      }
+#elif defined(PVR_USE_WSI_PLATFORM)
       const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
          vk_find_struct_const(pBindInfos[i].pNext,
                               BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
@@ -391,20 +546,24 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
 
       result = pvr_bind_memory(device,
                                mem,
-                               offset,
+                               offset + image->import_offset,
                                image->total_size,
                                image->alignment,
                                &image->vma,
                                &image->dev_addr);
-      if (result != VK_SUCCESS) {
-         while (i--) {
-            VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
+      if (result != VK_SUCCESS)
+         goto err_unbind;
 
-            pvr_unbind_memory(device, image->vma);
-         }
+      continue;
 
-         return result;
+err_unbind:
+      while (i--) {
+         VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
+
+         pvr_unbind_memory(device, image->vma);
       }
+
+      return result;
    }
 
    return VK_SUCCESS;
