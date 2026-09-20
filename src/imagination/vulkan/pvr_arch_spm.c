@@ -24,6 +24,8 @@
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_spm.h"
+#include "util/hash_table.h"
+#include "util/log.h"
 #include "pvr_tex_state.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
@@ -413,6 +415,183 @@ static VkResult pvr_pds_pixel_event_program_create_and_upload(
  * This sets up an EOT program to store the render pass'es on-chip and
  * off-chip tile data to the SPM scratch buffer on the EOT event.
  */
+#define PVR_EOT_CACHE_MAX_ENTRIES 256U
+
+struct pvr_eot_key {
+   uint32_t emit_count;
+   uint32_t msaa_samples;
+   uint32_t num_output_regs;
+   uint32_t alignment;
+   uint32_t state_words[PVR_MAX_COLOR_ATTACHMENTS *
+                        ROGUE_NUM_PBESTATE_STATE_WORDS];
+   uint64_t tile_buffer_addrs[PVR_MAX_COLOR_ATTACHMENTS];
+};
+
+struct pvr_eot_cache_entry {
+   struct pvr_eot_key key;
+   struct pvr_suballoc_bo *bo;
+   uint32_t temps;
+   /* For the PVR_CACHE_DISABLE=8 self-check. */
+   uint32_t binary_hash;
+   uint32_t binary_size;
+};
+
+static uint32_t pvr_eot_key_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct pvr_eot_key));
+}
+
+static bool pvr_eot_key_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, sizeof(struct pvr_eot_key));
+}
+
+static VkResult pvr_eot_program_compile(struct pvr_device *device,
+                                        struct pvr_eot_props *props,
+                                        uint32_t alignment,
+                                        struct pvr_suballoc_bo **bo_out,
+                                        uint32_t *temps_out,
+                                        uint32_t *hash_out,
+                                        uint32_t *size_out)
+{
+   pco_shader *eot = pvr_usc_eot(device->pdevice->pco_ctx,
+                                 props,
+                                 &device->pdevice->dev_info);
+   VkResult result;
+
+   *temps_out = pco_shader_data(eot)->common.temps;
+   *size_out = pco_shader_binary_size(eot);
+   *hash_out = _mesa_hash_data(pco_shader_binary_data(eot), *size_out);
+   result = pvr_gpu_upload_usc(device,
+                               pco_shader_binary_data(eot),
+                               pco_shader_binary_size(eot),
+                               alignment,
+                               bo_out);
+   ralloc_free(eot);
+
+   return result;
+}
+
+/* An uncached program (*cached_out false) belongs to the caller. */
+VkResult PVR_PER_ARCH(eot_program_get)(struct pvr_device *device,
+                                       struct pvr_eot_props *props,
+                                       uint32_t alignment,
+                                       struct pvr_suballoc_bo **bo_out,
+                                       uint32_t *temps_out,
+                                       bool *cached_out)
+{
+   struct pvr_eot_cache_entry *entry;
+   uint32_t binary_hash, binary_size;
+   struct pvr_eot_key key;
+   struct hash_entry *he;
+   VkResult result;
+
+   *cached_out = false;
+
+   if ((device->cache_disable & 4) || props->shared_words ||
+       props->emit_count > PVR_MAX_COLOR_ATTACHMENTS)
+      return pvr_eot_program_compile(device,
+                                     props,
+                                     alignment,
+                                     bo_out,
+                                     temps_out,
+                                     &binary_hash,
+                                     &binary_size);
+
+   memset(&key, 0, sizeof(key));
+   key.emit_count = props->emit_count;
+   key.msaa_samples = props->msaa_samples;
+   key.num_output_regs = props->num_output_regs;
+   key.alignment = alignment;
+   memcpy(key.state_words,
+          props->state_words,
+          sizeof(uint32_t) * props->emit_count * ROGUE_NUM_PBESTATE_STATE_WORDS);
+   memcpy(key.tile_buffer_addrs,
+          props->tile_buffer_addrs,
+          sizeof(uint64_t) * props->emit_count);
+
+   simple_mtx_lock(&device->eot_cache_mtx);
+
+   if (!device->eot_cache) {
+      device->eot_cache =
+         _mesa_hash_table_create(NULL, pvr_eot_key_hash, pvr_eot_key_equal);
+   }
+
+   he = device->eot_cache ? _mesa_hash_table_search(device->eot_cache, &key)
+                          : NULL;
+   if (he) {
+      entry = he->data;
+
+      if (device->cache_disable & 8) {
+         pco_shader *eot = pvr_usc_eot(device->pdevice->pco_ctx,
+                                       props,
+                                       &device->pdevice->dev_info);
+         uint32_t size = pco_shader_binary_size(eot);
+         uint32_t hash = _mesa_hash_data(pco_shader_binary_data(eot), size);
+
+         if (size != entry->binary_size || hash != entry->binary_hash ||
+             pco_shader_data(eot)->common.temps != entry->temps)
+            mesa_loge("pvr: EOT cache hit differs from a fresh compile");
+
+         ralloc_free(eot);
+      }
+
+      *bo_out = entry->bo;
+      *temps_out = entry->temps;
+      *cached_out = true;
+      simple_mtx_unlock(&device->eot_cache_mtx);
+      return VK_SUCCESS;
+   }
+
+   result = pvr_eot_program_compile(device,
+                                    props,
+                                    alignment,
+                                    bo_out,
+                                    temps_out,
+                                    &binary_hash,
+                                    &binary_size);
+   if (result != VK_SUCCESS || !device->eot_cache ||
+       _mesa_hash_table_num_entries(device->eot_cache) >=
+          PVR_EOT_CACHE_MAX_ENTRIES)
+      goto out_unlock;
+
+   entry = vk_zalloc(&device->vk.alloc,
+                     sizeof(*entry),
+                     8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!entry)
+      goto out_unlock;
+
+   entry->key = key;
+   entry->bo = *bo_out;
+   entry->temps = *temps_out;
+   entry->binary_hash = binary_hash;
+   entry->binary_size = binary_size;
+   _mesa_hash_table_insert(device->eot_cache, &entry->key, entry);
+   *cached_out = true;
+
+out_unlock:
+   simple_mtx_unlock(&device->eot_cache_mtx);
+
+   return result;
+}
+
+void PVR_PER_ARCH(eot_cache_finish)(struct pvr_device *device)
+{
+   if (device->eot_cache) {
+      hash_table_foreach (device->eot_cache, he) {
+         struct pvr_eot_cache_entry *entry = he->data;
+
+         pvr_bo_suballoc_free(entry->bo);
+         vk_free(&device->vk.alloc, entry);
+      }
+
+      _mesa_hash_table_destroy(device->eot_cache, NULL);
+   }
+
+   simple_mtx_destroy(&device->eot_cache_mtx);
+}
+
 VkResult pvr_arch_spm_init_eot_state(
    struct pvr_device *device,
    struct pvr_spm_eot_state *spm_eot_state,
@@ -431,7 +610,6 @@ VkResult pvr_arch_spm_init_eot_state(
    struct pvr_pds_upload pds_eot_program;
    struct pvr_eot_props props;
    uint32_t usc_temp_count;
-   pco_shader *eot;
    VkResult result;
 
    pvr_dev_addr_t next_scratch_buffer_addr =
@@ -546,18 +724,12 @@ VkResult pvr_arch_spm_init_eot_state(
 
    memcpy(props.tile_buffer_addrs, tile_buffer_addrs, sizeof(tile_buffer_addrs));
 
-   eot = pvr_usc_eot(device->pdevice->pco_ctx, &props, dev_info);
-   usc_temp_count = pco_shader_data(eot)->common.temps;
-
-   /* TODO: Create a #define in the compiler code to replace the 16. */
-   result = pvr_gpu_upload_usc(device,
-                               pco_shader_binary_data(eot),
-                               pco_shader_binary_size(eot),
-                               16,
-                               &spm_eot_state->usc_eot_program);
-
-   ralloc_free(eot);
-
+   result = pvr_arch_eot_program_get(device,
+                                     &props,
+                                     16,
+                                     &spm_eot_state->usc_eot_program,
+                                     &usc_temp_count,
+                                     &spm_eot_state->usc_eot_program_cached);
    if (result != VK_SUCCESS)
       return result;
 
@@ -567,7 +739,8 @@ VkResult pvr_arch_spm_init_eot_state(
       usc_temp_count,
       &pds_eot_program);
    if (result != VK_SUCCESS) {
-      pvr_bo_suballoc_free(spm_eot_state->usc_eot_program);
+      if (!spm_eot_state->usc_eot_program_cached)
+         pvr_bo_suballoc_free(spm_eot_state->usc_eot_program);
       return result;
    }
 

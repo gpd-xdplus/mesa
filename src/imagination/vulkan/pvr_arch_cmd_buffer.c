@@ -54,6 +54,8 @@
 #include "pvr_limits.h"
 #include "pvr_macros.h"
 #include "pvr_pass.h"
+#include "pvr_spm.h"
+#include "pvr_pds.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 #include "pvr_query.h"
@@ -594,7 +596,7 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
       .state_words = pbe_cs_words,
    };
    uint32_t usc_temp_count;
-   pco_shader *eot;
+   bool usc_eot_cached;
    VkResult result;
 
    bool has_tile_buffers = false;
@@ -621,20 +623,19 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
          props.msaa_samples = 1;
    }
 
-   eot =
-      pvr_usc_eot(device->pdevice->pco_ctx, &props, &device->pdevice->dev_info);
-   usc_temp_count = pco_shader_data(eot)->common.temps;
-
-   result = pvr_cmd_buffer_upload_usc(cmd_buffer,
-                                      pco_shader_binary_data(eot),
-                                      pco_shader_binary_size(eot),
-                                      4,
-                                      &usc_eot_program);
-
-   ralloc_free(eot);
-
+   /* USC code has to start on an SLC cache line. */
+   result = pvr_arch_eot_program_get(
+      device,
+      &props,
+      MAX2(4, pvr_get_slc_cache_line_size(&device->pdevice->dev_info)),
+      &usc_eot_program,
+      &usc_temp_count,
+      &usc_eot_cached);
    if (result != VK_SUCCESS)
       return result;
+
+   if (!usc_eot_cached)
+      list_add(&usc_eot_program->link, &cmd_buffer->bo_list);
 
    pdsc_program *pixel_event = device->pdsc_precomp_programs.pixel_event_eor;
 
@@ -657,8 +658,10 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
    return result;
 
 err_free_usc_pixel_program:
-   list_del(&usc_eot_program->link);
-   pvr_bo_suballoc_free(usc_eot_program);
+   if (!usc_eot_cached) {
+      list_del(&usc_eot_program->link);
+      pvr_bo_suballoc_free(usc_eot_program);
+   }
 
    return result;
 }
@@ -3416,12 +3419,19 @@ static inline VkResult pvr_render_targets_datasets_create(
       if (render_target->valid_mask & BITFIELD_BIT(view_idx))
          continue;
 
-      result = pvr_arch_render_target_dataset_create(device,
-                                                     rstate->width,
-                                                     rstate->height,
-                                                     hw_render->sample_count,
-                                                     layers,
-                                                     &rt_dataset);
+      rt_dataset = pvr_rt_dataset_pool_get(device,
+                                           rstate->width,
+                                           rstate->height,
+                                           hw_render->sample_count,
+                                           layers);
+      result = rt_dataset ? VK_SUCCESS
+                          : pvr_arch_render_target_dataset_create(
+                               device,
+                               rstate->width,
+                               rstate->height,
+                               hw_render->sample_count,
+                               layers,
+                               &rt_dataset);
       if (result != VK_SUCCESS) {
          pvr_render_targets_datasets_destroy(render_target);
          pthread_mutex_unlock(&render_target->mutex);

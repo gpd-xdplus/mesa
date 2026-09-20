@@ -11,6 +11,10 @@
  */
 
 #include "pvr_device.h"
+#include "util/os_misc.h"
+#include "pvr_mrt.h"
+#include "pvr_spm.h"
+#include "pvr_rt_dataset.h"
 
 #include "pvr_iface.h"
 #include "vk_log.h"
@@ -743,6 +747,15 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    ws->ops->get_heaps_info(ws, &device->heaps);
 
+   /* Before the first BO is allocated or freed. */
+   simple_mtx_init(&device->bo_cache_mtx, mtx_plain);
+   list_inithead(&device->bo_cache);
+   device->bo_cache_size = 0;
+   {
+      const char *opt = os_get_option("PVR_CACHE_DISABLE");
+      device->cache_disable = opt ? strtoul(opt, NULL, 0) : 0;
+   }
+
    result = pvr_bo_store_create(device);
    if (result != VK_SUCCESS)
       goto err_vk_device_finish;
@@ -848,6 +861,12 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->global_queue_present_count = 0;
 
    simple_mtx_init(&device->rs_mtx, mtx_plain);
+   simple_mtx_init(&device->load_op_cache_mtx, mtx_plain);
+   device->load_op_cache = NULL;
+   simple_mtx_init(&device->eot_cache_mtx, mtx_plain);
+   device->eot_cache = NULL;
+   simple_mtx_init(&device->rt_pool_mtx, mtx_plain);
+   memset(device->rt_pool, 0, sizeof(device->rt_pool));
    list_inithead(&device->render_states);
 
    *pDevice = pvr_device_to_handle(device);
@@ -903,6 +922,7 @@ err_dec_device_count:
    pvr_bo_suballocator_fini(&device->suballoc_pds);
    pvr_bo_suballocator_fini(&device->suballoc_general);
 
+   pvr_bo_cache_finish(device);
    pvr_bo_store_destroy(device);
 
 err_vk_device_finish:
@@ -941,6 +961,10 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    simple_mtx_destroy(&device->rs_mtx);
 
    pvr_device_dummy_rt_finish(device);
+   pvr_rt_dataset_pool_finish(device);
+   pvr_arch_load_op_cache_finish(device);
+   pvr_arch_eot_cache_finish(device);
+
    pvr_arch_border_color_table_finish(device);
    pvr_robustness_buffer_finish(device);
    pvr_spm_finish_scratch_buffer_store(device);
@@ -961,6 +985,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
    pvr_bo_suballocator_fini(&device->suballoc_general);
+   pvr_bo_cache_finish(device);
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);
