@@ -38,6 +38,7 @@
 #include "zink_video.h"
 #include "nir_to_spirv/nir_to_spirv.h" // for SPIRV_VERSION
 
+#include "util/os_misc.h"
 #include "util/u_debug.h"
 #include "util/u_dl.h"
 #include "util/os_file.h"
@@ -2982,6 +2983,33 @@ zink_create_logical_device(struct zink_screen *screen)
 
    dci.ppEnabledExtensionNames = screen->info.extensions;
    dci.enabledExtensionCount = screen->info.num_extensions;
+
+   /* There is one VkDevice per screen, so an EGL context priority has nowhere
+    * to go; the queue priority is a per-process option instead, and a driver
+    * that refuses it gets the default.
+    */
+   const char *prio = os_get_option("ZINK_QUEUE_PRIORITY");
+   VkDeviceQueueGlobalPriorityCreateInfoKHR gp = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+   };
+   if (prio && screen->info.have_KHR_global_priority) {
+      if (!strcmp(prio, "high"))
+         gp.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+      else if (!strcmp(prio, "low"))
+         gp.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+      if (gp.globalPriority) {
+         qci[0].pNext = &gp;
+         struct zink_device *zdev = get_device(screen, &dci);
+         if (zdev->dev)
+            return zdev;
+         /* get_device() records a failed create too; forget it and retry. */
+         simple_mtx_lock(&device_lock);
+         _mesa_set_remove_key(&device_table, zdev);
+         simple_mtx_unlock(&device_lock);
+         free(zdev);
+         qci[0].pNext = NULL;
+      }
+   }
 
    return get_device(screen, &dci);
 }
