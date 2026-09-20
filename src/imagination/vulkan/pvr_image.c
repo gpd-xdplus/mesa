@@ -263,32 +263,28 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
 }
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
-/* pCreateInfo must chain the VkNativeBufferANDROID to take the layout from. */
-static VkResult pvr_image_init_anb(struct pvr_device *device,
-                                   const VkImageCreateInfo *pCreateInfo,
-                                   struct pvr_image *image)
+/* Lays the image out the way gralloc laid the buffer out. */
+static VkResult pvr_image_init_gralloc_layout(
+   struct pvr_device *device,
+   const VkImageCreateInfo *pCreateInfo,
+   VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_info,
+   struct pvr_image *image)
 {
-   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
    VkImageCreateInfo create_info = *pCreateInfo;
-   VkSubresourceLayout layout;
    uint64_t modifier;
    VkResult result;
 
-   result = vk_android_get_anb_layout(pCreateInfo, &mod_info, &layout, 1);
-   if (result != VK_SUCCESS)
-      return result;
-
    /* Some gralloc versions report linear buffers with no modifier at all. */
-   if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID)
-      mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+   if (mod_info->drmFormatModifier == DRM_FORMAT_MOD_INVALID)
+      mod_info->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
 
-   if (mod_info.drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
-       mod_info.drmFormatModifierPlaneCount != 1) {
+   if (mod_info->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
+       mod_info->drmFormatModifierPlaneCount != 1) {
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    }
 
-   mod_info.pNext = pCreateInfo->pNext;
-   create_info.pNext = &mod_info;
+   mod_info->pNext = pCreateInfo->pNext;
+   create_info.pNext = mod_info;
    create_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 
    /* pvr_image_init() only asserts on the layout, so reject it here. */
@@ -304,13 +300,61 @@ static VkResult pvr_image_init_anb(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+/* pCreateInfo must chain the VkNativeBufferANDROID to take the layout from. */
+static VkResult pvr_image_init_anb(struct pvr_device *device,
+                                   const VkImageCreateInfo *pCreateInfo,
+                                   struct pvr_image *image)
+{
+   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
+   VkSubresourceLayout layout;
+   VkResult result;
+
+   result = vk_android_get_anb_layout(pCreateInfo, &mod_info, &layout, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return pvr_image_init_gralloc_layout(device, pCreateInfo, &mod_info, image);
+}
+
+/* An AHB image has no layout until the buffer backing it is known. */
+VkResult pvr_image_init_ahb(struct pvr_device *device,
+                            struct pvr_image *image,
+                            struct AHardwareBuffer *ahb)
+{
+   const VkImageCreateInfo *create_info =
+      image->vk.android_deferred_create_info;
+   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
+   VkSubresourceLayout layout;
+   VkResult result;
+
+   if (!create_info || !ahb)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   /* One plane only: multi-planar gralloc layouts are not page aligned. */
+   result = vk_android_get_ahb_layout(ahb, &mod_info, &layout, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return pvr_image_init_gralloc_layout(device, create_info, &mod_info, image);
+}
+
 static bool pvr_image_is_gralloc(const VkImageCreateInfo *pCreateInfo)
 {
    const VkImageSwapchainCreateInfoKHR *swapchain_info =
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
 
+   const VkExternalMemoryImageCreateInfo *external_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+
    if (vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID))
       return true;
+
+   if (external_info &&
+       (external_info->handleTypes &
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)) {
+      return true;
+   }
 
    return swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE;
 }
@@ -338,7 +382,7 @@ static VkResult pvr_create_gralloc_image(struct pvr_device *device,
                                         &image->vk);
       }
    } else {
-      /* Swapchain alias: the buffer only shows up at bind time. */
+      /* Swapchain alias or AHB: the buffer only shows up later. */
       result = vk_android_init_deferred_image(&device->vk,
                                               &image->vk,
                                               pCreateInfo,
@@ -527,6 +571,16 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
 
          mem = pvr_device_memory_from_handle(_anb_memory);
          offset = 0;
+      } else if (vk_image_is_android_hardware_buffer(&image->vk)) {
+         /* Normally laid out at allocation, through the dedicated info. */
+         if (!image->total_size) {
+            result =
+               pvr_image_init_ahb(device, image, mem->vk.ahardware_buffer);
+            if (result != VK_SUCCESS) {
+               result = vk_error(device, result);
+               goto err_unbind;
+            }
+         }
       }
 #elif defined(PVR_USE_WSI_PLATFORM)
       const VkBindImageMemorySwapchainInfoKHR *swapchain_info =

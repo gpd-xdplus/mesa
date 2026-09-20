@@ -38,6 +38,7 @@
 #include "pvr_formats.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "vk_android.h"
 
 #include "util/bitpack_helpers.h"
 #include "util/bitscan.h"
@@ -848,6 +849,9 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
          ycbcr_props->combinedImageSamplerDescriptorCount = 1;
          break;
       }
+      case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID:
+         /* Filled below, with the external properties. */
+         break;
       default:
          vk_debug_ignored_stype(sType);
          break;
@@ -876,6 +880,25 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
          external_props->externalMemoryProperties.exportFromImportedHandleTypes =
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+         break;
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID:
+         if (!pdevice->vk.supported_extensions
+                 .ANDROID_external_memory_android_hardware_buffer) {
+            return vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+         }
+
+         /* Fills the external properties and the AHB usage, if chained. */
+         result = vk_android_get_ahb_image_properties(physicalDevice,
+                                                      pImageFormatInfo,
+                                                      pImageFormatProperties);
+         if (result != VK_SUCCESS)
+            return result;
+
+         /* gralloc only hands out single-level, single-layer buffers. */
+         pImageFormatProperties->imageFormatProperties.maxMipLevels = 1;
+         pImageFormatProperties->imageFormatProperties.maxArrayLayers = 1;
+         pImageFormatProperties->imageFormatProperties.sampleCounts =
+            VK_SAMPLE_COUNT_1_BIT;
          break;
       default:
          return vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
@@ -941,6 +964,19 @@ void pvr_GetPhysicalDeviceExternalBufferProperties(
          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
       /* clang-format on */
       return;
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID: {
+      VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
+
+      if (!pdevice->vk.supported_extensions
+              .ANDROID_external_memory_android_hardware_buffer) {
+         break;
+      }
+
+      vk_android_get_ahb_buffer_properties(physicalDevice,
+                                           pExternalBufferInfo,
+                                           pExternalBufferProperties);
+      return;
+   }
    default:
       break;
    }

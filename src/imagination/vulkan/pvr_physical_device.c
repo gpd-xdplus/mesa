@@ -243,6 +243,10 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_vertex_attribute_divisor = true,
       .EXT_zero_initialize_device_memory = true,
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
+#   if ANDROID_API_LEVEL >= 26
+      .ANDROID_external_memory_android_hardware_buffer =
+         vk_android_get_ugralloc() != NULL,
+#   endif
       /* The Android loader turns this into VK_KHR_swapchain. */
       .ANDROID_native_buffer = vk_android_get_ugralloc() != NULL,
 #endif

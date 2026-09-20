@@ -62,8 +62,10 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
+#include "util/os_file.h"
 #include "util/os_misc.h"
 #include "util/u_math.h"
+#include "vk_android.h"
 #include "vk_device_memory.h"
 #include "vk_extensions.h"
 #include "vk_log.h"
@@ -187,6 +189,121 @@ void pvr_rstate_entry_remove(struct pvr_device *device,
    simple_mtx_unlock(&device->rs_mtx);
 }
 
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+#   include <vndk/hardware_buffer.h>
+
+static bool pvr_is_ahb_memory(const VkMemoryAllocateInfo *pAllocateInfo)
+{
+   const VkExportMemoryAllocateInfo *export_info =
+      vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
+
+   if (vk_find_struct_const(pAllocateInfo->pNext,
+                            IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID)) {
+      return true;
+   }
+
+   return export_info &&
+          export_info->handleTypes ==
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+}
+
+/* Imports the dma-buf behind an AHB, allocating the AHB first for an export. */
+static VkResult pvr_allocate_ahb_memory(struct pvr_device *device,
+                                        const VkMemoryAllocateInfo *pAllocateInfo,
+                                        const VkAllocationCallbacks *pAllocator,
+                                        VkDeviceMemory *pMem)
+{
+   const VkImportAndroidHardwareBufferInfoANDROID *ahb_info =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID);
+   const VkMemoryDedicatedAllocateInfo *dedicated_info =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           MEMORY_DEDICATED_ALLOCATE_INFO);
+   VkDeviceSize size = pAllocateInfo->allocationSize;
+   const native_handle_t *handle;
+   struct AHardwareBuffer *ahb;
+   VkResult result;
+   int fd;
+
+   if (ahb_info) {
+      ahb = ahb_info->buffer;
+      AHardwareBuffer_acquire(ahb);
+   } else {
+      ahb = vk_alloc_ahardware_buffer(pAllocateInfo);
+      if (!ahb)
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   handle = AHardwareBuffer_getNativeHandle(ahb);
+   if (!handle || handle->numFds < 1) {
+      result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      goto err_release_ahb;
+   }
+
+   if (dedicated_info && dedicated_info->image != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_image, image, dedicated_info->image);
+
+      result = pvr_image_init_ahb(device, image, ahb);
+      if (result != VK_SUCCESS) {
+         result = vk_error(device, result);
+         goto err_release_ahb;
+      }
+
+      /* An export has no size of its own; an import must cover the image. */
+      size = image->import_offset + image->total_size;
+   }
+
+   if (!size) {
+      result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      goto err_release_ahb;
+   }
+
+   fd = os_dupfd_cloexec(handle->data[0]);
+   if (fd < 0) {
+      result = vk_error(device,
+                        errno == EMFILE ? VK_ERROR_TOO_MANY_OBJECTS
+                                        : VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_release_ahb;
+   }
+
+   const VkImportMemoryFdInfoKHR fd_info = {
+      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      .fd = fd,
+   };
+   const VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &fd_info,
+      .allocationSize = size,
+      .memoryTypeIndex = pAllocateInfo->memoryTypeIndex,
+   };
+
+   result = pvr_AllocateMemory(pvr_device_to_handle(device),
+                               &alloc_info,
+                               pAllocator,
+                               pMem);
+   if (result != VK_SUCCESS) {
+      close(fd);
+      goto err_release_ahb;
+   }
+
+   /* The reference is dropped by vk_device_memory_destroy(). */
+   VK_FROM_HANDLE(pvr_device_memory, mem, *pMem);
+   mem->vk.ahardware_buffer = ahb;
+   if (!ahb_info) {
+      mem->vk.export_handle_types =
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+   }
+
+   return VK_SUCCESS;
+
+err_release_ahb:
+   AHardwareBuffer_release(ahb);
+
+   return result;
+}
+#endif
+
 VkResult pvr_AllocateMemory(VkDevice _device,
                             const VkMemoryAllocateInfo *pAllocateInfo,
                             const VkAllocationCallbacks *pAllocator,
@@ -199,6 +316,13 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    VkResult result;
 
    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   if (pvr_is_ahb_memory(pAllocateInfo)) {
+      return pvr_allocate_ahb_memory(device, pAllocateInfo, pAllocator, pMem);
+   }
+#endif
+
    assert(pAllocateInfo->allocationSize > 0);
 
    const VkMemoryType *mem_type =
