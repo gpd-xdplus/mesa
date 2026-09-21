@@ -71,6 +71,9 @@ pvr_winsys_from_vk_queue_priority(const VkQueueGlobalPriority priority)
       return PVR_WINSYS_CTX_PRIORITY_LOW;
    case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM:
       return PVR_WINSYS_CTX_PRIORITY_MEDIUM;
+   case VK_QUEUE_GLOBAL_PRIORITY_HIGH:
+   case VK_QUEUE_GLOBAL_PRIORITY_REALTIME:
+      return PVR_WINSYS_CTX_PRIORITY_HIGH;
    default:
       UNREACHABLE("Invalid queue global priority.");
    }
@@ -179,10 +182,11 @@ static VkResult pvr_queue_init(struct pvr_device *device,
    const VkQueueGlobalPriority global_priority =
       gp ? gp->globalPriority : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
 
-   if (global_priority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME ||
-       global_priority == VK_QUEUE_GLOBAL_PRIORITY_HIGH) {
-      return VK_ERROR_NOT_PERMITTED;
-   }
+   /* A high-priority context needs a capability the kernel grants to few
+    * processes, so ask for it and drop to medium when it is refused.
+    */
+   enum pvr_winsys_ctx_priority ws_priority =
+      pvr_winsys_from_vk_queue_priority(global_priority);
 
    *queue = (struct pvr_queue){ 0 };
 
@@ -197,30 +201,31 @@ static VkResult pvr_queue_init(struct pvr_device *device,
          goto err_vk_queue_finish;
    }
 
-   result = pvr_arch_transfer_ctx_create(
-      device,
-      pvr_winsys_from_vk_queue_priority(global_priority),
-      &transfer_ctx);
+   result = pvr_arch_transfer_ctx_create(device, ws_priority, &transfer_ctx);
+   if (result != VK_SUCCESS && ws_priority == PVR_WINSYS_CTX_PRIORITY_HIGH) {
+      ws_priority = PVR_WINSYS_CTX_PRIORITY_MEDIUM;
+      result = pvr_arch_transfer_ctx_create(device, ws_priority, &transfer_ctx);
+   }
    if (result != VK_SUCCESS)
       goto err_vk_queue_finish;
 
    result = pvr_arch_compute_ctx_create(
       device,
-      pvr_winsys_from_vk_queue_priority(global_priority),
+      ws_priority,
       &compute_ctx);
    if (result != VK_SUCCESS)
       goto err_transfer_ctx_destroy;
 
    result = pvr_arch_compute_ctx_create(
       device,
-      pvr_winsys_from_vk_queue_priority(global_priority),
+      ws_priority,
       &query_ctx);
    if (result != VK_SUCCESS)
       goto err_compute_ctx_destroy;
 
    result = pvr_arch_render_ctx_create(
       device,
-      pvr_winsys_from_vk_queue_priority(global_priority),
+      ws_priority,
       &gfx_ctx);
    if (result != VK_SUCCESS)
       goto err_query_ctx_destroy;
