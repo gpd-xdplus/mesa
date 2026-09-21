@@ -1087,11 +1087,18 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                         nir_channel(b, upper, 0),
                                         nir_channel(b, upper, 1));
                } else {
-                  write_data = nir_pck_prog_pco(b,
-                                                write_data,
+                  /* The write takes one word per channel, so each channel is
+                   * converted on its own; a progressive pack over all four
+                   * would leave every word holding channel 0.
+                   */
+                  nir_def *chan[4];
+                  for (unsigned c = 0; c < 4; ++c)
+                     chan[c] = nir_pck_prog_pco(b,
+                                                nir_channel(b, write_data, c),
                                                 nir_imm_int(b, pck_format),
                                                 .scale = scale,
                                                 .roundzero = roundzero);
+                  write_data = nir_vec4(b, chan[0], chan[1], chan[2], chan[3]);
                }
             }
          }
