@@ -1419,6 +1419,9 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
                VK_QUEUE_GLOBAL_PRIORITY_LOW;
             pvr_queue_global_family_properties->priorities[priority_index++] =
                VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+            /* Granted when the kernel allows it, medium otherwise. */
+            pvr_queue_global_family_properties->priorities[priority_index++] =
+               VK_QUEUE_GLOBAL_PRIORITY_HIGH;
             pvr_queue_global_family_properties->priorityCount = priority_index;
             break;
          }
