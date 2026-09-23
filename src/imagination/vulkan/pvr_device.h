@@ -30,6 +30,7 @@
 #include "pvr_bo.h"
 #include "pvr_common.h"
 #include "pvr_macros.h"
+#include "pvr_precomp.h"
 #include "pvr_spm.h"
 #include "pvr_usc.h"
 #include "pvr_winsys.h"
@@ -237,6 +238,8 @@ struct pvr_device {
 
    simple_mtx_t rt_pool_mtx;
    struct pvr_rt_dataset *rt_pool[PVR_RT_DATASET_POOL_SIZE];
+
+   struct pvr_precomp_state precomp;
 };
 
 struct pvr_device_memory {
