@@ -19,6 +19,7 @@
 
 #include "pvr_iface.h"
 #include "vk_log.h"
+#include "vk_pipeline_cache.h"
 
 #include "hwdef/pvr_hw_utils.h"
 
@@ -874,6 +875,14 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    memset(device->precomp.kernels, 0, sizeof(device->precomp.kernels));
    list_inithead(&device->render_states);
 
+   /* Pipelines created without a VkPipelineCache share this one; without it
+    * they are simply not cached.
+    */
+   device->vk.mem_cache = vk_pipeline_cache_create(
+      &device->vk,
+      &(struct vk_pipeline_cache_create_info){ .weak_ref = true },
+      NULL);
+
    *pDevice = pvr_device_to_handle(device);
 
    return VK_SUCCESS;
@@ -995,6 +1004,8 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);
+   if (device->vk.mem_cache)
+      vk_pipeline_cache_destroy(device->vk.mem_cache, &device->vk.alloc);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
 }
