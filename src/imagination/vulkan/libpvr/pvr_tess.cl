@@ -127,3 +127,14 @@ cs_write_u32(global uint32_t *address, uint32_t value)
    *address = value;
 }
 
+/* Starts a render's allocations over, keeping the most any earlier render
+ * used for the driver to check once the command buffer has completed.
+ */
+KERNEL(1)
+cs_tess_heap_reset(volatile global struct poly_heap *heap,
+                   volatile global uint32_t *high_water)
+{
+   *high_water = max(*high_water, heap->bottom);
+   heap->bottom = 0;
+}
+
