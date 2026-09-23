@@ -1686,6 +1686,13 @@ static void pvr_init_fs_blend(pco_data *data,
 
          blend_opts->rt[u].rgb = replace;
          blend_opts->rt[u].alpha = replace;
+      } else if (rt->color_blend_op >= VK_BLEND_OP_ZERO_EXT) {
+         blend_opts->rt[u].advanced_blend = true;
+         blend_opts->rt[u].blend_mode =
+            vk_advanced_blend_op_to_pipe(rt->color_blend_op);
+         blend_opts->rt[u].src_premultiplied = rt->src_premultiplied;
+         blend_opts->rt[u].dst_premultiplied = rt->dst_premultiplied;
+         blend_opts->rt[u].overlap = vk_blend_overlap_to_pipe(rt->blend_overlap);
       } else {
          blend_opts->rt[u].rgb.func = vk_blend_op_to_pipe(rt->color_blend_op);
          blend_opts->rt[u].rgb.src_factor =
