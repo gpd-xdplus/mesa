@@ -892,6 +892,7 @@ pvr_graphics_pipeline_destroy(struct pvr_device *const device,
 
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->gs.main);
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->gs.pre_gs);
+   pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->gs.count);
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->tess.tes);
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->tess.tcs);
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->tess.vs);
@@ -2429,6 +2430,7 @@ static void pvr_early_init_shader_data(pco_data *data,
 
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX:
+   case MESA_SHADER_GEOMETRY:
    case MESA_SHADER_FRAGMENT: {
       VK_FROM_HANDLE(pvr_render_pass, pass, pGraphicsCreateInfo->renderPass);
       if (pass) {
@@ -2852,11 +2854,13 @@ static void pvr_tess_lower_tcs(struct pvr_graphics_pipeline *gfx_pipeline,
             false);
 }
 
-/* The evaluation shader is the hardware vertex shader, or with capture a
- * compute shader writing its outputs to memory for the geometry stage.
+/* The evaluation shader is the hardware vertex shader, or ahead of a
+ * geometry stage a compute shader writing its outputs to memory; src is
+ * filled when that geometry stage is poly's passthrough.
  */
 static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
                                nir_shader *nir,
+                               bool to_compute,
                                struct pvr_passthrough_src *src,
                                void *mem_ctx)
 {
@@ -2870,7 +2874,7 @@ static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
    else
       gfx_pipeline->tess.prim = MESA_PRIM_TRIANGLES;
 
-   if (src) {
+   if (to_compute) {
       /* Outputs go to memory, so nothing may read them back. */
       NIR_PASS(_,
                nir,
@@ -2879,16 +2883,19 @@ static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
                nir_var_shader_out);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
-      src->templates =
-         nir_shader_create(mem_ctx, MESA_SHADER_VERTEX, nir->options);
-      nir_foreach_shader_out_variable (var, nir) {
-         nir_shader_add_variable(src->templates,
-                                 nir_variable_clone(var, src->templates));
+      if (src) {
+         src->templates =
+            nir_shader_create(mem_ctx, MESA_SHADER_VERTEX, nir->options);
+         nir_foreach_shader_out_variable (var, nir) {
+            nir_shader_add_variable(src->templates,
+                                    nir_variable_clone(var, src->templates));
+         }
+         src->prim = gfx_pipeline->tess.prim;
       }
 
-      src->prim = gfx_pipeline->tess.prim;
       pvr_tess_lower_io(nir, nir_var_shader_in | nir_var_shader_out);
-      src->key = pvr_nir_passthrough_gs_key(mem_ctx, nir, src->prim);
+      if (src)
+         src->key = pvr_nir_passthrough_gs_key(mem_ctx, nir, src->prim);
    } else {
       pvr_tess_lower_io(nir, nir_var_shader_in);
    }
@@ -2900,9 +2907,9 @@ static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
             NULL);
    NIR_PASS(_, nir, nir_lower_system_values);
 
-   NIR_PASS(_, nir, poly_nir_lower_tes, !src);
+   NIR_PASS(_, nir, poly_nir_lower_tes, !to_compute);
 
-   if (src) {
+   if (to_compute) {
       NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
       gfx_pipeline->gs.producer_outputs = nir->info.outputs_written;
       pvr_tess_remove_io_vars(nir, nir_var_shader_in | nir_var_shader_out);
@@ -2919,9 +2926,121 @@ static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
             false);
 }
 
-/* A slot past the API stages: poly's geometry shader run as compute. */
+/* Slots past the API stages: poly's geometry shader run as compute, and
+ * its count shader.
+ */
 #define PVR_SLOT_GS_MAIN MESA_SHADER_STAGES
-#define PVR_SLOTS (MESA_SHADER_STAGES + 1)
+#define PVR_SLOT_GS_COUNT (MESA_SHADER_STAGES + 1)
+#define PVR_SLOTS (MESA_SHADER_STAGES + 2)
+
+/* Splits a geometry shader, lowered for poly, into the rasterization shader
+ * (the hardware vertex shader), pre_gs, and the compute shaders that write
+ * indices and counts; templates hold its output variables.
+ */
+static void pvr_gs_finish(struct pvr_graphics_pipeline *gfx_pipeline,
+                          pco_ctx *pco_ctx,
+                          nir_shader *gs,
+                          nir_shader *templates,
+                          const struct vk_graphics_pipeline_state *state,
+                          const VkGraphicsPipelineCreateInfo *pCreateInfo,
+                          struct pvr_device *device,
+                          nir_shader **nir_shaders,
+                          pco_data *shader_data,
+                          void *mem_ctx)
+{
+   nir_shader *gs_count = NULL, *gs_copy = NULL, *pre_gs = NULL;
+   struct poly_gs_info info;
+   poly_nir_lower_gs(gs, &gs_count, &gs_copy, &pre_gs, &info);
+   ralloc_steal(mem_ctx, gs_copy);
+   ralloc_steal(mem_ctx, pre_gs);
+   if (gs_count)
+      ralloc_steal(mem_ctx, gs_count);
+
+   /* Only stream 0 exists: geometryStreams is off. */
+   assert(!info.multistream);
+
+   gfx_pipeline->gs.shape = info.shape;
+   gfx_pipeline->gs.rast_prim = info.mode;
+   gfx_pipeline->gs.max_indices = info.max_indices;
+   gfx_pipeline->gs.count_words = info.count_words;
+   gfx_pipeline->gs.prefix_sum = info.prefix_sum;
+   memcpy(gfx_pipeline->gs.topology, info.topology, sizeof(info.topology));
+
+   const bool provoking_last =
+      state->rs &&
+      state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+
+   NIR_PASS(_,
+            gs_copy,
+            nir_lower_idiv,
+            &(nir_lower_idiv_options){ .allow_fp16 = false });
+   NIR_PASS(_,
+            gs_copy,
+            pvr_nir_lower_tess_sysvals,
+            gfx_pipeline->tess.vs_outputs,
+            provoking_last);
+   NIR_PASS(_, gs_copy, pvr_nir_outputs_to_vars, templates);
+
+   NIR_PASS(_,
+            pre_gs,
+            pvr_nir_lower_tess_sysvals,
+            gfx_pipeline->tess.vs_outputs,
+            provoking_last);
+
+   /* Free slots of a graphics pipeline, compiled like the others. */
+   nir_shaders[MESA_SHADER_GEOMETRY] = gs_copy;
+   nir_shaders[MESA_SHADER_COMPUTE] = pre_gs;
+
+   /* Only a dynamic topology needs the geometry shader itself, to write the
+    * rasterization indices; counts not known statically need the count
+    * shader, which pre_gs always reads.
+    */
+   struct {
+      nir_shader *nir;
+      unsigned slot;
+   } compute[] = {
+      { info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED ? gs : NULL,
+        PVR_SLOT_GS_MAIN },
+      { gs_count, PVR_SLOT_GS_COUNT },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(compute); i++) {
+      nir_shader *nir = compute[i].nir;
+      if (!nir)
+         continue;
+
+      pvr_tess_to_compute(nir, PVR_TESS_WG_SIZE);
+      pvr_nir_guard_gs(nir);
+      NIR_PASS(_,
+               nir,
+               pvr_nir_lower_tess_sysvals,
+               gfx_pipeline->tess.vs_outputs,
+               provoking_last);
+      nir_shaders[compute[i].slot] = nir;
+   }
+
+   const unsigned slots[] = { PVR_SLOT_GS_MAIN,
+                              PVR_SLOT_GS_COUNT,
+                              MESA_SHADER_GEOMETRY,
+                              MESA_SHADER_COMPUTE };
+   for (unsigned i = 0; i < ARRAY_SIZE(slots); i++) {
+      if (!nir_shaders[slots[i]])
+         continue;
+
+      pvr_early_init_shader_data(&shader_data[slots[i]],
+                                 nir_shaders[slots[i]],
+                                 pCreateInfo,
+                                 device);
+
+      /* The application's shader keeps its descriptors and push constants. */
+      if (gfx_pipeline->gs.api)
+         shader_data[slots[i]].common.api_stage = MESA_SHADER_GEOMETRY;
+
+      pco_preprocess_nir(pco_ctx,
+                         nir_shaders[slots[i]],
+                         &shader_data[slots[i]]);
+   }
+}
 
 /* Transform feedback from the last vertex stage: poly's passthrough geometry
  * shader gives a rasterization shader that captures, and pre_gs.
@@ -2942,75 +3061,19 @@ static void pvr_xfb_build_gs(struct pvr_graphics_pipeline *gfx_pipeline,
    ralloc_steal(mem_ctx, b.shader);
    poly_nir_passthrough_gs(&b, src->key);
 
-   nir_shader *gs = b.shader;
-   nir_shader *gs_count = NULL, *gs_copy = NULL, *pre_gs = NULL;
-   struct poly_gs_info info;
-   poly_nir_lower_gs(gs, &gs_count, &gs_copy, &pre_gs, &info);
-   ralloc_steal(mem_ctx, gs_copy);
-   ralloc_steal(mem_ctx, pre_gs);
+   pvr_gs_finish(gfx_pipeline,
+                 pco_ctx,
+                 b.shader,
+                 src->templates,
+                 state,
+                 pCreateInfo,
+                 device,
+                 nir_shaders,
+                 shader_data,
+                 mem_ctx);
 
    /* A passthrough emits a fixed count per input primitive. */
-   assert(!gs_count && !info.multistream);
-
-   gfx_pipeline->gs.shape = info.shape;
-   gfx_pipeline->gs.rast_prim = info.mode;
-   gfx_pipeline->gs.max_indices = info.max_indices;
-   memcpy(gfx_pipeline->gs.topology, info.topology, sizeof(info.topology));
-
-   const bool provoking_last =
-      state->rs &&
-      state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
-
-   NIR_PASS(_,
-            gs_copy,
-            nir_lower_idiv,
-            &(nir_lower_idiv_options){ .allow_fp16 = false });
-   NIR_PASS(_,
-            gs_copy,
-            pvr_nir_lower_tess_sysvals,
-            gfx_pipeline->tess.vs_outputs,
-            provoking_last);
-   NIR_PASS(_, gs_copy, pvr_nir_outputs_to_vars, src->templates);
-
-   NIR_PASS(_,
-            pre_gs,
-            pvr_nir_lower_tess_sysvals,
-            gfx_pipeline->tess.vs_outputs,
-            provoking_last);
-
-   /* Free slots of a graphics pipeline, compiled like the others. */
-   nir_shaders[MESA_SHADER_GEOMETRY] = gs_copy;
-   nir_shaders[MESA_SHADER_COMPUTE] = pre_gs;
-
-   /* Only a dynamic topology needs the geometry shader itself, to write the
-    * rasterization indices.
-    */
-   if (info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-      pvr_tess_to_compute(gs, PVR_TESS_WG_SIZE);
-      pvr_nir_guard_gs(gs);
-      NIR_PASS(_,
-               gs,
-               pvr_nir_lower_tess_sysvals,
-               gfx_pipeline->tess.vs_outputs,
-               provoking_last);
-      nir_shaders[PVR_SLOT_GS_MAIN] = gs;
-   }
-
-   const unsigned slots[] = { PVR_SLOT_GS_MAIN,
-                              MESA_SHADER_GEOMETRY,
-                              MESA_SHADER_COMPUTE };
-   for (unsigned i = 0; i < ARRAY_SIZE(slots); i++) {
-      if (!nir_shaders[slots[i]])
-         continue;
-
-      pvr_early_init_shader_data(&shader_data[slots[i]],
-                                 nir_shaders[slots[i]],
-                                 pCreateInfo,
-                                 device);
-      pco_preprocess_nir(pco_ctx,
-                         nir_shaders[slots[i]],
-                         &shader_data[slots[i]]);
-   }
+   assert(!gfx_pipeline->gs.count_words);
 }
 
 static bool pvr_pipeline_wants_xfb(const struct pvr_device *device,
@@ -3018,6 +3081,73 @@ static bool pvr_pipeline_wants_xfb(const struct pvr_device *device,
 {
    return device->vk.enabled_features.transformFeedback && vs->xfb_info &&
           vs->xfb_info->output_count;
+}
+
+/* The vertex pipeline has no slot for gl_PrimitiveID: the rasterization
+ * shader hands it to the fragment shader as a flat generic varying.
+ */
+static void pvr_gs_link_primitive_id(nir_shader *copy, nir_shader *fs)
+{
+   nir_variable *out = nir_find_variable_with_location(copy,
+                                                       nir_var_shader_out,
+                                                       VARYING_SLOT_PRIMITIVE_ID);
+   nir_variable *in =
+      fs ? nir_find_variable_with_location(fs,
+                                           nir_var_shader_in,
+                                           VARYING_SLOT_PRIMITIVE_ID)
+         : NULL;
+   if (!out)
+      return;
+
+   if (!in) {
+      out->data.mode = nir_var_shader_temp;
+      nir_fixup_deref_modes(copy);
+      NIR_PASS(_, copy, nir_opt_dce);
+      NIR_PASS(_, copy, nir_remove_dead_variables, nir_var_shader_temp, NULL);
+      nir_shader_gather_info(copy, nir_shader_get_entrypoint(copy));
+      return;
+   }
+
+   const uint64_t used = copy->info.outputs_written | fs->info.inputs_read;
+   unsigned slot = VARYING_SLOT_VAR0;
+   while (slot < VARYING_SLOT_VAR31 && (used & BITFIELD64_BIT(slot)))
+      slot++;
+
+   out->data.location = slot;
+   out->data.interpolation = INTERP_MODE_FLAT;
+   in->data.location = slot;
+   in->data.interpolation = INTERP_MODE_FLAT;
+
+   nir_shader_gather_info(copy, nir_shader_get_entrypoint(copy));
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+}
+
+/* The application's geometry shader in the form poly lowers: outputs copied
+ * out at each emit (constant offsets), inputs and outputs as intrinsics.
+ */
+static nir_shader *pvr_gs_lower_api(const struct pvr_device *device,
+                                    nir_shader *nir,
+                                    void *mem_ctx)
+{
+   NIR_PASS(_,
+            nir,
+            nir_lower_io_vars_to_temporaries,
+            nir_shader_get_entrypoint(nir),
+            nir_var_shader_out);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+
+   nir_shader *templates =
+      nir_shader_create(mem_ctx, MESA_SHADER_VERTEX, nir->options);
+   nir_foreach_shader_out_variable (var, nir)
+      nir_shader_add_variable(templates, nir_variable_clone(var, templates));
+
+   pvr_tess_lower_io(nir, nir_var_shader_in | nir_var_shader_out);
+   NIR_PASS(_, nir, nir_lower_system_values);
+
+   if (!pvr_pipeline_wants_xfb(device, nir))
+      nir->xfb_info = NULL;
+
+   return templates;
 }
 
 /* Uploads a vertex or control shader compiled as compute. */
@@ -3147,6 +3277,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       vs = &pco_shaders[MESA_SHADER_TESS_EVAL];
 
    struct pvr_passthrough_src xfb_src = { 0 };
+   const bool gs_api = gfx_pipeline->gs.api;
 
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
       size_t stage_index = gfx_pipeline->stage_indices[stage];
@@ -3171,12 +3302,41 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                                  pCreateInfo,
                                  device);
 
-      if (tess && stage == MESA_SHADER_TESS_EVAL &&
+      /* An application geometry shader is the last vertex stage: only its
+       * capture counts, and it takes over the hardware vertex shader.
+       */
+      if (stage == MESA_SHADER_GEOMETRY) {
+         nir_shader *templates =
+            pvr_gs_lower_api(device, nir_shaders[stage], shader_mem_ctx);
+         pvr_gs_finish(gfx_pipeline,
+                       pco_ctx,
+                       nir_shaders[stage],
+                       templates,
+                       state,
+                       pCreateInfo,
+                       device,
+                       nir_shaders,
+                       shader_data,
+                       shader_mem_ctx);
+         continue;
+      }
+
+      if (!tess && stage == MESA_SHADER_VERTEX && gs_api) {
+         pvr_tess_lower_vs(gfx_pipeline,
+                           nir_shaders[stage],
+                           &shader_data[stage],
+                           pCreateInfo->pVertexInputState,
+                           state->vi,
+                           NULL,
+                           NULL);
+      }
+
+      if (tess && stage == MESA_SHADER_TESS_EVAL && !gs_api &&
           pvr_pipeline_wants_xfb(device, nir_shaders[stage])) {
          gfx_pipeline->gs.enabled = true;
       }
 
-      if (!tess && stage == MESA_SHADER_VERTEX &&
+      if (!tess && !gs_api && stage == MESA_SHADER_VERTEX &&
           pvr_pipeline_wants_xfb(device, nir_shaders[stage])) {
          gfx_pipeline->gs.enabled = true;
          xfb_src.prim = u_decomposed_prim(
@@ -3210,7 +3370,9 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          case MESA_SHADER_TESS_EVAL:
             pvr_tess_lower_tes(gfx_pipeline,
                                nir_shaders[stage],
-                               gfx_pipeline->gs.enabled ? &xfb_src : NULL,
+                               gfx_pipeline->gs.enabled,
+                               gfx_pipeline->gs.enabled && !gs_api ? &xfb_src
+                                                                   : NULL,
                                shader_mem_ctx);
             break;
 
@@ -3223,7 +3385,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    }
 
    const bool xfb = gfx_pipeline->gs.enabled;
-   if (xfb) {
+   if (xfb && !gs_api) {
       pvr_xfb_build_gs(gfx_pipeline,
                        pco_ctx,
                        &xfb_src,
@@ -3233,7 +3395,14 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                        nir_shaders,
                        shader_data,
                        shader_mem_ctx);
+   }
+
+   if (xfb)
       vs = &pco_shaders[MESA_SHADER_GEOMETRY];
+
+   if (gs_api) {
+      pvr_gs_link_primitive_id(nir_shaders[MESA_SHADER_GEOMETRY],
+                               nir_shaders[MESA_SHADER_FRAGMENT]);
    }
 
    /* Stages run as compute ahead of the render share memory with the next
@@ -3409,22 +3578,25 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    }
 
    if (xfb) {
-      result = pvr_tess_cs_create(device,
-                                  allocator,
-                                  layout,
-                                  MESA_SHADER_VERTEX,
-                                  pco_shaders[MESA_SHADER_COMPUTE],
-                                  &gfx_pipeline->gs.pre_gs);
-      if (result != VK_SUCCESS)
-         goto err_free_tess_tcs;
+      const struct {
+         unsigned slot;
+         struct pvr_compute_pipeline *cs;
+      } gs_cs[] = {
+         { MESA_SHADER_COMPUTE, &gfx_pipeline->gs.pre_gs },
+         { PVR_SLOT_GS_MAIN, &gfx_pipeline->gs.main },
+         { PVR_SLOT_GS_COUNT, &gfx_pipeline->gs.count },
+      };
 
-      if (pco_shaders[PVR_SLOT_GS_MAIN]) {
+      for (unsigned i = 0; i < ARRAY_SIZE(gs_cs); i++) {
+         if (!pco_shaders[gs_cs[i].slot])
+            continue;
+
          result = pvr_tess_cs_create(device,
                                      allocator,
                                      layout,
-                                     MESA_SHADER_VERTEX,
-                                     pco_shaders[PVR_SLOT_GS_MAIN],
-                                     &gfx_pipeline->gs.main);
+                                     shader_data[gs_cs[i].slot].common.api_stage,
+                                     pco_shaders[gs_cs[i].slot],
+                                     gs_cs[i].cs);
          if (result != VK_SUCCESS)
             goto err_free_tess_tcs;
       }
@@ -3522,6 +3694,7 @@ err_free_tess_tcs:
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->tess.tcs);
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->gs.pre_gs);
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->gs.main);
+   pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->gs.count);
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->tess.tes);
 err_free_tess_vs:
    pvr_tess_cs_destroy(device, allocator, &gfx_pipeline->tess.vs);
@@ -3682,10 +3855,7 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
        *
        * So we don't handle that.
        *
-       * We also don't handle VK_SHADER_STAGE_TESSELLATION_* and
-       * VK_SHADER_STAGE_GEOMETRY_BIT stages as 'tessellationShader' and
-       * 'geometryShader' are set to false in the VkPhysicalDeviceFeatures
-       * structure returned by the driver.
+       * Tessellation and geometry stages are emulated through poly.
        */
       switch (pCreateInfo->pStages[i].stage) {
       case VK_SHADER_STAGE_VERTEX_BIT:
@@ -3696,6 +3866,11 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
       case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
          gfx_pipeline->stage_indices[gl_stage] = i;
          gfx_pipeline->tess.enabled = true;
+         break;
+      case VK_SHADER_STAGE_GEOMETRY_BIT:
+         gfx_pipeline->stage_indices[gl_stage] = i;
+         gfx_pipeline->gs.enabled = true;
+         gfx_pipeline->gs.api = true;
          break;
       default:
          UNREACHABLE("Unsupported stage.");

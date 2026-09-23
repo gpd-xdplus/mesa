@@ -53,7 +53,8 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
                       uint32_t in_index_size_B,
                       uint32_t prim,
                       uint32_t shape,
-                      uint32_t max_indices)
+                      uint32_t max_indices,
+                      uint32_t prefix_sum)
 {
    uint32_t count = indirect[0];
    uint32_t instance_count = indirect[1];
@@ -76,6 +77,12 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
                                  count,
                                  instance_count);
 
+   if (prefix_sum) {
+      p->count_buffer = (global uint *)poly_heap_alloc(
+         heap,
+         p->input_primitives * p->count_buffer_stride);
+   }
+
    /* The draw indexes from the heap's base. */
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
       uint32_t offs = poly_heap_alloc_offs(
@@ -93,6 +100,24 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
    grid[3] = DIV_ROUND_UP(p->grid[0], PVR_TESS_WG_SIZE);
    grid[4] = instance_count;
    grid[5] = 1;
+}
+
+/* Inclusive sums of each count word over the input primitives, the capture
+ * offsets. One invocation: poly's wide scan needs barriers this GPU lacks.
+ */
+KERNEL(1)
+cs_gs_prefix_sum(global struct poly_geometry_params *p, uint32_t count_words)
+{
+   global uint *counts = p->count_buffer;
+
+   for (uint32_t w = 0; w < count_words; ++w) {
+      uint32_t total = 0;
+
+      for (uint32_t i = 0; i < p->input_primitives; ++i) {
+         total += counts[i * count_words + w];
+         counts[i * count_words + w] = total;
+      }
+   }
 }
 
 /* One count feeding two queries. */
@@ -115,7 +140,8 @@ cs_xfb_setup_tess(constant uint32_t *tess_draw,
                   global struct poly_heap *heap,
                   uint32_t prim,
                   uint32_t shape,
-                  uint32_t max_indices)
+                  uint32_t max_indices,
+                  uint32_t prefix_sum)
 {
    uint32_t count = tess_draw[0];
 
@@ -124,6 +150,12 @@ cs_xfb_setup_tess(constant uint32_t *tess_draw,
       (uintptr_t)poly_heap_alloc(heap, poly_tcs_in_size(count, vp->outputs));
 
    poly_geometry_params_set_draw(p, prim, shape, max_indices, count, 1);
+
+   if (prefix_sum) {
+      p->count_buffer = (global uint *)poly_heap_alloc(
+         heap,
+         p->input_primitives * p->count_buffer_stride);
+   }
 
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
       uint32_t offs = poly_heap_alloc_offs(
