@@ -5,6 +5,7 @@
 
 #include "compiler/libcl/libcl_vk.h"
 #include "poly/geometry.h"
+#include "poly/prim.h"
 #include "util/macros.h"
 
 #include "pvr_tess.h"
@@ -118,6 +119,67 @@ cs_gs_prefix_sum(global struct poly_geometry_params *p, uint32_t count_words)
          counts[i * count_words + w] = total;
       }
    }
+}
+
+/* Rewrites a restarted indexed draw as a list of its primitives in the heap,
+ * with the draw record over it. Serial: poly's version needs subgroup votes.
+ */
+KERNEL(1)
+cs_gs_unroll_restart(global uint32_t *out_draw,
+                     global struct poly_heap *heap,
+                     constant uint32_t *in_draw,
+                     uint64_t index_buffer,
+                     uint32_t index_buffer_range_el,
+                     uint32_t index_size_B,
+                     uint32_t restart_index,
+                     uint32_t flatshade_first,
+                     uint32_t mode)
+{
+   uint32_t count = in_draw[0];
+   uint32_t per_prim = mesa_vertices_per_prim(mode);
+
+   /* Restarts only shrink the list, so size it as if there were none. */
+   uint32_t offs = poly_heap_alloc_offs(
+      heap,
+      u_decomposed_prims_for_vertices(mode, count) * per_prim * 4);
+   global uint32_t *out = (global uint32_t *)(heap->base + offs);
+
+   out_draw[1] = in_draw[1];
+   out_draw[2] = offs / 4;
+   out_draw[3] = in_draw[3];
+   out_draw[4] = in_draw[4];
+
+   /* poly_load_index reads element 0 for an out-of-range index and returns
+    * 0, so element 0 must stay inside the buffer.
+    */
+   uint32_t in_range_el =
+      poly_index_buffer_range_el(index_buffer_range_el, in_draw[2]);
+   uintptr_t in = index_buffer;
+   if (in_range_el)
+      in += (uintptr_t)in_draw[2] * index_size_B;
+   uint32_t out_prims = 0, start = 0;
+
+   while (start < count) {
+      uint32_t end = start;
+      while (end < count &&
+             poly_load_index(in, in_range_el, end, index_size_B) != restart_index)
+         end++;
+
+      uint32_t prims = u_decomposed_prims_for_vertices(mode, end - start);
+      for (uint32_t i = 0; i < prims; ++i) {
+         for (uint32_t v = 0; v < per_prim; ++v) {
+            uint32_t id =
+               poly_vertex_id_for_topology(mode, flatshade_first, i, v, prims);
+            out[(out_prims + i) * per_prim + v] =
+               poly_load_index(in, in_range_el, start + id, index_size_B);
+         }
+      }
+
+      out_prims += prims;
+      start = end + 1;
+   }
+
+   out_draw[0] = out_prims * per_prim;
 }
 
 /* One count feeding two queries. */

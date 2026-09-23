@@ -10528,23 +10528,72 @@ out_restore:
  * primitives in the capture buffers and counts them; the rasterization
  * shader then runs as the vertex shader and writes the captured data.
  */
+/* A restarted indexed draw, to be rewritten as a list by a kernel. */
+struct pvr_gs_unroll {
+   /* The rewritten draw's VkDrawIndexedIndirectCommand. */
+   pvr_dev_addr_t out_draw;
+   pvr_dev_addr_t in_draw;
+   uint64_t index_buffer;
+   uint32_t index_range_el;
+   uint32_t index_size_B;
+   uint32_t restart_index;
+};
+
+static VkResult pvr_gs_setup_unroll(struct pvr_cmd_buffer *cmd_buffer,
+                                    const struct pvr_tess_draw *draw,
+                                    struct pvr_gs_unroll *unroll)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+   const uint64_t offset = state->index_buffer_binding.offset;
+   const VkIndexType type = state->index_buffer_binding.type;
+   VkResult result;
+
+   *unroll = (struct pvr_gs_unroll){
+      .in_draw = draw->indirect,
+      .index_buffer = ib->dev_addr.addr + offset,
+      .index_size_B = vk_index_type_to_bytes(type),
+      .restart_index = vk_index_to_restart(type),
+   };
+
+   if (ib->vk.size > offset) {
+      unroll->index_range_el =
+         MIN2((ib->vk.size - offset) / unroll->index_size_B, UINT32_MAX);
+   }
+
+   if (!draw->indirect.addr) {
+      const VkDrawIndexedIndirectCommand cmd = {
+         .indexCount = draw->count,
+         .instanceCount = draw->instance_count,
+         .firstIndex = draw->first,
+         .vertexOffset = draw->vertex_offset,
+         .firstInstance = draw->first_instance,
+      };
+
+      result = pvr_tess_upload(cmd_buffer, &cmd, sizeof(cmd), &unroll->in_draw);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return pvr_tess_alloc(cmd_buffer,
+                         sizeof(VkDrawIndexedIndirectCommand),
+                         &unroll->out_draw);
+}
+
 static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
                              const struct pvr_tess_draw *draw)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const struct pvr_graphics_pipeline *pipeline = state->gfx_pipeline;
    struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
-   const bool indirect = !!draw->indirect.addr;
-   const enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+   bool indirect = !!draw->indirect.addr;
+   enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
    const enum poly_gs_shape shape = pipeline->gs.shape;
    pvr_dev_addr_t heap, sink;
    VkResult result;
 
    if (!indirect && (!draw->count || !draw->instance_count))
       return;
-
-   if (draw->indexed && dyn->ia.primitive_restart_enable)
-      mesa_logw_once("pvr: transform feedback ignores primitive restart");
 
    result = pvr_tess_heap(cmd_buffer, &heap);
    if (result != VK_SUCCESS)
@@ -10554,10 +10603,37 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
    if (result != VK_SUCCESS)
       return;
 
+   /* Software input assembly knows nothing of primitive restart: a kernel
+    * first rewrites the indices as a list, and the draw indexes that.
+    */
+   struct pvr_gs_unroll unroll = { 0 };
+   struct pvr_tess_draw unrolled;
+   const enum mesa_prim api_prim = prim;
+   if (draw->indexed && dyn->ia.primitive_restart_enable) {
+      result = pvr_gs_setup_unroll(cmd_buffer, draw, &unroll);
+      if (result != VK_SUCCESS)
+         return;
+
+      unrolled = (struct pvr_tess_draw){
+         .indexed = true,
+         .draw_id = draw->draw_id,
+         .indirect = unroll.out_draw,
+      };
+      draw = &unrolled;
+      indirect = true;
+      prim = u_decomposed_prim(prim);
+   }
+
    struct pvr_sw_vs_input vs_in;
    result = pvr_sw_vs_input(cmd_buffer, draw, &vs_in);
    if (result != VK_SUCCESS)
       return;
+
+   if (unroll.out_draw.addr) {
+      vs_in.index_buffer = heap.addr + PVR_TESS_HEAP_DATA_OFFSET;
+      vs_in.index_size_B = sizeof(uint32_t);
+      vs_in.index_range_el = UINT32_MAX;
+   }
 
    struct poly_vertex_params vp = {
       .index_buffer = vs_in.index_buffer,
@@ -10675,6 +10751,29 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
    state->max_shared_regs = pre->num_shared_regs;
 
    pvr_tess_heap_reset(cmd_buffer, pre, heap);
+
+   if (unroll.out_draw.addr) {
+      const struct cs_gs_unroll_restart_args args = {
+         .out_draw = unroll.out_draw.addr,
+         .heap = heap.addr,
+         .in_draw = unroll.in_draw.addr,
+         .index_buffer = unroll.index_buffer,
+         .index_buffer_range_el = unroll.index_range_el,
+         .index_size_B = unroll.index_size_B,
+         .restart_index = unroll.restart_index,
+         .flatshade_first = dyn->rs.provoking_vertex !=
+                            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
+         .mode = api_prim,
+      };
+
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_GS_UNROLL_RESTART,
+                               &args,
+                               sizeof(args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
+   }
 
    uint32_t vs_grid[3] = { 0, 0, 0 }, gs_grid[3] = { 0, 0, 0 };
    if (indirect) {
