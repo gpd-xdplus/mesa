@@ -169,6 +169,9 @@ struct pvr_graphics_pipeline {
       bool enabled;
       struct pvr_compute_pipeline vs;
       struct pvr_compute_pipeline tcs;
+
+      /* The evaluation shader as compute, when it feeds capture. */
+      struct pvr_compute_pipeline tes;
       uint64_t vs_outputs;
 
       struct pvr_tess_info info;
@@ -189,6 +192,9 @@ struct pvr_graphics_pipeline {
       /* Writes the rasterization indices; only for dynamic topologies. */
       struct pvr_compute_pipeline main;
       struct pvr_compute_pipeline pre_gs;
+
+      /* Outputs of the stage feeding the geometry shader, in memory. */
+      uint64_t producer_outputs;
 
       /* enum poly_gs_shape */
       uint32_t shape;
