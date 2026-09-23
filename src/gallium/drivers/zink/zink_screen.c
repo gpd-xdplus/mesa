@@ -1198,15 +1198,17 @@ zink_init_screen_caps(struct zink_screen *screen)
     * streamout reservation can lead to the max_varyings falling below the spec
     * required minimum value. However on specific drivers as long as the
     * outputs above this limit are only used for streamout this will still work
-    * (this is due to these drivers also not supporting geometry and
-    * tessellation shaders). So configure a value that meets the spec minimum
-    * value.
+    * (on Turnip because it has no geometry or tessellation shaders, on pvr
+    * because those stages and transform feedback are emulated and capture
+    * through memory, not through varyings). So configure a value that meets
+    * the spec minimum value.
     */
    if ((zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
         zink_driverid(screen) == VK_DRIVER_ID_MESA_TURNIP) &&
        screen->info.props.limits.maxVertexOutputComponents == 64){
-      assert(screen->info.feats.features.geometryShader == VK_FALSE);
-      assert(screen->info.feats.features.tessellationShader == VK_FALSE);
+      assert(zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
+             (screen->info.feats.features.geometryShader == VK_FALSE &&
+              screen->info.feats.features.tessellationShader == VK_FALSE));
       caps->max_varyings = 16;
    }
 
