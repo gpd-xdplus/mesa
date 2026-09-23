@@ -239,6 +239,11 @@ struct pvr_device {
    struct pvr_rt_dataset *rt_pool[PVR_RT_DATASET_POOL_SIZE];
 
    struct pvr_precomp_state precomp;
+
+   /* Bytes of the emulated-geometry heap given to each command buffer; grows
+    * when a completed command buffer is found to have needed more.
+    */
+   uint32_t tess_heap_size;
 };
 
 struct pvr_device_memory {

@@ -209,12 +209,16 @@ static void pvr_cmd_buffer_free_sub_cmds(struct pvr_cmd_buffer *cmd_buffer)
    }
 }
 
+static void pvr_tess_heap_check(struct pvr_cmd_buffer *cmd_buffer);
+
 static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
 {
    vk_free(&cmd_buffer->vk.pool->alloc,
            cmd_buffer->state.gfx_desc_state.push_set);
    vk_free(&cmd_buffer->vk.pool->alloc,
            cmd_buffer->state.compute_desc_state.push_set);
+   pvr_tess_heap_check(cmd_buffer);
+
    pvr_cmd_buffer_attachments_free(cmd_buffer);
    pvr_cmd_buffer_clear_values_free(cmd_buffer);
 
@@ -9312,8 +9316,6 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
    Emulated tessellation
  ******************************************************************************/
 
-#define PVR_TESS_HEAP_SIZE (16u * 1024u * 1024u)
-
 /* One heap per command buffer, so submissions in flight never share one. */
 static VkResult pvr_tess_heap(struct pvr_cmd_buffer *cmd_buffer,
                               pvr_dev_addr_t *heap_out)
@@ -9321,27 +9323,96 @@ static VkResult pvr_tess_heap(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
 
    if (!state->tess.heap.addr) {
+      const uint32_t size = p_atomic_read(&cmd_buffer->device->tess_heap_size);
       struct pvr_suballoc_bo *bo;
       VkResult result =
          pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
                                        cmd_buffer->device->heaps.general_heap,
-                                       PVR_TESS_HEAP_SIZE,
+                                       size,
                                        &bo);
       if (result != VK_SUCCESS)
          return result;
 
-      struct poly_heap *heap = pvr_bo_suballoc_get_map_addr(bo);
-      *heap = (struct poly_heap){
-         .base = bo->dev_addr.addr + sizeof(struct poly_heap),
-         .size = PVR_TESS_HEAP_SIZE - sizeof(struct poly_heap),
+      uint8_t *map = pvr_bo_suballoc_get_map_addr(bo);
+      *(struct poly_heap *)map = (struct poly_heap){
+         .base = bo->dev_addr.addr + PVR_TESS_HEAP_DATA_OFFSET,
+         .size = size - PVR_TESS_HEAP_DATA_OFFSET,
       };
+      *(uint32_t *)(map + PVR_TESS_HEAP_HIGH_WATER_OFFSET) = 0;
 
       state->tess.heap = bo->dev_addr;
+      state->tess.heap_map = map;
    }
 
    *heap_out = state->tess.heap;
 
    return VK_SUCCESS;
+}
+
+static void pvr_tess_dispatch_kernel(struct pvr_cmd_buffer *cmd_buffer,
+                                     struct pvr_sub_cmd_compute *pre,
+                                     enum pvr_libpoly_program program,
+                                     const void *args,
+                                     size_t args_size,
+                                     const uint32_t grid[static 3],
+                                     pvr_dev_addr_t indirect);
+
+/* The first emulated-geometry work of a render starts the heap over: each
+ * pre-render compute waits for all earlier work, so nothing still reads it.
+ */
+static void pvr_tess_heap_reset(struct pvr_cmd_buffer *cmd_buffer,
+                                struct pvr_sub_cmd_compute *pre,
+                                pvr_dev_addr_t heap)
+{
+   struct pvr_sub_cmd *gfx = cmd_buffer->state.current_sub_cmd;
+
+   assert(gfx->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (gfx->gfx.tess_heap_reset)
+      return;
+
+   const struct cs_tess_heap_reset_args args = {
+      .heap = heap.addr,
+      .high_water = heap.addr + PVR_TESS_HEAP_HIGH_WATER_OFFSET,
+   };
+
+   pvr_tess_dispatch_kernel(cmd_buffer,
+                            pre,
+                            CS_TESS_HEAP_RESET,
+                            &args,
+                            sizeof(args),
+                            (uint32_t[]){ 1, 1, 1 },
+                            PVR_DEV_ADDR_INVALID);
+   gfx->gfx.tess_heap_reset = true;
+}
+
+/* Runs once the command buffer has completed: an overflow wrote past the
+ * heap, so later command buffers get room for what this one needed.
+ */
+static void pvr_tess_heap_check(struct pvr_cmd_buffer *cmd_buffer)
+{
+   const uint8_t *map = cmd_buffer->state.tess.heap_map;
+   if (!map)
+      return;
+
+   const struct poly_heap *heap = (const struct poly_heap *)map;
+   const uint32_t used =
+      MAX2(heap->bottom, *(const uint32_t *)(map + PVR_TESS_HEAP_HIGH_WATER_OFFSET));
+   if (used <= heap->size)
+      return;
+
+   struct pvr_device *device = cmd_buffer->device;
+   const uint32_t needed = used + PVR_TESS_HEAP_DATA_OFFSET;
+   uint32_t size = p_atomic_read(&device->tess_heap_size);
+   uint32_t grown = size;
+   while (grown < needed && grown < PVR_TESS_HEAP_MAX_SIZE)
+      grown *= 2;
+
+   mesa_loge("pvr: emulated geometry heap overflowed (%u of %u bytes), "
+             "now %u bytes",
+             used,
+             heap->size,
+             grown);
+   p_atomic_cmpxchg(&device->tess_heap_size, size, grown);
 }
 
 static struct pvr_sub_cmd *
@@ -9995,7 +10066,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_tess_info *info = &pipeline->tess.info;
    struct poly_tess_params tp = {
       .heap = heap.addr,
-      .patch_coord_buffer = heap.addr + sizeof(struct poly_heap),
+      .patch_coord_buffer = heap.addr + PVR_TESS_HEAP_DATA_OFFSET,
       .tcs_per_vertex_outputs = pipeline->tess.tcs_per_vertex_outputs,
       .input_patch_size = input_patch_size,
       .output_patch_size = pipeline->tess.tcs_output_patch_size,
@@ -10099,7 +10170,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
          if (result != VK_SUCCESS)
             return;
       } else if (pipeline->gs.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-         gs_index_base = PVR_DEV_ADDR_OFFSET(heap, sizeof(struct poly_heap));
+         gs_index_base = PVR_DEV_ADDR_OFFSET(heap, PVR_TESS_HEAP_DATA_OFFSET);
       }
    }
 
@@ -10170,21 +10241,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t gfx_shared_regs = state->max_shared_regs;
    state->max_shared_regs = pre->num_shared_regs;
 
-   if (!state->tess.heap_reset) {
-      const struct cs_write_u32_args args = {
-         .address = heap.addr + offsetof(struct poly_heap, bottom),
-         .value = 0,
-      };
-
-      pvr_tess_dispatch_kernel(cmd_buffer,
-                               pre,
-                               CS_WRITE_U32,
-                               &args,
-                               sizeof(args),
-                               (uint32_t[]){ 1, 1, 1 },
-                               PVR_DEV_ADDR_INVALID);
-      state->tess.heap_reset = true;
-   }
+   pvr_tess_heap_reset(cmd_buffer, pre, heap);
 
    uint32_t vs_grid[3], tcs_grid[3], tess_grid[3];
    pvr_dev_addr_t vs_indirect = PVR_DEV_ADDR_INVALID;
@@ -10358,7 +10415,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
 
    /* The evaluation shader over the generated 32-bit indices. */
    const pvr_dev_addr_t index_base =
-      PVR_DEV_ADDR_OFFSET(heap, sizeof(struct poly_heap));
+      PVR_DEV_ADDR_OFFSET(heap, PVR_TESS_HEAP_DATA_OFFSET);
    struct ROGUE_VDMCTRL_INDEX_LIST0 list_hdr = { pvr_cmd_header(
       VDMCTRL_INDEX_LIST0) };
 
@@ -10510,7 +10567,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       if (result != VK_SUCCESS)
          return;
    } else if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-      index_base = indirect ? PVR_DEV_ADDR_OFFSET(heap, sizeof(struct poly_heap))
+      index_base = indirect ? PVR_DEV_ADDR_OFFSET(heap, PVR_TESS_HEAP_DATA_OFFSET)
                             : PVR_DEV_ADDR(p.output_index_buffer);
    }
 
@@ -10546,21 +10603,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t gfx_shared_regs = state->max_shared_regs;
    state->max_shared_regs = pre->num_shared_regs;
 
-   if (!state->tess.heap_reset) {
-      const struct cs_write_u32_args args = {
-         .address = heap.addr + offsetof(struct poly_heap, bottom),
-         .value = 0,
-      };
-
-      pvr_tess_dispatch_kernel(cmd_buffer,
-                               pre,
-                               CS_WRITE_U32,
-                               &args,
-                               sizeof(args),
-                               (uint32_t[]){ 1, 1, 1 },
-                               PVR_DEV_ADDR_INVALID);
-      state->tess.heap_reset = true;
-   }
+   pvr_tess_heap_reset(cmd_buffer, pre, heap);
 
    uint32_t vs_grid[3] = { 0, 0, 0 }, gs_grid[3] = { 0, 0, 0 };
    if (indirect) {

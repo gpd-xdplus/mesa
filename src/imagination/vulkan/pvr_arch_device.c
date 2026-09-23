@@ -11,6 +11,7 @@
  */
 
 #include "pvr_device.h"
+#include "pvr_tess.h"
 #include "util/os_misc.h"
 #include "pvr_mrt.h"
 #include "pvr_spm.h"
@@ -765,6 +766,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.general_heap,
                             device,
                             PVR_SUBALLOCATOR_GENERAL_SIZE);
+   device->tess_heap_size = PVR_TESS_HEAP_MIN_SIZE;
    pvr_bo_suballocator_init(&device->suballoc_pds,
                             device->heaps.pds_heap,
                             device,
