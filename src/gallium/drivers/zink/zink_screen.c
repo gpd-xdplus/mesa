@@ -1011,6 +1011,8 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->glsl_feature_level_compatibility =
    caps->glsl_feature_level = 460;
    caps->fs_sample_variables = true;
+   /* ES 3.1 shaders are fully supported; this unlocks primitive bounding box. */
+   caps->essl_feature_level = 310;
 
    caps->compute = true;
 
