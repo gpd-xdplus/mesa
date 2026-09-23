@@ -3766,22 +3766,60 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
       unpck = false;
       break;
 
-   /* Just consume/treat as 32-bit for now. */
-   /* TODO: support non-32 bit vars. */
+   case nir_op_b2i8:
+   case nir_op_b2i16:
+      return pco_bcsel(&tctx->b,
+                       pco_ref_bits(dest, 32),
+                       src,
+                       pco_one,
+                       pco_zero);
+
+   /* Small ints live in 32-bit registers with undefined high bits. */
+   case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
+   case nir_op_u2u8:
    case nir_op_u2u16:
-   case nir_op_u2u32:
+   case nir_op_u2u32: {
+      unsigned src_bits = pco_ref_get_bits(src);
+      unsigned dest_bits = pco_ref_get_bits(dest);
+
       dest = pco_ref_bits(dest, 32);
       src = pco_ref_bits(src, 32);
-      return pco_mov(&tctx->b, dest, src);
+
+      if (src_bits >= dest_bits)
+         return pco_mov(&tctx->b, dest, src);
+
+      pco_ref width = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, width, pco_ref_imm32(src_bits));
+
+      if (op == nir_op_i2i16 || op == nir_op_i2i32)
+         return pco_ibfe(&tctx->b, dest, src, pco_zero, width);
+
+      return pco_ubfe(&tctx->b, dest, src, pco_zero, width);
+   }
 
    case nir_op_i2f32:
-   case nir_op_u2f32:
+   case nir_op_u2f32: {
+      unsigned src_bits = pco_ref_get_bits(src);
+      if (src_bits < 32) {
+         pco_ref width = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, width, pco_ref_imm32(src_bits));
+
+         pco_ref ext = pco_ref_new_ssa32(tctx->func);
+         if (op == nir_op_i2f32)
+            pco_ibfe(&tctx->b, ext, pco_ref_bits(src, 32), pco_zero, width);
+         else
+            pco_ubfe(&tctx->b, ext, pco_ref_bits(src, 32), pco_zero, width);
+
+         src = ext;
+      }
+
       roundzero = tctx->ftz32b;
       pck_fmt = (op == nir_op_u2f32) ? PCO_PCK_FMT_U32 : PCO_PCK_FMT_S32;
       unpck = true;
       break;
+   }
 
    default:
       UNREACHABLE("Unsupported conversion op.");
@@ -4129,9 +4167,13 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
    case nir_op_i2f32:
+   case nir_op_b2i8:
+   case nir_op_b2i16:
+   case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_i2i32:
    case nir_op_u2f32:
+   case nir_op_u2u8:
    case nir_op_u2u16:
    case nir_op_u2u32:
       instr = trans_conv(tctx, alu->op, dest, src[0]);

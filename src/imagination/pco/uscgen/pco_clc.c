@@ -14,8 +14,10 @@
 #include "nir/nir_builder_opcodes.h"
 #include "nir/nir_intrinsics.h"
 #include "nir/nir_precompiled.h"
+#include "nir/nir_serialize.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
+#include "util/blob.h"
 #include "util/macros.h"
 
 #include <assert.h>
@@ -28,6 +30,9 @@
 #include <sys/mman.h>
 
 #define CLC_PREFIX "pco_usclib"
+
+/* Conservative, precompiled kernels keep their local memory small. */
+#define CLC_CDM_MAX_LOCAL_MEM_SIZE_REGS 1024U
 
 #define VS_PREFIX "vs_"
 #define FS_PREFIX "fs_"
@@ -270,7 +275,88 @@ static nir_def *load_kernel_input(nir_builder *b,
                                   unsigned bit_size,
                                   unsigned base)
 {
-   return nir_load_preamble(b, num_components, bit_size, .base = base);
+   /* Arguments are packed from shared register 0, dword aligned. */
+   assert(!(base % 4));
+   unsigned reg = base / 4;
+
+   if (bit_size == 64) {
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < num_components; ++c) {
+         nir_def *lo_hi = nir_load_preamble(b, 2, 32, .base = reg + c * 2);
+         comps[c] = nir_pack_64_2x32(b, lo_hi);
+      }
+
+      return nir_vec(b, comps, num_components);
+   }
+
+   if (bit_size < 32) {
+      assert(num_components == 1);
+      nir_def *arg = nir_load_preamble(b, 1, 32, .base = reg);
+      return nir_u2uN(b, arg, bit_size);
+   }
+
+   return nir_load_preamble(b, num_components, bit_size, .base = reg);
+}
+
+static void alloc_val(pco_range *sys_vals,
+                      unsigned *counter,
+                      gl_system_value sys_val,
+                      unsigned dwords)
+{
+   sys_vals[sys_val] = (pco_range){ .start = *counter, .count = dwords };
+   *counter += dwords;
+}
+
+/* The same layout as the driver's compute pipelines. */
+static void setup_cs_data(pco_data *data, nir_shader *nir)
+{
+   const BITSET_WORD *read = nir->info.system_values_read;
+
+   if (BITSET_TEST(read, SYSTEM_VALUE_LOCAL_INVOCATION_INDEX)) {
+      alloc_val(data->common.sys_vals,
+                &data->common.vtxins,
+                SYSTEM_VALUE_LOCAL_INVOCATION_INDEX,
+                1);
+   }
+
+   const gl_system_value coeff_sys_vals[] = {
+      SYSTEM_VALUE_WORKGROUP_ID,
+      SYSTEM_VALUE_NUM_WORKGROUPS,
+   };
+
+   for (unsigned u = 0; u < ARRAY_SIZE(coeff_sys_vals); ++u) {
+      if (!BITSET_TEST(read, coeff_sys_vals[u]))
+         continue;
+
+      if (data->common.coeffs & 1)
+         ++data->common.coeffs;
+
+      alloc_val(data->common.sys_vals,
+                &data->common.coeffs,
+                coeff_sys_vals[u],
+                3);
+   }
+
+   assert(!data->cs.global_shmem);
+   data->cs.zero_shmem = nir->info.zero_initialize_shared_memory;
+   data->cs.shmem.count = nir->info.shared_size;
+   data->cs.shmem.start = data->common.coeffs;
+   data->common.coeffs += data->cs.shmem.count;
+   data->cs.shmem.count >>= 2;
+
+   data->common.spill_info = (pco_range){
+      .start = data->common.shareds,
+      .count = 3,
+   };
+   data->common.shareds += 3;
+
+   if (data->common.scratch) {
+      data->common.scratch_info = (pco_range){
+         .start = data->common.shareds,
+         .count = 3,
+      };
+      data->common.shareds += 3;
+   }
 }
 
 /**
@@ -286,6 +372,9 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    pco_preprocess_nir(ctx, nir, data);
    pco_lower_nir(ctx, nir, data);
    pco_postprocess_nir(ctx, nir, data);
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      setup_cs_data(data, nir);
 
    pco_shader *shader = pco_trans_nir(ctx, nir, data, NULL);
    pco_process_ir(ctx, shader);
@@ -319,18 +408,76 @@ static inline bool is_shader_common(const char *name)
    return !strcmp(&name[name_len - suffix_len], COMMON_SUFFIX);
 }
 
+/* Device-specific kernels are not built for the common device. */
+static const char *first_device;
+
 static const char *
 remap_variant(nir_function *func, UNUSED unsigned variant, const char *target)
 {
-   return is_shader_common(func->name) ? COMMON_DEVICE : target;
+   if (is_shader_common(func->name))
+      return COMMON_DEVICE;
+
+   if (first_device && !strcmp(target, COMMON_DEVICE))
+      return first_device;
+
+   return target;
+}
+
+static void *map_spirv(const char *spv_file, off_t *spirv_len)
+{
+   int fd = open(spv_file, O_RDONLY);
+   if (fd < 0) {
+      fprintf(stderr, "Failed to open %s\n", spv_file);
+      return NULL;
+   }
+
+   *spirv_len = lseek(fd, 0, SEEK_END);
+   assert(*spirv_len % 4 == 0);
+
+   void *spirv_map = mmap(NULL, *spirv_len, PROT_READ, MAP_PRIVATE, fd, 0);
+   close(fd);
+
+   if (spirv_map == MAP_FAILED) {
+      fprintf(stderr,
+              "Failed to mmap the file: errno=%d, %s\n",
+              errno,
+              strerror(errno));
+      return NULL;
+   }
+
+   return spirv_map;
+}
+
+static void setup_usclib(pco_ctx *ctx, nir_shader *lib)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, lib, true);
+   pco_ctx_setup_usclib(ctx, blob.data, blob.size);
+   blob_finish(&blob);
 }
 
 int main(int argc, char *argv[argc])
 {
+   const char *prefix = CLC_PREFIX;
+   const char *usclib_file = NULL;
+
+   while (argc > 2 && !strncmp(argv[1], "--", 2)) {
+      if (!strcmp(argv[1], "--prefix"))
+         prefix = argv[2];
+      else if (!strcmp(argv[1], "--usclib"))
+         usclib_file = argv[2];
+      else
+         break;
+
+      argv += 2;
+      argc -= 2;
+   }
+
    if (argc < 4) {
       fprintf(
          stderr,
-         "Usage: %s <input SPIR-V> <output header> <output source> [device(s...)]\n",
+         "Usage: %s [--prefix <name>] [--usclib <usclib SPIR-V>] <input SPIR-V> <output header> <output source> [device(s...)]\n",
          argv[0]);
 
       return 1;
@@ -363,6 +510,9 @@ int main(int argc, char *argv[argc])
       device_ids[d] = pvr_get_packed_bvnc(&device_infos[d]);
    }
 
+   if (num_devices)
+      first_device = device_names[0];
+
    /* Common device. */
    devices[num_devices] = ralloc_strdup(devices, COMMON_DEVICE);
    device_names[num_devices] = ralloc_strdup(device_names, COMMON_DEVICE);
@@ -375,27 +525,14 @@ int main(int argc, char *argv[argc])
    /* Dummy device runtime info (just zeroes).
     * None of the precompiled shaders will be using any related functionality.
     */
-   struct pvr_device_runtime_info dev_runtime_info = { 0 };
+   struct pvr_device_runtime_info dev_runtime_info = {
+      .cdm_max_local_mem_size_regs = CLC_CDM_MAX_LOCAL_MEM_SIZE_REGS,
+   };
 
-   int fd = open(spv_file, O_RDONLY);
-   if (fd < 0) {
-      fprintf(stderr, "Failed to open %s\n", spv_file);
+   off_t spirv_len;
+   void *spirv_map = map_spirv(spv_file, &spirv_len);
+   if (!spirv_map)
       goto err_free_mem_ctx;
-   }
-
-   off_t spirv_len = lseek(fd, 0, SEEK_END);
-   assert(spirv_len % 4 == 0);
-
-   void *spirv_map = mmap(NULL, spirv_len, PROT_READ, MAP_PRIVATE, fd, 0);
-   close(fd);
-
-   if (spirv_map == MAP_FAILED) {
-      fprintf(stderr,
-              "Failed to mmap the file: errno=%d, %s\n",
-              errno,
-              strerror(errno));
-      goto err_free_mem_ctx;
-   }
 
    FILE *fp_hdr = fopen(hdr_file, "w");
    if (!fp_hdr) {
@@ -416,20 +553,33 @@ int main(int argc, char *argv[argc])
 
    pco_ctx *ctx = pco_ctx_create(NULL, &dev_runtime_info, mem_ctx);
    nir_shader *nir = spv_to_nir(mem_ctx, spirv_map, spirv_len);
-   struct nir_precomp_opts opts = { 0 };
+   struct nir_precomp_opts opts = { .arg_align_B = 4 };
+
+   if (usclib_file) {
+      off_t usclib_len;
+      void *usclib_map = map_spirv(usclib_file, &usclib_len);
+      if (!usclib_map)
+         goto err_close_src;
+
+      setup_usclib(ctx, spv_to_nir(mem_ctx, usclib_map, usclib_len));
+      munmap(usclib_map, usclib_len);
+   } else {
+      setup_usclib(ctx, nir);
+   }
 
    nir_precomp_print_target_enum_map(fp_src,
                                      fp_hdr,
-                                     CLC_PREFIX,
+                                     prefix,
                                      num_devices,
                                      (const char **)device_names,
                                      device_ids);
 
-   nir_precomp_print_program_enum(fp_hdr, nir, CLC_PREFIX);
+   nir_precomp_print_program_enum(fp_hdr, nir, prefix);
    nir_precomp_print_dispatch_macros(fp_hdr, &opts, nir);
 
    nir_foreach_entrypoint (func, nir) {
       unsigned num_variants = nir_precomp_nr_variants(func);
+      struct nir_precomp_layout layout = nir_precomp_derive_layout(&opts, func);
 
       nir_precomp_print_layout_struct(fp_hdr, &opts, func);
 
@@ -478,11 +628,19 @@ int main(int argc, char *argv[argc])
             if (is_common && d != (num_devices - 1))
                continue;
 
+            if (!is_common && first_device && d == (num_devices - 1))
+               continue;
+
             pco_ctx_update_dev_info(ctx, &device_infos[d]);
 
             nir_shader *clone = nir_shader_clone(NULL, s);
 
-            pco_data data = { 0 };
+            pco_data data = {
+               .common.shareds = layout.size_B / 4,
+            };
+
+            if (stage == MESA_SHADER_COMPUTE && !is_common)
+               data.cs.instance_check = true;
             pco_shader *shader = build_shader(ctx, clone, &data);
             pco_precomp_data precomp_data = pco_get_precomp_data(shader);
 
@@ -514,17 +672,17 @@ int main(int argc, char *argv[argc])
    }
 
    for (unsigned d = 0; d < num_devices; ++d) {
-      nir_precomp_print_extern_binary_map(fp_hdr, CLC_PREFIX, device_names[d]);
+      nir_precomp_print_extern_binary_map(fp_hdr, prefix, device_names[d]);
       nir_precomp_print_binary_map(fp_src,
                                    nir,
-                                   CLC_PREFIX,
+                                   prefix,
                                    device_names[d],
                                    remap_variant);
    }
 
    nir_precomp_print_target_binary_map(fp_src,
                                        fp_hdr,
-                                       CLC_PREFIX,
+                                       prefix,
                                        num_devices,
                                        (const char **)device_names);
 
@@ -536,7 +694,7 @@ int main(int argc, char *argv[argc])
       exec_node_remove(&func->node);
    }
 
-   nir_precomp_print_nir(fp_src, fp_hdr, nir, CLC_PREFIX, "nir");
+   nir_precomp_print_nir(fp_src, fp_hdr, nir, prefix, "nir");
 
    ralloc_free(mem_ctx);
    munmap(spirv_map, spirv_len);
@@ -544,6 +702,9 @@ int main(int argc, char *argv[argc])
    fclose(fp_hdr);
 
    return 0;
+
+err_close_src:
+   fclose(fp_src);
 
 err_close_hdr:
    fclose(fp_hdr);

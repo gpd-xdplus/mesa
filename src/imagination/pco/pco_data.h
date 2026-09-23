@@ -137,6 +137,9 @@ typedef struct _pco_cs_data {
    pco_range shmem;
    bool zero_shmem;
    bool global_shmem;
+
+   /* Instances past the workgroup size must not run the shader. */
+   bool instance_check;
 } pco_cs_data;
 
 /** PCO image descriptor metadata. */
@@ -257,6 +260,9 @@ typedef struct _pco_common_data {
       bool preamble; /** Does the shader have a preamble shader? */
    } uses;
 
+   /* Stage whose descriptors and push constants the shader uses. */
+   mesa_shader_stage api_stage;
+
    bool robust_buffer_access;
    bool robust_image_access;
    bool robust_vertex_input;
@@ -289,9 +295,31 @@ typedef struct PACKED _pco_precomp_data {
 
    uint8_t pad[1];
 
+   /* Register positions, PCO_PRECOMP_NONE if unused. */
+   uint8_t local_idx_vtxin;
+   uint8_t wg_id_coeff;
+   uint8_t num_wgs_coeff;
+   uint8_t spill_info_shared;
+   uint8_t scratch_info_shared;
+
+   uint8_t zero_shmem : 1;
+   uint8_t uses_barriers : 1;
+   uint8_t uses_atomics : 1;
+   uint8_t pad2 : 5;
+
+   uint16_t spilled_temps;
+   uint16_t scratch_B;
+   uint16_t wg_size;
+
+   uint16_t shmem_coeff;
+   uint16_t shmem_dwords;
+
    uint32_t binary[];
 } pco_precomp_data;
-static_assert(sizeof(pco_precomp_data) == 8, "sizeof(pco_precomp_data) != 8");
+static_assert(sizeof(pco_precomp_data) == 24,
+              "sizeof(pco_precomp_data) != 24");
+
+#define PCO_PRECOMP_NONE 0xffu
 
 pco_precomp_data pco_get_precomp_data(pco_shader *shader);
 

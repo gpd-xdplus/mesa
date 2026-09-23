@@ -306,6 +306,16 @@ pco_data *pco_shader_data(pco_shader *shader)
  * \param[in] shader PCO shader.
  * \return The precompilation data.
  */
+static inline uint8_t precomp_reg(const pco_range *sys_vals,
+                                  gl_system_value sys_val)
+{
+   if (!sys_vals[sys_val].count)
+      return PCO_PRECOMP_NONE;
+
+   assert(sys_vals[sys_val].start < PCO_PRECOMP_NONE);
+   return sys_vals[sys_val].start;
+}
+
 pco_precomp_data pco_get_precomp_data(pco_shader *shader)
 {
    assert(pco_shader_binary_size(shader));
@@ -313,12 +323,42 @@ pco_precomp_data pco_get_precomp_data(pco_shader *shader)
    unsigned size_dwords = pco_shader_binary_size(shader) / sizeof(uint32_t);
    assert(size_dwords <= UINT16_MAX);
 
+   const pco_common_data *common = &shader->data.common;
+   const pco_range *sys_vals = common->sys_vals;
+   const struct shader_info *info = &shader->nir->info;
+   bool is_cs = shader->stage == MESA_SHADER_COMPUTE;
+
+   assert(common->spilled_temps <= UINT16_MAX);
+   assert(common->scratch <= UINT16_MAX);
+
    return (pco_precomp_data){
-      .temps = shader->data.common.temps,
-      .vtxins = shader->data.common.vtxins,
-      .coeffs = shader->data.common.coeffs,
-      .shareds = shader->data.common.shareds,
+      .temps = common->temps,
+      .vtxins = common->vtxins,
+      .coeffs = common->coeffs,
+      .shareds = common->shareds,
       .size_dwords = size_dwords,
+
+      .local_idx_vtxin = precomp_reg(sys_vals, SYSTEM_VALUE_LOCAL_INVOCATION_INDEX),
+      .wg_id_coeff = precomp_reg(sys_vals, SYSTEM_VALUE_WORKGROUP_ID),
+      .num_wgs_coeff = precomp_reg(sys_vals, SYSTEM_VALUE_NUM_WORKGROUPS),
+      .spill_info_shared = common->spill_info.count ? common->spill_info.start
+                                                    : PCO_PRECOMP_NONE,
+      .scratch_info_shared = common->scratch_info.count
+                                ? common->scratch_info.start
+                                : PCO_PRECOMP_NONE,
+
+      .zero_shmem = is_cs && shader->data.cs.zero_shmem,
+      .uses_barriers = common->uses.barriers,
+      .uses_atomics = common->uses.atomics,
+
+      .spilled_temps = common->spilled_temps,
+      .scratch_B = common->scratch,
+      .wg_size = is_cs ? info->workgroup_size[0] * info->workgroup_size[1] *
+                            info->workgroup_size[2]
+                       : 0,
+
+      .shmem_coeff = is_cs ? shader->data.cs.shmem.start : 0,
+      .shmem_dwords = is_cs ? shader->data.cs.shmem.count : 0,
    };
 }
 

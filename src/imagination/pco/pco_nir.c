@@ -509,6 +509,106 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
    return true;
 }
 
+static bool lower_printf(nir_builder *b,
+                         nir_intrinsic_instr *intr,
+                         UNUSED void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_printf &&
+       intr->intrinsic != nir_intrinsic_printf_abort) {
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   /* An abort stops the invocation, so nothing after it runs. */
+   if (intr->intrinsic == nir_intrinsic_printf_abort) {
+      nir_push_if(b, nir_imm_true(b));
+      nir_jump(b, nir_jump_halt);
+      nir_pop_if(b, NULL);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+
+   nir_def_replace(&intr->def, nir_imm_int(b, 0));
+
+   return true;
+}
+
+static bool pco_nir_lower_printf(nir_shader *nir)
+{
+   if (!nir_shader_intrinsics_pass(nir, lower_printf, nir_metadata_none, NULL))
+      return false;
+
+   NIR_PASS(_, nir, nir_lower_halt_to_return);
+   NIR_PASS(_, nir, nir_lower_returns);
+
+   return true;
+}
+
+static nir_mem_access_size_align
+mem_access_size_align_cb(UNUSED nir_intrinsic_op intrin,
+                         uint8_t bytes,
+                         UNUSED uint8_t bit_size,
+                         UNUSED uint32_t align_mul,
+                         UNUSED uint32_t align_offset,
+                         UNUSED bool offset_is_const,
+                         UNUSED enum gl_access_qualifier access,
+                         UNUSED const void *cb_data)
+{
+   return (nir_mem_access_size_align){
+      .num_components = MIN2(DIV_ROUND_UP(bytes, 4), 4),
+      .bit_size = 32,
+      .align = 4,
+      .shift = nir_mem_access_shift_method_scalar,
+   };
+}
+
+static inline bool is_small_int(unsigned bit_size)
+{
+   return bit_size == 8 || bit_size == 16;
+}
+
+static unsigned lower_bit_size_cb(const nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type == nir_instr_type_phi)
+      return is_small_int(nir_instr_as_phi(instr)->def.bit_size) ? 32 : 0;
+
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (nir_op_infos[alu->op].is_conversion)
+      return 0;
+
+   if (is_small_int(alu->def.bit_size))
+      return 32;
+
+   for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s)
+      if (is_small_int(alu->src[s].src.ssa->bit_size))
+         return 32;
+
+   return 0;
+}
+
+/* Dword-sized memory access through 2x32 addresses, 32-bit small ints. */
+static void lower_mem_access(nir_shader *nir)
+{
+   NIR_PASS(_, nir, pco_nir_lower_printf);
+
+   NIR_PASS(_,
+            nir,
+            nir_lower_mem_access_bit_sizes,
+            &(nir_lower_mem_access_bit_sizes_options){
+               .modes = nir_var_mem_global | nir_var_mem_constant |
+                        nir_var_mem_shared | nir_var_function_temp |
+                        nir_var_shader_temp,
+               .callback = mem_access_size_align_cb,
+               .may_lower_unaligned_stores_to_atomics = true,
+            });
+   NIR_PASS(_, nir, pco_nir_lower_global_2x32);
+   NIR_PASS(_, nir, nir_lower_bit_size, lower_bit_size_cb, NULL);
+}
+
 static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    bool progress;
@@ -546,6 +646,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
 
       NIR_PASS(progress, nir, nir_lower_int64);
+      NIR_PASS(progress, nir, nir_lower_64bit_phis);
 
       NIR_PASS(progress, nir, nir_opt_phi_precision);
       NIR_PASS(progress, nir, nir_lower_alu);
@@ -602,8 +703,10 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       nir_shader_intrinsics_pass(nir, check_mem_writes, nir_metadata_all, NULL);
 
-   if (nir->info.stage == MESA_SHADER_COMPUTE && !internal)
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       (!internal || data->cs.instance_check)) {
       NIR_PASS(_, nir, pco_nir_compute_instance_check);
+   }
 
    if (internal)
       NIR_PASS(_, nir, nir_lower_returns);
@@ -671,6 +774,8 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir,
             nir_split_array_vars,
             nir_var_function_temp | nir_var_shader_temp);
+
+   lower_mem_access(nir);
 
    pco_nir_opt(ctx, nir, data, true);
 
@@ -1202,6 +1307,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL,
             NULL);
 
+   lower_mem_access(nir);
+
    if (data->common.robust_buffer_access || data->common.robust_image_access) {
       NIR_PASS(_,
                nir,
@@ -1462,6 +1569,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    pco_nir_opt(ctx, nir, data, false);
 
+   NIR_PASS(_, nir, nir_lower_bit_size, lower_bit_size_cb, NULL);
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
 
    /* Temporary: lower phi undefs to zero because at this stage we don't want to
