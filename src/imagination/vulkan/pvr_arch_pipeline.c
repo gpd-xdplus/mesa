@@ -3236,6 +3236,17 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       vs = &pco_shaders[MESA_SHADER_GEOMETRY];
    }
 
+   /* Stages run as compute ahead of the render share memory with the next
+    * dispatch of the same job, and the rasterization shader reads it.
+    */
+   for (unsigned slot = 0; slot < PVR_SLOTS; slot++) {
+      if (nir_shaders[slot] &&
+          (nir_shaders[slot]->info.stage == MESA_SHADER_COMPUTE ||
+           (xfb && slot == MESA_SHADER_GEOMETRY))) {
+         shader_data[slot].common.coherent_memory = true;
+      }
+   }
+
    /* With tessellation or capture, only the hardware vertex shader and the
     * fragment shader pass varyings; the other stages go through memory.
     */

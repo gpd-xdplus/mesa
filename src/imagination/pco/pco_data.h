@@ -264,6 +264,11 @@ typedef struct _pco_common_data {
    mesa_shader_stage api_stage;
 
    bool robust_buffer_access;
+
+   /* Global stores write through the per-USC cache: for data other
+    * dispatches of the same job read.
+    */
+   bool coherent_memory;
    bool robust_image_access;
    bool robust_vertex_input;
    bool null_descriptor;

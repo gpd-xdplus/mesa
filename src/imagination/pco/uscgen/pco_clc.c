@@ -639,8 +639,11 @@ int main(int argc, char *argv[argc])
                .common.shareds = layout.size_B / 4,
             };
 
-            if (stage == MESA_SHADER_COMPUTE && !is_common)
+            /* Driver kernels hand data to the next dispatch of their job. */
+            if (stage == MESA_SHADER_COMPUTE && !is_common) {
                data.cs.instance_check = true;
+               data.common.coherent_memory = true;
+            }
             pco_shader *shader = build_shader(ctx, clone, &data);
             pco_precomp_data precomp_data = pco_get_precomp_data(shader);
 
