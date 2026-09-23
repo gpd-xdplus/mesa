@@ -2046,6 +2046,11 @@ static void pvr_setup_descriptors(pco_data *data,
 
          assert(!(count % 4));
          count = count / 4;
+
+         /* Driver data past the application's ranges is loaded by constant
+          * offset.
+          */
+         count = MAX2(count, data->common.push_consts.const_used);
       }
 
       data->common.push_consts.range = (pco_range){

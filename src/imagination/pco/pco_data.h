@@ -187,6 +187,7 @@ typedef struct _pco_push_const_data {
    pco_range range; /** Push constant range. */
 
    unsigned used;
+   unsigned const_used; /** End of the constant-offset loads. */
 } pco_push_const_data;
 
 #define PCO_MAX_PROMOTED_UBOS 4U
