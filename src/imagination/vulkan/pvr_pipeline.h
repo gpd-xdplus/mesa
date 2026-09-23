@@ -16,6 +16,7 @@
 
 #include "vk_object.h"
 #include "vk_graphics_state.h"
+#include "vk_synchronization.h"
 
 #include "pvr_common.h"
 #include "pvr_csb.h"
@@ -209,11 +210,16 @@ pvr_stage_mask(VkPipelineStageFlags2 stage_mask)
    if (stage_mask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
       return PVR_PIPELINE_STAGE_ALL_BITS;
 
+   stage_mask = vk_expand_pipeline_stage_flags2(stage_mask);
+
    if (stage_mask & (VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
       stages |= PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS;
 
    if (stage_mask & (VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
                      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
                      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
                      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
