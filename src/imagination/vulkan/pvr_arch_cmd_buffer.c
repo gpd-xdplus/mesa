@@ -9717,6 +9717,216 @@ static VkResult pvr_sw_vs_input(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+static VkResult pvr_xfb_sink(struct pvr_cmd_buffer *cmd_buffer,
+                             pvr_dev_addr_t *sink_out)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   if (!state->xfb.sink.addr) {
+      static const uint8_t zeros[PVR_SINK_SIZE] = { 0 };
+      VkResult result =
+         pvr_tess_upload(cmd_buffer, zeros, sizeof(zeros), &state->xfb.sink);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   *sink_out = state->xfb.sink;
+
+   return VK_SUCCESS;
+}
+
+/* Where a draw through poly's geometry path counts its primitives. */
+struct pvr_gs_counters {
+   pvr_dev_addr_t pgq;
+   pvr_dev_addr_t tfq;
+
+   /* With both queries active pre_gs counts here, and a kernel adds. */
+   pvr_dev_addr_t shared;
+};
+
+/* Capture bindings, offsets and counters into the geometry parameters.
+ * Unbound or inactive capture writes nothing and moves no offset.
+ */
+static VkResult pvr_gs_fill_capture(struct pvr_cmd_buffer *cmd_buffer,
+                                    pvr_dev_addr_t sink,
+                                    struct poly_geometry_params *p,
+                                    struct pvr_gs_counters *counters)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const uint64_t scratch = sink.addr + PVR_SINK_RW_OFFSET;
+
+   for (unsigned i = 0; i < PVR_MAX_XFB_BUFFERS; i++) {
+      if (state->xfb.active && state->xfb.buffers[i].addr.addr) {
+         p->xfb_base_original[i] = state->xfb.buffers[i].addr.addr;
+         p->xfb_size[i] = state->xfb.buffers[i].size;
+         p->xfb_offs_ptrs[i] = state->xfb.offsets.addr + i * sizeof(uint32_t);
+      } else {
+         p->xfb_offs_ptrs[i] = sink.addr;
+      }
+   }
+
+   for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; i++) {
+      p->prims_generated_counter[i] = scratch;
+      p->xfb_prims_generated_counter[i] = scratch;
+      p->xfb_overflow[i] = scratch;
+   }
+   p->xfb_any_overflow = scratch;
+
+   /* A transform feedback query counts only while capture is active. */
+   *counters = (struct pvr_gs_counters){
+      .pgq = state->counted_queries.prims_generated[0],
+      .tfq = state->xfb.active ? state->counted_queries.xfb[0]
+                               : PVR_DEV_ADDR_INVALID,
+   };
+
+   if (counters->tfq.addr)
+      p->xfb_prims_generated_counter[0] = counters->tfq.addr;
+
+   if (counters->pgq.addr && counters->tfq.addr) {
+      static const uint32_t zero = 0;
+      VkResult result =
+         pvr_tess_upload(cmd_buffer, &zero, sizeof(zero), &counters->shared);
+      if (result != VK_SUCCESS)
+         return result;
+
+      p->prims_generated_counter[0] = counters->shared.addr;
+   } else if (counters->pgq.addr) {
+      p->prims_generated_counter[0] = counters->pgq.addr;
+   } else if (counters->tfq.addr) {
+      p->prims_generated_counter[0] = counters->tfq.addr + sizeof(uint32_t);
+   }
+
+   return VK_SUCCESS;
+}
+
+/* The geometry shader when it writes indices, then pre_gs. */
+static void pvr_gs_dispatch(struct pvr_cmd_buffer *cmd_buffer,
+                            struct pvr_sub_cmd_compute *pre,
+                            const struct pvr_graphics_pipeline *pipeline,
+                            const uint32_t gs_grid[static 3],
+                            pvr_dev_addr_t gs_indirect,
+                            const struct pvr_gs_counters *counters)
+{
+   if (pipeline->gs.main.shader_state.shader_bo) {
+      pvr_tess_dispatch_stage(cmd_buffer,
+                              pre,
+                              &pipeline->gs.main,
+                              gs_grid,
+                              gs_indirect);
+   }
+
+   pvr_tess_dispatch_stage(cmd_buffer,
+                           pre,
+                           &pipeline->gs.pre_gs,
+                           (uint32_t[]){ 1, 1, 1 },
+                           PVR_DEV_ADDR_INVALID);
+
+   if (counters->shared.addr) {
+      const struct cs_add_counter_args args = {
+         .a = counters->pgq.addr,
+         .b = counters->tfq.addr + sizeof(uint32_t),
+         .src = counters->shared.addr,
+      };
+
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_ADD_COUNTER,
+                               &args,
+                               sizeof(args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
+   }
+}
+
+static VkIndexType pvr_gs_index_type(const struct pvr_graphics_pipeline *pipeline)
+{
+   return pipeline->gs.shape == POLY_GS_SHAPE_STATIC_INDEXED
+             ? VK_INDEX_TYPE_UINT8
+             : VK_INDEX_TYPE_UINT32;
+}
+
+/* The state the rasterization draw replaces, and gives back after. */
+struct pvr_gs_saved_state {
+   VkPrimitiveTopology topology;
+   bool restart;
+   VkIndexType index_type;
+};
+
+static void pvr_gs_override_state(struct pvr_cmd_buffer *cmd_buffer,
+                                  const struct pvr_graphics_pipeline *pipeline,
+                                  struct pvr_gs_saved_state *saved)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+   const bool indexed = poly_gs_indexed(pipeline->gs.shape);
+
+   *saved = (struct pvr_gs_saved_state){
+      .topology = dyn->ia.primitive_topology,
+      .restart = dyn->ia.primitive_restart_enable,
+      .index_type = state->index_buffer_binding.type,
+   };
+
+   dyn->ia.primitive_topology = pvr_gs_topology(pipeline->gs.rast_prim);
+   dyn->ia.primitive_restart_enable = indexed;
+   state->index_buffer_binding.type = pvr_gs_index_type(pipeline);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+
+   pvr_update_draw_state(state,
+                         &(struct pvr_cmd_buffer_draw_state){
+                            .draw_indirect = true,
+                            .draw_indexed = indexed,
+                         });
+}
+
+static void pvr_gs_restore_state(struct pvr_cmd_buffer *cmd_buffer,
+                                 const struct pvr_gs_saved_state *saved)
+{
+   struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+
+   dyn->ia.primitive_topology = saved->topology;
+   dyn->ia.primitive_restart_enable = saved->restart;
+   cmd_buffer->state.index_buffer_binding.type = saved->index_type;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+}
+
+/* The rasterization draw; its record is in the geometry parameters. */
+static void pvr_gs_emit_draw(struct pvr_cmd_buffer *cmd_buffer,
+                             const struct pvr_graphics_pipeline *pipeline,
+                             pvr_dev_addr_t p_addr,
+                             pvr_dev_addr_t index_base)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd_buffer->vk.dynamic_graphics_state;
+   const bool indexed = poly_gs_indexed(pipeline->gs.shape);
+   const VkIndexType index_type = pvr_gs_index_type(pipeline);
+   struct ROGUE_VDMCTRL_INDEX_LIST0 list_hdr = { pvr_cmd_header(
+      VDMCTRL_INDEX_LIST0) };
+
+   list_hdr.primitive_topology =
+      pvr_get_hw_primitive_topology(dyn->ia.primitive_topology);
+   list_hdr.index_count_present = true;
+
+   if (indexed) {
+      list_hdr.index_size = pvr_vdmctrl_index_size_from_type(index_type);
+      list_hdr.index_addr_present = true;
+      list_hdr.index_base_addrmsb = index_base;
+   }
+
+   pvr_write_draw_indirect_vdm_stream(
+      cmd_buffer,
+      &state->current_sub_cmd->gfx.control_stream,
+      index_base,
+      indexed ? vk_index_type_to_bytes(index_type) : 0,
+      &list_hdr,
+      PVR_DEV_ADDR_OFFSET(p_addr, offsetof(struct poly_geometry_params, draw)),
+      indexed,
+      1,
+      0);
+}
+
 /* Vertex and control shaders, then the tessellator, all as compute ahead of
  * the render; the evaluation shader runs as an indexed indirect draw.
  */
@@ -9842,13 +10052,69 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
    if (result != VK_SUCCESS)
       return;
 
-   /* Per-draw values follow the application's push constants. */
-   const struct pvr_tess_push push = {
+   /* With capture the evaluation shader runs as compute too, its outputs
+    * feeding poly's geometry path; its vertex parameters are sized on the
+    * GPU from the tessellator's output.
+    */
+   const bool gs = pipeline->gs.enabled;
+   pvr_dev_addr_t sink = PVR_DEV_ADDR_INVALID;
+   pvr_dev_addr_t vp_tes_addr = PVR_DEV_ADDR_INVALID;
+   pvr_dev_addr_t p_addr = PVR_DEV_ADDR_INVALID;
+   pvr_dev_addr_t gs_grids = PVR_DEV_ADDR_INVALID;
+   pvr_dev_addr_t gs_index_base = PVR_DEV_ADDR_INVALID;
+   struct pvr_gs_counters counters = { 0 };
+
+   if (gs) {
+      result = pvr_xfb_sink(cmd_buffer, &sink);
+      if (result != VK_SUCCESS)
+         return;
+
+      const struct poly_vertex_params vp_tes = {
+         .outputs = pipeline->gs.producer_outputs,
+      };
+      struct poly_geometry_params p;
+      poly_geometry_params_init(&p, pipeline->tess.prim, (uint32_t[]){ 1, 1, 1 });
+
+      result = pvr_gs_fill_capture(cmd_buffer, sink, &p, &counters);
+      if (result != VK_SUCCESS)
+         return;
+
+      result = pvr_tess_upload(cmd_buffer, &vp_tes, sizeof(vp_tes), &vp_tes_addr);
+      if (result != VK_SUCCESS)
+         return;
+
+      result = pvr_tess_upload(cmd_buffer, &p, sizeof(p), &p_addr);
+      if (result != VK_SUCCESS)
+         return;
+
+      result = pvr_tess_alloc(cmd_buffer, 6 * sizeof(uint32_t), &gs_grids);
+      if (result != VK_SUCCESS)
+         return;
+
+      if (pipeline->gs.shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+         result = pvr_tess_upload(cmd_buffer,
+                                  pipeline->gs.topology,
+                                  pipeline->gs.max_indices,
+                                  &gs_index_base);
+         if (result != VK_SUCCESS)
+            return;
+      } else if (pipeline->gs.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+         gs_index_base = PVR_DEV_ADDR_OFFSET(heap, sizeof(struct poly_heap));
+      }
+   }
+
+   /* Per-draw values follow the application's push constants. The hardware
+    * vertex shader sees the evaluation shader's vertex parameters when it
+    * is poly's rasterization shader.
+    */
+   struct pvr_tess_push push = {
       .tess_params = tp_addr.addr,
-      .vertex_params = vp_addr.addr,
+      .vertex_params = gs ? vp_tes_addr.addr : vp_addr.addr,
       .vb_table = vb_table.addr,
       .first_vertex_addr = first_vertex_addr.addr,
       .base_instance_addr = base_instance_addr.addr,
+      .geometry_params = p_addr.addr,
+      .sink = sink.addr,
       .index_size_B = index_size_B,
       .draw_id = draw->draw_id,
    };
@@ -9864,23 +10130,33 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
 
    /* The render sees the tessellator's primitives, not patches. */
    const VkPrimitiveTopology patch_topology = dyn->ia.primitive_topology;
-   dyn->ia.primitive_topology = pvr_tess_topology(pipeline->tess.prim);
-   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   struct pvr_gs_saved_state gs_saved;
 
-   /* The indices keep the tessellator's order, so the face flips instead. */
+   /* The indices keep the tessellator's order, so the face flips instead;
+    * with capture the evaluation shader applies the order as it loads them.
+    */
    const VkFrontFace front_face = dyn->rs.front_face;
-   if (tp.ccw) {
-      dyn->rs.front_face = front_face == VK_FRONT_FACE_CLOCKWISE
-                              ? VK_FRONT_FACE_COUNTER_CLOCKWISE
-                              : VK_FRONT_FACE_CLOCKWISE;
-      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
-   }
+   const bool flip_face = tp.ccw && !gs;
 
-   pvr_update_draw_state(state,
-                         &(struct pvr_cmd_buffer_draw_state){
-                            .draw_indirect = true,
-                            .draw_indexed = true,
-                         });
+   if (gs) {
+      pvr_gs_override_state(cmd_buffer, pipeline, &gs_saved);
+   } else {
+      dyn->ia.primitive_topology = pvr_tess_topology(pipeline->tess.prim);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+
+      if (flip_face) {
+         dyn->rs.front_face = front_face == VK_FRONT_FACE_CLOCKWISE
+                                 ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                                 : VK_FRONT_FACE_CLOCKWISE;
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
+      }
+
+      pvr_update_draw_state(state,
+                            &(struct pvr_cmd_buffer_draw_state){
+                               .draw_indirect = true,
+                               .draw_indexed = true,
+                            });
+   }
 
    result = pvr_validate_draw_state(cmd_buffer);
    if (result != VK_SUCCESS)
@@ -9956,6 +10232,15 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       tess_grid[2] = 1;
    }
 
+   /* The vertex and control shaders read the vertex shader's parameters. */
+   if (gs) {
+      push.vertex_params = vp_addr.addr;
+      memcpy(push_consts->data + PVR_TESS_PUSH_OFFSET, &push, sizeof(push));
+      push_consts->dirty = true;
+      pvr_cmd_upload_push_consts(cmd_buffer,
+                                 PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY);
+   }
+
    pvr_tess_dispatch_stage(cmd_buffer,
                            pre,
                            &pipeline->tess.vs,
@@ -9966,6 +10251,14 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
                            &pipeline->tess.tcs,
                            tcs_grid,
                            tcs_indirect);
+
+   if (gs) {
+      push.vertex_params = vp_tes_addr.addr;
+      memcpy(push_consts->data + PVR_TESS_PUSH_OFFSET, &push, sizeof(push));
+      push_consts->dirty = true;
+      pvr_cmd_upload_push_consts(cmd_buffer,
+                                 PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY);
+   }
 
    const enum pvr_libpoly_program tessellator =
       info->mode == TESS_PRIMITIVE_QUADS       ? CS_TESS_QUAD
@@ -9995,7 +10288,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
 
    const pvr_dev_addr_t prims_counter =
       state->counted_queries.prims_generated[0];
-   if (prims_counter.addr) {
+   if (prims_counter.addr && !gs) {
       const struct cs_count_tess_prims_args prims_args = {
          .counter = prims_counter.addr,
          .draw = out_draws.addr,
@@ -10021,6 +10314,44 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
                             sizeof(write_args),
                             tess_grid,
                             tess_indirect);
+
+   if (gs) {
+      const struct cs_xfb_setup_tess_args setup_args = {
+         .tess_draw = out_draws.addr,
+         .vp = vp_tes_addr.addr,
+         .p = p_addr.addr,
+         .grid = gs_grids.addr,
+         .heap = heap.addr,
+         .prim = pipeline->tess.prim,
+         .shape = pipeline->gs.shape,
+         .max_indices = pipeline->gs.max_indices,
+      };
+
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_XFB_SETUP_TESS,
+                               &setup_args,
+                               sizeof(setup_args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
+      pvr_tess_dispatch_stage(cmd_buffer,
+                              pre,
+                              &pipeline->tess.tes,
+                              (uint32_t[]){ 0, 0, 0 },
+                              gs_grids);
+      pvr_gs_dispatch(cmd_buffer,
+                      pre,
+                      pipeline,
+                      (uint32_t[]){ 0, 0, 0 },
+                      PVR_DEV_ADDR_OFFSET(gs_grids, 3 * sizeof(uint32_t)),
+                      &counters);
+
+      pre->num_shared_regs = state->max_shared_regs;
+      state->max_shared_regs = gfx_shared_regs;
+
+      pvr_gs_emit_draw(cmd_buffer, pipeline, p_addr, gs_index_base);
+      goto out_restore;
+   }
 
    pre->num_shared_regs = state->max_shared_regs;
    state->max_shared_regs = gfx_shared_regs;
@@ -10055,31 +10386,18 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
                                       0);
 
 out_restore:
+   if (gs) {
+      pvr_gs_restore_state(cmd_buffer, &gs_saved);
+      return;
+   }
+
    dyn->ia.primitive_topology = patch_topology;
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
 
-   if (tp.ccw) {
+   if (flip_face) {
       dyn->rs.front_face = front_face;
       BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
    }
-}
-
-static VkResult pvr_xfb_sink(struct pvr_cmd_buffer *cmd_buffer,
-                             pvr_dev_addr_t *sink_out)
-{
-   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
-
-   if (!state->xfb.sink.addr) {
-      static const uint8_t zeros[PVR_SINK_SIZE] = { 0 };
-      VkResult result =
-         pvr_tess_upload(cmd_buffer, zeros, sizeof(zeros), &state->xfb.sink);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-
-   *sink_out = state->xfb.sink;
-
-   return VK_SUCCESS;
 }
 
 /* The vertex shader as compute, then poly's pre_gs, which places this draw's
@@ -10094,6 +10412,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
    struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
    const bool indirect = !!draw->indirect.addr;
    const enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+   const enum poly_gs_shape shape = pipeline->gs.shape;
    pvr_dev_addr_t heap, sink;
    VkResult result;
 
@@ -10120,7 +10439,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       .index_buffer = vs_in.index_buffer,
       .index_size_B = vs_in.index_size_B,
       .index_buffer_range_el = vs_in.index_range_el,
-      .outputs = pipeline->tess.vs_outputs,
+      .outputs = pipeline->gs.producer_outputs,
    };
 
    struct poly_geometry_params p;
@@ -10130,24 +10449,12 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       poly_vertex_params_set_draw(&vp, draw->count, draw->instance_count);
       poly_geometry_params_set_draw(&p,
                                     prim,
-                                    pipeline->gs.shape,
+                                    shape,
                                     pipeline->gs.max_indices,
                                     draw->count,
                                     draw->instance_count);
       if (!p.input_primitives)
          return;
-
-      if (pipeline->gs.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-         pvr_dev_addr_t indices;
-         result = pvr_tess_alloc(cmd_buffer,
-                                 p.input_primitives * pipeline->gs.max_indices *
-                                    sizeof(uint32_t),
-                                 &indices);
-         if (result != VK_SUCCESS)
-            return;
-
-         p.output_index_buffer = indices.addr;
-      }
 
       pvr_dev_addr_t out;
       result = pvr_tess_alloc(cmd_buffer,
@@ -10158,48 +10465,24 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
          return;
 
       vp.output_buffer = out.addr;
-   }
 
-   /* Unbound or inactive capture writes nothing and moves no offset. */
-   const uint64_t scratch = sink.addr + PVR_SINK_RW_OFFSET;
-   for (unsigned i = 0; i < PVR_MAX_XFB_BUFFERS; i++) {
-      if (state->xfb.active && state->xfb.buffers[i].addr.addr) {
-         p.xfb_base_original[i] = state->xfb.buffers[i].addr.addr;
-         p.xfb_size[i] = state->xfb.buffers[i].size;
-         p.xfb_offs_ptrs[i] = state->xfb.offsets.addr + i * sizeof(uint32_t);
-      } else {
-         p.xfb_offs_ptrs[i] = sink.addr;
+      if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+         pvr_dev_addr_t indices;
+         result = pvr_tess_alloc(cmd_buffer,
+                                 p.input_primitives * pipeline->gs.max_indices *
+                                    sizeof(uint32_t),
+                                 &indices);
+         if (result != VK_SUCCESS)
+            return;
+
+         p.output_index_buffer = indices.addr;
       }
    }
 
-   for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; i++) {
-      p.prims_generated_counter[i] = scratch;
-      p.xfb_prims_generated_counter[i] = scratch;
-      p.xfb_overflow[i] = scratch;
-   }
-   p.xfb_any_overflow = scratch;
-
-   /* A transform feedback query counts only while capture is active. */
-   const pvr_dev_addr_t pgq = state->counted_queries.prims_generated[0];
-   const pvr_dev_addr_t tfq = state->xfb.active ? state->counted_queries.xfb[0]
-                                                : PVR_DEV_ADDR_INVALID;
-   pvr_dev_addr_t shared_count = PVR_DEV_ADDR_INVALID;
-
-   if (tfq.addr)
-      p.xfb_prims_generated_counter[0] = tfq.addr;
-
-   if (pgq.addr && tfq.addr) {
-      static const uint32_t zero = 0;
-      result = pvr_tess_upload(cmd_buffer, &zero, sizeof(zero), &shared_count);
-      if (result != VK_SUCCESS)
-         return;
-
-      p.prims_generated_counter[0] = shared_count.addr;
-   } else if (pgq.addr) {
-      p.prims_generated_counter[0] = pgq.addr;
-   } else if (tfq.addr) {
-      p.prims_generated_counter[0] = tfq.addr + sizeof(uint32_t);
-   }
+   struct pvr_gs_counters counters;
+   result = pvr_gs_fill_capture(cmd_buffer, sink, &p, &counters);
+   if (result != VK_SUCCESS)
+      return;
 
    pvr_dev_addr_t vp_addr, p_addr;
    result = pvr_tess_upload(cmd_buffer, &vp, sizeof(vp), &vp_addr);
@@ -10218,13 +10501,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    /* What the rasterization draw indexes, if anything. */
-   const enum poly_gs_shape shape = pipeline->gs.shape;
-   const bool indexed = poly_gs_indexed(shape);
-   const VkIndexType index_type = shape == POLY_GS_SHAPE_STATIC_INDEXED
-                                     ? VK_INDEX_TYPE_UINT8
-                                     : VK_INDEX_TYPE_UINT32;
    pvr_dev_addr_t index_base = PVR_DEV_ADDR_INVALID;
-
    if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
       result = pvr_tess_upload(cmd_buffer,
                                pipeline->gs.topology,
@@ -10255,22 +10532,8 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       MAX2(push_consts->bytes_updated, PVR_TESS_PUSH_END);
    push_consts->dirty = true;
 
-   /* The render draws the geometry shader's primitives, not the API's. */
-   const VkPrimitiveTopology api_topology = dyn->ia.primitive_topology;
-   const bool api_restart = dyn->ia.primitive_restart_enable;
-   const VkIndexType api_index_type = state->index_buffer_binding.type;
-
-   dyn->ia.primitive_topology = pvr_gs_topology(pipeline->gs.rast_prim);
-   dyn->ia.primitive_restart_enable = indexed;
-   state->index_buffer_binding.type = index_type;
-   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
-   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
-
-   pvr_update_draw_state(state,
-                         &(struct pvr_cmd_buffer_draw_state){
-                            .draw_indirect = true,
-                            .draw_indexed = indexed,
-                         });
+   struct pvr_gs_saved_state saved;
+   pvr_gs_override_state(cmd_buffer, pipeline, &saved);
 
    result = pvr_validate_draw_state(cmd_buffer);
    if (result != VK_SUCCESS)
@@ -10299,7 +10562,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       state->tess.heap_reset = true;
    }
 
-   uint32_t vs_grid[3] = { 0, 0, 0 };
+   uint32_t vs_grid[3] = { 0, 0, 0 }, gs_grid[3] = { 0, 0, 0 };
    if (indirect) {
       const struct cs_xfb_setup_indirect_args args = {
          .vp = vp_addr.addr,
@@ -10326,83 +10589,28 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       vs_grid[0] = DIV_ROUND_UP(draw->count, PVR_TESS_VS_WG_SIZE);
       vs_grid[1] = draw->instance_count;
       vs_grid[2] = 1;
+
+      gs_grid[0] = DIV_ROUND_UP(p.grid[0], PVR_TESS_WG_SIZE);
+      gs_grid[1] = p.grid[1];
+      gs_grid[2] = 1;
    }
 
    pvr_tess_dispatch_stage(cmd_buffer, pre, &pipeline->tess.vs, vs_grid, grid);
-
-   if (pipeline->gs.main.shader_state.shader_bo) {
-      uint32_t gs_grid[3] = { 0, 0, 0 };
-      if (!indirect) {
-         gs_grid[0] = DIV_ROUND_UP(p.grid[0], PVR_TESS_WG_SIZE);
-         gs_grid[1] = p.grid[1];
-         gs_grid[2] = 1;
-      }
-
-      pvr_tess_dispatch_stage(
-         cmd_buffer,
-         pre,
-         &pipeline->gs.main,
-         gs_grid,
-         indirect ? PVR_DEV_ADDR_OFFSET(grid, 3 * sizeof(uint32_t))
-                  : PVR_DEV_ADDR_INVALID);
-   }
-
-   pvr_tess_dispatch_stage(cmd_buffer,
-                           pre,
-                           &pipeline->gs.pre_gs,
-                           (uint32_t[]){ 1, 1, 1 },
-                           PVR_DEV_ADDR_INVALID);
-
-   if (shared_count.addr) {
-      const struct cs_add_counter_args args = {
-         .a = pgq.addr,
-         .b = tfq.addr + sizeof(uint32_t),
-         .src = shared_count.addr,
-      };
-
-      pvr_tess_dispatch_kernel(cmd_buffer,
-                               pre,
-                               CS_ADD_COUNTER,
-                               &args,
-                               sizeof(args),
-                               (uint32_t[]){ 1, 1, 1 },
-                               PVR_DEV_ADDR_INVALID);
-   }
+   pvr_gs_dispatch(cmd_buffer,
+                   pre,
+                   pipeline,
+                   gs_grid,
+                   indirect ? PVR_DEV_ADDR_OFFSET(grid, 3 * sizeof(uint32_t))
+                            : PVR_DEV_ADDR_INVALID,
+                   &counters);
 
    pre->num_shared_regs = state->max_shared_regs;
    state->max_shared_regs = gfx_shared_regs;
 
-   /* The draw record is in the geometry parameters, CPU- or GPU-written. */
-   struct ROGUE_VDMCTRL_INDEX_LIST0 list_hdr = { pvr_cmd_header(
-      VDMCTRL_INDEX_LIST0) };
-
-   list_hdr.primitive_topology =
-      pvr_get_hw_primitive_topology(dyn->ia.primitive_topology);
-   list_hdr.index_count_present = true;
-
-   if (indexed) {
-      list_hdr.index_size = pvr_vdmctrl_index_size_from_type(index_type);
-      list_hdr.index_addr_present = true;
-      list_hdr.index_base_addrmsb = index_base;
-   }
-
-   pvr_write_draw_indirect_vdm_stream(
-      cmd_buffer,
-      &state->current_sub_cmd->gfx.control_stream,
-      index_base,
-      indexed ? vk_index_type_to_bytes(index_type) : 0,
-      &list_hdr,
-      PVR_DEV_ADDR_OFFSET(p_addr, offsetof(struct poly_geometry_params, draw)),
-      indexed,
-      1,
-      0);
+   pvr_gs_emit_draw(cmd_buffer, pipeline, p_addr, index_base);
 
 out_restore:
-   dyn->ia.primitive_topology = api_topology;
-   dyn->ia.primitive_restart_enable = api_restart;
-   state->index_buffer_binding.type = api_index_type;
-   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
-   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   pvr_gs_restore_state(cmd_buffer, &saved);
 }
 
 /* Draws whose vertex shader runs as compute ahead of the render. */

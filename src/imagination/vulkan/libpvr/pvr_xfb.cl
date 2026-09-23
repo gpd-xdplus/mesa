@@ -102,3 +102,43 @@ cs_add_counter(global uint32_t *a, global uint32_t *b, constant uint32_t *src)
    *a += *src;
    *b += *src;
 }
+
+/* Sizes a captured tessellated draw from the tessellator's index count: the
+ * evaluation shader runs once per index, then the geometry path. The grids
+ * are fetched past the cache: store write-through.
+ */
+KERNEL(1)
+cs_xfb_setup_tess(constant uint32_t *tess_draw,
+                  global struct poly_vertex_params *vp,
+                  global struct poly_geometry_params *p,
+                  volatile global uint32_t *grid,
+                  global struct poly_heap *heap,
+                  uint32_t prim,
+                  uint32_t shape,
+                  uint32_t max_indices)
+{
+   uint32_t count = tess_draw[0];
+
+   poly_vertex_params_set_draw(vp, count, 1);
+   vp->output_buffer =
+      (uintptr_t)poly_heap_alloc(heap, poly_tcs_in_size(count, vp->outputs));
+
+   poly_geometry_params_set_draw(p, prim, shape, max_indices, count, 1);
+
+   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      uint32_t offs = poly_heap_alloc_offs(
+         heap,
+         p->input_primitives * max_indices * sizeof(uint32_t));
+
+      p->output_index_buffer = (global uint *)(heap->base + offs);
+      p->draw.first_index = offs / sizeof(uint32_t);
+   }
+
+   grid[0] = DIV_ROUND_UP(count, PVR_TESS_VS_WG_SIZE);
+   grid[1] = 1;
+   grid[2] = 1;
+
+   grid[3] = DIV_ROUND_UP(p->grid[0], PVR_TESS_WG_SIZE);
+   grid[4] = 1;
+   grid[5] = 1;
+}
