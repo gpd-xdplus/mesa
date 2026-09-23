@@ -407,9 +407,7 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
 
    if (desc->layout == UTIL_FORMAT_LAYOUT_PLAIN &&
        desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB) {
-      if (desc->is_array && vk_format != VK_FORMAT_R32G32B32_UINT &&
-          vk_format != VK_FORMAT_R32G32B32_SINT &&
-          vk_format != VK_FORMAT_R32G32B32_SFLOAT) {
+      if (desc->is_array) {
          flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
       } else if (vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
                  vk_format == VK_FORMAT_A2B10G10R10_UINT_PACK32) {
