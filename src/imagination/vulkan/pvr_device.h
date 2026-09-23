@@ -241,6 +241,11 @@ struct pvr_device {
 struct pvr_device_memory {
    struct vk_device_memory vk;
    struct pvr_winsys_bo *bo;
+
+   /* Whole-allocation GPU mapping that buffers bind into, made on first use. */
+   simple_mtx_t vma_mtx;
+   struct pvr_winsys_vma *vma;
+   pvr_dev_addr_t dev_addr;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,

@@ -343,6 +343,9 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    if (!mem)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   simple_mtx_init(&mem->vma_mtx, mtx_plain);
+   mem->vma = NULL;
+
    vk_foreach_struct_const (sType, ext, pAllocateInfo->pNext) {
       switch ((unsigned)sType) {
       case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
@@ -536,6 +539,11 @@ void pvr_FreeMemory(VkDevice _device,
                         mem_type->heapIndex,
                         mem->bo->size);
 
+   if (mem->vma)
+      pvr_unbind_memory(device, mem->vma);
+
+   simple_mtx_destroy(&mem->vma_mtx);
+
    device->ws->ops->buffer_destroy(mem->bo);
 
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
@@ -704,6 +712,31 @@ void pvr_unbind_memory(struct pvr_device *device, struct pvr_winsys_vma *vma)
    device->ws->ops->heap_free(vma);
 }
 
+/* Maps the whole allocation once so that buffer binds need no GPU VM map of
+ * their own; a suballocator creates and binds buffers constantly.
+ */
+static VkResult pvr_memory_get_dev_addr(struct pvr_device *device,
+                                        struct pvr_device_memory *mem,
+                                        pvr_dev_addr_t *const dev_addr_out)
+{
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&mem->vma_mtx);
+   if (!mem->vma) {
+      result = pvr_bind_memory(device,
+                               mem,
+                               0,
+                               mem->bo->size,
+                               device->heaps.general_heap->page_size,
+                               &mem->vma,
+                               &mem->dev_addr);
+   }
+   *dev_addr_out = mem->dev_addr;
+   simple_mtx_unlock(&mem->vma_mtx);
+
+   return result;
+}
+
 VkResult pvr_BindBufferMemory2(VkDevice _device,
                                uint32_t bindInfoCount,
                                const VkBindBufferMemoryInfo *pBindInfos)
@@ -714,18 +747,33 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
    for (i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
+      VkResult result;
 
-      VkResult result = pvr_bind_memory(device,
-                                        mem,
-                                        pBindInfos[i].memoryOffset,
-                                        buffer->vk.size,
-                                        buffer->alignment,
-                                        &buffer->vma,
-                                        &buffer->dev_addr);
+      if (!(device->cache_disable & 32) &&
+          !(pBindInfos[i].memoryOffset % buffer->alignment)) {
+         pvr_dev_addr_t mem_addr;
+
+         result = pvr_memory_get_dev_addr(device, mem, &mem_addr);
+         if (result == VK_SUCCESS) {
+            buffer->vma = NULL;
+            buffer->dev_addr =
+               PVR_DEV_ADDR_OFFSET(mem_addr, pBindInfos[i].memoryOffset);
+            continue;
+         }
+      }
+
+      result = pvr_bind_memory(device,
+                               mem,
+                               pBindInfos[i].memoryOffset,
+                               buffer->vk.size,
+                               buffer->alignment,
+                               &buffer->vma,
+                               &buffer->dev_addr);
       if (result != VK_SUCCESS) {
          while (i--) {
             VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
-            pvr_unbind_memory(device, buffer->vma);
+            if (buffer->vma)
+               pvr_unbind_memory(device, buffer->vma);
          }
 
          return result;
