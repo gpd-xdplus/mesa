@@ -122,6 +122,10 @@ struct pvr_pipeline {
    enum pvr_pipeline_type type;
    struct vk_pipeline_layout *layout;
    VkPipelineCreateFlags2KHR pipeline_flags;
+
+   /* The compiled shaders came from a pipeline cache. */
+   bool cache_hit;
+   uint32_t cache_key_prefix;
 };
 
 struct pvr_compute_pipeline {
