@@ -131,6 +131,11 @@ static bool pvr_xfb_supported(const struct pvr_device_info *dev_info)
    return pvr_precomp_supported(dev_info) && PVR_IS_DEBUG_SET(XFB);
 }
 
+static bool pvr_gs_supported(const struct pvr_device_info *dev_info)
+{
+   return pvr_precomp_supported(dev_info) && PVR_IS_DEBUG_SET(GS);
+}
+
 static void pvr_physical_device_get_supported_extensions(
    struct vk_device_extension_table *extensions,
    struct pvr_instance *instance,
@@ -283,6 +288,7 @@ static void pvr_physical_device_get_supported_features(
    const bool tess =
       pvr_precomp_supported(dev_info) && PVR_IS_DEBUG_SET(TESS);
    const bool xfb = pvr_xfb_supported(dev_info);
+   const bool gs = pvr_gs_supported(dev_info);
 
    *features = (struct vk_features){
       /* Vulkan 1.0 */
@@ -290,7 +296,7 @@ static void pvr_physical_device_get_supported_features(
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      .geometryShader = false,
+      .geometryShader = gs,
       .tessellationShader = tess,
       .sampleRateShading = true,
       .dualSrcBlend = false,
@@ -313,7 +319,7 @@ static void pvr_physical_device_get_supported_features(
       .pipelineStatisticsQuery = false,
       .vertexPipelineStoresAndAtomics = true,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize = tess,
+      .shaderTessellationAndGeometryPointSize = tess || gs,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -674,6 +680,7 @@ static bool pvr_physical_device_get_properties(
 
    const bool tess =
       pvr_precomp_supported(dev_info) && PVR_IS_DEBUG_SET(TESS);
+   const bool gs = pvr_gs_supported(dev_info);
 
    UNUSED const uint32_t sub_pixel_precision =
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;
@@ -778,12 +785,14 @@ static bool pvr_physical_device_get_properties(
       .maxTessellationEvaluationOutputComponents = tess ? 64U : 0U,
 
       /* Geometry Shader Limits */
-      /* Requires geometryShader */
-      .maxGeometryShaderInvocations = 0U,
-      .maxGeometryInputComponents = 0U,
-      .maxGeometryOutputComponents = 0U,
-      .maxGeometryOutputVertices = 0U,
-      .maxGeometryTotalOutputComponents = 0U,
+      /* Requires geometryShader; the spec minima, as the output buffers and
+       * index stride scale with them.
+       */
+      .maxGeometryShaderInvocations = gs ? 32U : 0U,
+      .maxGeometryInputComponents = gs ? 64U : 0U,
+      .maxGeometryOutputComponents = gs ? 64U : 0U,
+      .maxGeometryOutputVertices = gs ? 256U : 0U,
+      .maxGeometryTotalOutputComponents = gs ? 1024U : 0U,
 
       /* Fragment Shader Limits */
       .maxFragmentInputComponents = 64U,

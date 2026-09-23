@@ -182,16 +182,25 @@ struct pvr_graphics_pipeline {
       enum mesa_prim prim;
    } tess;
 
-   /* Transform feedback through poly's passthrough geometry shader: the
-    * vertex shader runs as compute (tess.vs), pre_gs advances the capture
-    * state, and poly's rasterization shader is the hardware vertex shader.
+   /* The geometry stage through poly: the application's geometry shader, or
+    * for transform feedback poly's passthrough one. The producing stage runs
+    * as compute (tess.vs or tess.tes), pre_gs advances the capture state and
+    * poly's rasterization shader is the hardware vertex shader.
     */
    struct {
       bool enabled;
 
+      /* The application supplied the geometry shader. */
+      bool api;
+
       /* Writes the rasterization indices; only for dynamic topologies. */
       struct pvr_compute_pipeline main;
       struct pvr_compute_pipeline pre_gs;
+
+      /* Counts what each input primitive emits, when that is not static. */
+      struct pvr_compute_pipeline count;
+      uint32_t count_words;
+      bool prefix_sum;
 
       /* Outputs of the stage feeding the geometry shader, in memory. */
       uint64_t producer_outputs;

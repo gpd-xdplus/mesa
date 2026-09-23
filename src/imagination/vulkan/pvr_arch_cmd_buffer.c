@@ -3326,7 +3326,8 @@ void PVR_PER_ARCH(CmdPushConstants2KHR)(
    if (pPushConstantsInfo->stageFlags &
        (VK_SHADER_STAGE_VERTEX_BIT |
         VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) {
+        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+        VK_SHADER_STAGE_GEOMETRY_BIT)) {
       update_push_constants(
          &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY],
          pPushConstantsInfo->offset,
@@ -9870,20 +9871,72 @@ static VkResult pvr_gs_fill_capture(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
-/* The geometry shader when it writes indices, then pre_gs. */
+/* Where the count shader writes: one word per stream and input primitive
+ * when capture needs their prefix sums (sized by the setup kernel when the
+ * primitive count is on the GPU), else one block the invocations add into.
+ */
+static VkResult pvr_gs_counts(struct pvr_cmd_buffer *cmd_buffer,
+                              const struct pvr_graphics_pipeline *pipeline,
+                              struct poly_geometry_params *p,
+                              bool sized)
+{
+   const uint32_t words = pipeline->gs.count_words;
+   pvr_dev_addr_t counts;
+   VkResult result;
+
+   p->count_buffer_stride = words * sizeof(uint32_t);
+   if (!words)
+      return VK_SUCCESS;
+
+   if (!pipeline->gs.prefix_sum) {
+      static const uint32_t zeros[4] = { 0 };
+      result = pvr_tess_upload(cmd_buffer, zeros, sizeof(zeros), &counts);
+   } else if (sized) {
+      result = pvr_tess_alloc(cmd_buffer,
+                              p->input_primitives * p->count_buffer_stride,
+                              &counts);
+   } else {
+      return VK_SUCCESS;
+   }
+
+   if (result == VK_SUCCESS)
+      p->count_buffer = counts.addr;
+
+   return result;
+}
+
+/* Counts, their prefix sums, pre_gs, then the geometry shader when it
+ * writes indices.
+ */
 static void pvr_gs_dispatch(struct pvr_cmd_buffer *cmd_buffer,
                             struct pvr_sub_cmd_compute *pre,
                             const struct pvr_graphics_pipeline *pipeline,
+                            pvr_dev_addr_t p_addr,
                             const uint32_t gs_grid[static 3],
                             pvr_dev_addr_t gs_indirect,
                             const struct pvr_gs_counters *counters)
 {
-   if (pipeline->gs.main.shader_state.shader_bo) {
+   if (pipeline->gs.count.shader_state.shader_bo) {
       pvr_tess_dispatch_stage(cmd_buffer,
                               pre,
-                              &pipeline->gs.main,
+                              &pipeline->gs.count,
                               gs_grid,
                               gs_indirect);
+   }
+
+   if (pipeline->gs.prefix_sum) {
+      const struct cs_gs_prefix_sum_args args = {
+         .p = p_addr.addr,
+         .count_words = pipeline->gs.count_words,
+      };
+
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_GS_PREFIX_SUM,
+                               &args,
+                               sizeof(args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
    }
 
    pvr_tess_dispatch_stage(cmd_buffer,
@@ -9891,6 +9944,14 @@ static void pvr_gs_dispatch(struct pvr_cmd_buffer *cmd_buffer,
                            &pipeline->gs.pre_gs,
                            (uint32_t[]){ 1, 1, 1 },
                            PVR_DEV_ADDR_INVALID);
+
+   if (pipeline->gs.main.shader_state.shader_bo) {
+      pvr_tess_dispatch_stage(cmd_buffer,
+                              pre,
+                              &pipeline->gs.main,
+                              gs_grid,
+                              gs_indirect);
+   }
 
    if (counters->shared.addr) {
       const struct cs_add_counter_args args = {
@@ -10150,6 +10211,10 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       if (result != VK_SUCCESS)
          return;
 
+      result = pvr_gs_counts(cmd_buffer, pipeline, &p, false);
+      if (result != VK_SUCCESS)
+         return;
+
       result = pvr_tess_upload(cmd_buffer, &vp_tes, sizeof(vp_tes), &vp_tes_addr);
       if (result != VK_SUCCESS)
          return;
@@ -10382,6 +10447,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
          .prim = pipeline->tess.prim,
          .shape = pipeline->gs.shape,
          .max_indices = pipeline->gs.max_indices,
+         .prefix_sum = pipeline->gs.prefix_sum,
       };
 
       pvr_tess_dispatch_kernel(cmd_buffer,
@@ -10399,6 +10465,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       pvr_gs_dispatch(cmd_buffer,
                       pre,
                       pipeline,
+                      p_addr,
                       (uint32_t[]){ 0, 0, 0 },
                       PVR_DEV_ADDR_OFFSET(gs_grids, 3 * sizeof(uint32_t)),
                       &counters);
@@ -10541,6 +10608,10 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
    if (result != VK_SUCCESS)
       return;
 
+   result = pvr_gs_counts(cmd_buffer, pipeline, &p, !indirect);
+   if (result != VK_SUCCESS)
+      return;
+
    pvr_dev_addr_t vp_addr, p_addr;
    result = pvr_tess_upload(cmd_buffer, &vp, sizeof(vp), &vp_addr);
    if (result != VK_SUCCESS)
@@ -10619,6 +10690,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
          .prim = prim,
          .shape = shape,
          .max_indices = pipeline->gs.max_indices,
+         .prefix_sum = pipeline->gs.prefix_sum,
       };
 
       pvr_tess_dispatch_kernel(cmd_buffer,
@@ -10642,6 +10714,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
    pvr_gs_dispatch(cmd_buffer,
                    pre,
                    pipeline,
+                   p_addr,
                    gs_grid,
                    indirect ? PVR_DEV_ADDR_OFFSET(grid, 3 * sizeof(uint32_t))
                             : PVR_DEV_ADDR_INVALID,
