@@ -10,11 +10,18 @@
 #include "compiler/nir/nir_builder.h"
 #include "pco_internal.h"
 
+struct lower_null_descriptors_state {
+   pco_nir_lower_null_descriptor_options options;
+   const pco_common_data *common;
+};
+
 static nir_def *get_is_null(nir_builder *b,
                             nir_instr *instr,
                             nir_def **def,
-                            pco_nir_lower_null_descriptor_options options)
+                            const struct lower_null_descriptors_state *state)
 {
+   pco_nir_lower_null_descriptor_options options = state->options;
+
    bool is_deref = false;
    *def = NULL;
 
@@ -37,6 +44,10 @@ static nir_def *get_is_null(nir_builder *b,
       case nir_intrinsic_get_ubo_size:
       case nir_intrinsic_load_ubo:
          if (!(options & pco_nir_lower_null_descriptor_ubo))
+            return NULL;
+
+         /* Promoted ranges are DMAed as zeros for a null descriptor. */
+         if (state->common && pco_nir_ubo_load_is_promoted(state->common, intr))
             return NULL;
 
          break;
@@ -83,11 +94,11 @@ static nir_def *get_is_null(nir_builder *b,
 
 static bool lower(nir_builder *b, nir_instr *instr, void *data)
 {
-   pco_nir_lower_null_descriptor_options *options = data;
+   const struct lower_null_descriptors_state *state = data;
    b->cursor = nir_before_instr(instr);
 
    nir_def *def;
-   nir_def *is_null = get_is_null(b, instr, &def, *options);
+   nir_def *is_null = get_is_null(b, instr, &def, state);
 
    if (!is_null)
       return false;
@@ -122,10 +133,16 @@ static bool lower(nir_builder *b, nir_instr *instr, void *data)
 
 bool pco_nir_lower_null_descriptors(
    nir_shader *shader,
-   pco_nir_lower_null_descriptor_options options)
+   pco_nir_lower_null_descriptor_options options,
+   const pco_common_data *common)
 {
+   struct lower_null_descriptors_state state = {
+      .options = options,
+      .common = common,
+   };
+
    return nir_shader_instructions_pass(shader,
                                        lower,
                                        nir_metadata_none,
-                                       &options);
+                                       &state);
 }

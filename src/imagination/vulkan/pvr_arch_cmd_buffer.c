@@ -5827,6 +5827,58 @@ static VkResult pvr_setup_descriptor_mappings(
       buffer++;
    }
 
+   for (unsigned u = 0; u < data->common.promoted_ubos.count; ++u) {
+      const pco_promoted_ubo *ubo = &data->common.promoted_ubos.ubos[u];
+      const struct pvr_descriptor_set *descriptor_set =
+         desc_state->sets[ubo->desc_set];
+      struct pvr_buffer_descriptor desc = { 0 };
+
+      if (!ubo->count)
+         continue;
+
+      if (descriptor_set) {
+         const struct pvr_descriptor_set_layout_binding *binding =
+            &descriptor_set->layout->bindings[ubo->binding];
+
+         if (binding->dynamic_buffer_idx != ~0) {
+            desc = descriptor_set->dynamic_buffers[binding->dynamic_buffer_idx +
+                                                   ubo->elem];
+         } else {
+            memcpy(&desc,
+                   (uint8_t *)descriptor_set->mapping + binding->offset +
+                      ubo->elem * binding->stride,
+                   sizeof(desc));
+         }
+      }
+
+      /* Clamp the burst to the bound range; never DMA past its end. */
+      uint32_t offset = PVR_DW_TO_BYTES(ubo->offset);
+      uint32_t avail_dwords =
+         desc.size > offset ? (desc.size - offset) / sizeof(uint32_t) : 0;
+      uint32_t bsize = MIN2(ubo->count, avail_dwords);
+      uint64_t addr = desc.addr + desc.offset + offset;
+
+      if (!desc.addr || !bsize) {
+         static const uint32_t zeros[PCO_MAX_PROMOTED_UBO_DWORDS];
+         struct pvr_suballoc_bo *zeros_bo;
+
+         bsize = ubo->count;
+         result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                     zeros,
+                                                     PVR_DW_TO_BYTES(bsize),
+                                                     &zeros_bo);
+         if (result != VK_SUCCESS)
+            return result;
+
+         addr = zeros_bo->dev_addr.addr;
+      }
+
+      args.buffer[buffer].addr = addr;
+      args.buffer[buffer].start = ubo->start;
+      args.buffer[buffer].count = bsize;
+      buffer++;
+   }
+
    if (stage == PVR_STAGE_ALLOCATION_FRAGMENT && data->fs.blend_consts.count) {
       const struct vk_color_blend_state *cb =
          &cmd_buffer->vk.dynamic_graphics_state.cb;

@@ -854,6 +854,203 @@ void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer)
    }
 }
 
+static bool is_desc_offset(nir_scalar s)
+{
+   return nir_scalar_is_intrinsic(s) &&
+          nir_scalar_intrinsic_op(s) == nir_intrinsic_load_vulkan_descriptor &&
+          s.comp == 2;
+}
+
+/* Until descriptors are lowered, the offset is the descriptor's own offset
+ * component (always zero here) plus constant arithmetic.
+ */
+static bool ubo_const_byte_offset(nir_scalar s, unsigned depth, unsigned *value)
+{
+   s = nir_scalar_chase_movs(s);
+
+   if (nir_scalar_is_const(s)) {
+      *value = nir_scalar_as_uint(s);
+      return true;
+   }
+
+   if (is_desc_offset(s)) {
+      *value = 0;
+      return true;
+   }
+
+   if (!depth || !nir_scalar_is_alu(s))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_iadd && op != nir_op_imul && op != nir_op_ishl)
+      return false;
+
+   unsigned a, b;
+   if (!ubo_const_byte_offset(nir_scalar_chase_alu_src(s, 0), depth - 1, &a) ||
+       !ubo_const_byte_offset(nir_scalar_chase_alu_src(s, 1), depth - 1, &b)) {
+      return false;
+   }
+
+   *value = op == nir_op_iadd ? a + b : op == nir_op_imul ? a * b : a << b;
+   return true;
+}
+
+/**
+ * \brief Resolves a load_ubo, before descriptor lowering, to its descriptor
+ * and constant dword offset.
+ */
+static bool ubo_load_const_ref(const nir_intrinsic_instr *intr,
+                               unsigned *desc_set,
+                               unsigned *binding,
+                               unsigned *elem,
+                               unsigned *offset)
+{
+   unsigned byte_offset;
+   if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.bit_size != 32 ||
+       !ubo_const_byte_offset(nir_get_scalar(intr->src[1].ssa, 0),
+                              8,
+                              &byte_offset)) {
+      return false;
+   }
+
+   nir_scalar desc = nir_scalar_resolved(intr->src[0].ssa, 0);
+   if (!nir_scalar_is_intrinsic(desc) ||
+       nir_scalar_intrinsic_op(desc) != nir_intrinsic_load_vulkan_descriptor) {
+      return false;
+   }
+
+   nir_intrinsic_instr *desc_intr = nir_def_as_intrinsic(desc.def);
+   nir_scalar res_scalar = nir_scalar_resolved(desc_intr->src[0].ssa, 0);
+   if (!nir_scalar_is_intrinsic(res_scalar) ||
+       nir_scalar_intrinsic_op(res_scalar) !=
+          nir_intrinsic_vulkan_resource_index) {
+      return false;
+   }
+
+   nir_intrinsic_instr *res = nir_def_as_intrinsic(res_scalar.def);
+   if (!nir_src_is_const(res->src[0]))
+      return false;
+
+   if (byte_offset % 4)
+      return false;
+
+   *desc_set = nir_intrinsic_desc_set(res);
+   *binding = nir_intrinsic_binding(res);
+   *elem = nir_src_as_uint(res->src[0]);
+   *offset = byte_offset / 4;
+   return true;
+}
+
+static pco_promoted_ubo *find_promoted_ubo(pco_promoted_ubo_data *promoted,
+                                           unsigned desc_set,
+                                           unsigned binding,
+                                           unsigned elem)
+{
+   for (unsigned u = 0; u < promoted->count; ++u) {
+      pco_promoted_ubo *ubo = &promoted->ubos[u];
+      if (ubo->desc_set == desc_set && ubo->binding == binding &&
+          ubo->elem == elem) {
+         return ubo;
+      }
+   }
+
+   return NULL;
+}
+
+/**
+ * \brief Checks whether a load_ubo, before descriptor lowering, reads a
+ * promoted range and so needs no memory access.
+ */
+bool pco_nir_ubo_load_is_promoted(const pco_common_data *common,
+                                  const nir_intrinsic_instr *intr)
+{
+   unsigned desc_set, binding, elem, offset;
+   if (!ubo_load_const_ref(intr, &desc_set, &binding, &elem, &offset))
+      return false;
+
+   const pco_promoted_ubo *ubo =
+      find_promoted_ubo((pco_promoted_ubo_data *)&common->promoted_ubos,
+                        desc_set,
+                        binding,
+                        elem);
+
+   return ubo && ubo->count && offset >= ubo->offset &&
+          offset + intr->def.num_components <= ubo->offset + ubo->count;
+}
+
+static bool gather_promoted_ubo(UNUSED nir_builder *b,
+                                nir_intrinsic_instr *intr,
+                                void *cb_data)
+{
+   pco_common_data *common = cb_data;
+   unsigned desc_set, binding, elem, start;
+   if (!ubo_load_const_ref(intr, &desc_set, &binding, &elem, &start))
+      return false;
+
+   if (desc_set >= ARRAY_SIZE(common->desc_sets))
+      return false;
+
+   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   if (!desc_set_data->bindings || binding >= desc_set_data->binding_count ||
+       desc_set_data->bindings[binding].is_inline_ubo) {
+      return false;
+   }
+
+   unsigned end = start + intr->def.num_components;
+   pco_promoted_ubo_data *promoted = &common->promoted_ubos;
+   pco_promoted_ubo *ubo = find_promoted_ubo(promoted, desc_set, binding, elem);
+
+   if (!ubo) {
+      if (promoted->count < PCO_MAX_PROMOTED_UBOS) {
+         promoted->ubos[promoted->count++] = (pco_promoted_ubo){
+            .desc_set = desc_set,
+            .binding = binding,
+            .elem = elem,
+            .offset = start,
+            .count = end - start,
+         };
+      }
+
+      return false;
+   }
+
+   /* A zero count marks a binding already rejected as too sparse. */
+   if (!ubo->count)
+      return false;
+
+   unsigned lo = MIN2(ubo->offset, start);
+   unsigned hi = MAX2(ubo->offset + ubo->count, end);
+   if (hi - lo > PCO_MAX_PROMOTED_UBO_DWORDS) {
+      ubo->count = 0;
+      return false;
+   }
+
+   ubo->offset = lo;
+   ubo->count = hi - lo;
+   return false;
+}
+
+/**
+ * \brief Picks the constant-offset uniform buffer ranges that will be read
+ * from the common store; the driver DMAs each one in before the shader runs.
+ */
+static void pco_nir_promote_ubos(nir_shader *nir, pco_common_data *common)
+{
+   if (PCO_DEBUG(NO_UBO_PROMOTE) || common->robust_buffer_access)
+      return;
+
+   nir_shader_intrinsics_pass(nir, gather_promoted_ubo, nir_metadata_all, common);
+
+   unsigned total = 0;
+   for (unsigned u = 0; u < common->promoted_ubos.count; ++u) {
+      pco_promoted_ubo *ubo = &common->promoted_ubos.ubos[u];
+      if (total + ubo->count > PCO_MAX_PROMOTED_UBO_DWORDS)
+         ubo->count = 0;
+
+      total += ubo->count;
+   }
+}
+
 static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    const pco_common_data *common = data;
@@ -1009,11 +1206,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       data->cs.global_shmem = true;
    }
 
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   pco_nir_promote_ubos(nir, &data->common);
+
    if (data->common.null_descriptor) {
       NIR_PASS(_,
                nir,
                pco_nir_lower_null_descriptors,
-               pco_nir_lower_null_descriptor_all);
+               pco_nir_lower_null_descriptor_all,
+               &data->common);
    }
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);

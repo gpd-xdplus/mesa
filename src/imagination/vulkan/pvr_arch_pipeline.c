@@ -2046,6 +2046,19 @@ static void pvr_setup_descriptors(pco_data *data,
       data->common.shareds += count;
    }
 
+   ASSERTED unsigned promoted_dwords = 0;
+   for (unsigned u = 0; u < data->common.promoted_ubos.count; ++u) {
+      pco_promoted_ubo *ubo = &data->common.promoted_ubos.ubos[u];
+
+      if (!ubo->count)
+         continue;
+
+      ubo->start = data->common.shareds;
+      data->common.shareds += ubo->count;
+      promoted_dwords += ubo->count;
+   }
+   assert(promoted_dwords <= PCO_MAX_PROMOTED_UBO_DWORDS);
+
    if (data->common.uses.point_sampler) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
       data->common.point_sampler = (pco_range){
