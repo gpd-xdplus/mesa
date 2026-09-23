@@ -71,6 +71,7 @@ enum pco_debug {
    PCO_DEBUG_RA_SKIP_OPT = BITFIELD64_BIT(7),
    PCO_DEBUG_NO_DMA_CACHE = BITFIELD64_BIT(8),
    PCO_DEBUG_PREAMBLE = BITFIELD64_BIT(9),
+   PCO_DEBUG_NO_UBO_PROMOTE = BITFIELD64_BIT(10),
 };
 
 extern uint64_t pco_debug;
@@ -1858,7 +1859,10 @@ typedef enum {
 
 bool pco_nir_lower_null_descriptors(
    nir_shader *shader,
-   pco_nir_lower_null_descriptor_options options);
+   pco_nir_lower_null_descriptor_options options,
+   const pco_common_data *common);
+bool pco_nir_ubo_load_is_promoted(const pco_common_data *common,
+                                  const nir_intrinsic_instr *intr);
 
 /**
  * \brief Returns the PCO bits for a bit size.
