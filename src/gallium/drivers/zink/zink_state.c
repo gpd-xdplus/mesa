@@ -277,6 +277,29 @@ fix_blendfactor(enum pipe_blendfactor f, bool alpha_to_one)
    return f;
 }
 
+static VkBlendOp
+advanced_blend_op(enum pipe_advanced_blend_mode mode)
+{
+   switch (mode) {
+   case PIPE_ADVANCED_BLEND_MULTIPLY: return VK_BLEND_OP_MULTIPLY_EXT;
+   case PIPE_ADVANCED_BLEND_SCREEN: return VK_BLEND_OP_SCREEN_EXT;
+   case PIPE_ADVANCED_BLEND_OVERLAY: return VK_BLEND_OP_OVERLAY_EXT;
+   case PIPE_ADVANCED_BLEND_DARKEN: return VK_BLEND_OP_DARKEN_EXT;
+   case PIPE_ADVANCED_BLEND_LIGHTEN: return VK_BLEND_OP_LIGHTEN_EXT;
+   case PIPE_ADVANCED_BLEND_COLORDODGE: return VK_BLEND_OP_COLORDODGE_EXT;
+   case PIPE_ADVANCED_BLEND_COLORBURN: return VK_BLEND_OP_COLORBURN_EXT;
+   case PIPE_ADVANCED_BLEND_HARDLIGHT: return VK_BLEND_OP_HARDLIGHT_EXT;
+   case PIPE_ADVANCED_BLEND_SOFTLIGHT: return VK_BLEND_OP_SOFTLIGHT_EXT;
+   case PIPE_ADVANCED_BLEND_DIFFERENCE: return VK_BLEND_OP_DIFFERENCE_EXT;
+   case PIPE_ADVANCED_BLEND_EXCLUSION: return VK_BLEND_OP_EXCLUSION_EXT;
+   case PIPE_ADVANCED_BLEND_HSL_HUE: return VK_BLEND_OP_HSL_HUE_EXT;
+   case PIPE_ADVANCED_BLEND_HSL_SATURATION: return VK_BLEND_OP_HSL_SATURATION_EXT;
+   case PIPE_ADVANCED_BLEND_HSL_COLOR: return VK_BLEND_OP_HSL_COLOR_EXT;
+   case PIPE_ADVANCED_BLEND_HSL_LUMINOSITY: return VK_BLEND_OP_HSL_LUMINOSITY_EXT;
+   default: UNREACHABLE("unexpected advanced blend mode");
+   }
+}
+
 static void *
 zink_create_blend_state(struct pipe_context *pctx,
                         const struct pipe_blend_state *blend_state)
@@ -310,7 +333,14 @@ zink_create_blend_state(struct pipe_context *pctx,
 
       VkPipelineColorBlendAttachmentState att = {0};
 
-      if (rt->blend_enable) {
+      if (blend_state->advanced_blend_func) {
+         /* GL's defaults (premultiplied, uncorrelated) are Vulkan's too. */
+         att.blendEnable = VK_TRUE;
+         att.srcColorBlendFactor = att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+         att.dstColorBlendFactor = att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+         att.colorBlendOp = att.alphaBlendOp =
+            advanced_blend_op(blend_state->advanced_blend_func);
+      } else if (rt->blend_enable) {
          att.blendEnable = VK_TRUE;
          att.srcColorBlendFactor = blend_factor(fix_blendfactor(rt->rgb_src_factor, cso->alpha_to_one));
          att.dstColorBlendFactor = blend_factor(fix_blendfactor(rt->rgb_dst_factor, cso->alpha_to_one));
@@ -330,7 +360,7 @@ zink_create_blend_state(struct pipe_context *pctx,
          att.colorWriteMask |= VK_COLOR_COMPONENT_A_BIT;
 
       cso->wrmask |= ((uint32_t)rt->colormask << (4 * i));
-      if (rt->blend_enable)
+      if (att.blendEnable)
          cso->enables |= BITFIELD_BIT(i);
 
       cso->attachments[i] = att;
