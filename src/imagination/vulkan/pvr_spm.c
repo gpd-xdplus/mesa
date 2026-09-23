@@ -184,9 +184,10 @@ VkResult pvr_spm_scratch_buffer_get_buffer(
     * PR on the whole device until completion.
     * Thus we can safely use the same scratch buffer across multiple
     * framebuffers as the scratch buffer is only used during PRs and only one PR
-    * can ever be executed at any one time.
+    * can ever be executed at any one time. A larger buffer serves a smaller
+    * render too, so renders of alternating sizes do not reallocate it.
     */
-   if (store->head_ref && store->head_ref->size == size) {
+   if (store->head_ref && store->head_ref->size >= size) {
       buffer = store->head_ref;
    } else {
       VkResult result;

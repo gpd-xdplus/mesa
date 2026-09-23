@@ -50,7 +50,7 @@ struct pvr_compute_query_shader {
    uint32_t primary_num_temps;
 };
 
-#define PVR_RT_DATASET_POOL_SIZE 8
+#define PVR_RT_DATASET_POOL_SIZE 32
 
 struct pvr_device {
    struct vk_device vk;
