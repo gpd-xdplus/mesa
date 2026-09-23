@@ -391,6 +391,24 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
       return false;
    }
 
+   /* Memory accesses stall forever on an operand read from shared registers. */
+   if (pco_ref_is_reg(*from) &&
+       pco_ref_get_reg_class(*from) == PCO_REG_CLASS_SHARED) {
+      switch (to_instr->op) {
+      case PCO_OP_LD:
+      case PCO_OP_LD_REGBL:
+      case PCO_OP_ST:
+      case PCO_OP_ST_REGBL:
+      case PCO_OP_ST32:
+      case PCO_OP_ST32_REGBL:
+      case PCO_OP_ATOMIC:
+         return false;
+
+      default:
+         break;
+      }
+   }
+
    return true;
 }
 
