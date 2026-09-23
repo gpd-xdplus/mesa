@@ -178,6 +178,17 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
          state1 = nir_channel(&b, state, 1);
       }
 
+      /* The address is in 32-bit units, bits 34+ in the low bits of word 1. */
+      if (props->layer_stride_dw[u]) {
+         nir_def *offset =
+            nir_imul_imm(&b, nir_load_layer_id(&b), props->layer_stride_dw[u]);
+         nir_def *low = nir_iadd(&b, state0, offset);
+         nir_def *carry = nir_b2i32(&b, nir_ult(&b, low, offset));
+
+         state0 = low;
+         state1 = nir_iadd(&b, state1, carry);
+      }
+
       last_emit = nir_emitpix_pco(&b, state0, state1);
    }
 
