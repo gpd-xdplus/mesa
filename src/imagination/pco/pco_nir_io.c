@@ -226,6 +226,69 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots)
                                      &usc_slots);
 }
 
+static bool lower_global_2x32(nir_builder *b,
+                              nir_intrinsic_instr *intr,
+                              UNUSED void *cb_data)
+{
+   nir_intrinsic_op op;
+   unsigned addr_src = 0;
+   enum gl_access_qualifier access = 0;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global:
+      op = nir_intrinsic_load_global_2x32;
+      break;
+
+   case nir_intrinsic_load_global_constant:
+      op = nir_intrinsic_load_global_2x32;
+      access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+      break;
+
+   case nir_intrinsic_store_global:
+      op = nir_intrinsic_store_global_2x32;
+      addr_src = 1;
+      break;
+
+   case nir_intrinsic_global_atomic:
+      op = nir_intrinsic_global_atomic_2x32;
+      break;
+
+   case nir_intrinsic_global_atomic_swap:
+      op = nir_intrinsic_global_atomic_swap_2x32;
+      break;
+
+   default:
+      return false;
+   }
+
+   nir_def *addr = intr->src[addr_src].ssa;
+   assert(addr->bit_size == 64 && addr->num_components == 1);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[addr_src], nir_unpack_64_2x32(b, addr));
+
+   intr->intrinsic = op;
+   if (access)
+      nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) | access);
+
+   return true;
+}
+
+/**
+ * \brief Lowers global memory access through 64-bit addresses to the 2x32
+ * forms.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_lower_global_2x32(nir_shader *shader)
+{
+   return nir_shader_intrinsics_pass(shader,
+                                     lower_global_2x32,
+                                     nir_metadata_control_flow,
+                                     NULL);
+}
+
 /**
  * \brief Propagages coherent/volatile access qualifiers on deref intrinsics to
  *        the intrinsics respective nir_variable.
