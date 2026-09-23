@@ -200,6 +200,8 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_zero_initialize_workgroup_memory = true,
       .EXT_blend_operation_advanced = true,
       .EXT_border_color_swizzle = true,
+      .EXT_image_robustness = true,
+      .EXT_pipeline_robustness = true,
       .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
@@ -429,6 +431,12 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = false,
       .robustImageAccess2 = false,
+
+      /* VK_EXT_image_robustness */
+      .robustImageAccess = true,
+
+      /* VK_EXT_pipeline_robustness */
+      .pipelineRobustness = true,
       .nullDescriptor = true,
 
       /* Vulkan 1.2 / VK_KHR_uniform_buffer_standard_layout */
@@ -843,6 +851,16 @@ static bool pvr_physical_device_get_properties(
       .optimalBufferCopyOffsetAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
       .optimalBufferCopyRowPitchAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
       .nonCoherentAtomSize = 1U,
+
+      /* VK_EXT_pipeline_robustness */
+      .defaultRobustnessStorageBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .defaultRobustnessUniformBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .defaultRobustnessVertexInputs =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .defaultRobustnessImages =
+         VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
 
       /* VK_EXT_blend_operation_advanced */
       .advancedBlendMaxColorAttachments = 4U,

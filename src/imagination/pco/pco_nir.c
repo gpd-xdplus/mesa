@@ -1060,9 +1060,12 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
-      return true;
+      return common->robust_buffer_access;
 
    case nir_intrinsic_load_ubo: {
+      if (!common->robust_buffer_access)
+         return false;
+
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
       nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
       assert(load_vk_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
@@ -1075,6 +1078,12 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 
       return !is_inline_ubo(desc_set, binding, common);
    }
+
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return common->robust_image_access;
 
    default:
       break;
@@ -1190,7 +1199,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL,
             NULL);
 
-   if (data->common.robust_buffer_access) {
+   if (data->common.robust_buffer_access || data->common.robust_image_access) {
       NIR_PASS(_,
                nir,
                nir_lower_robust_access,
