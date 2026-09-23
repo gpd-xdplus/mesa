@@ -150,6 +150,9 @@ struct pvr_sub_cmd_gfx {
    /* Compute that runs before this render's geometry. */
    struct pvr_sub_cmd *pre_compute;
 
+   /* The pre-render compute has started the heap over for this render. */
+   bool tess_heap_reset;
+
    struct pvr_renderpass_hwsetup_render *hw_render;
    uint32_t attachment_count;
 
@@ -570,7 +573,7 @@ struct pvr_cmd_buffer_state {
    /* Emulated tessellation's bump heap, one per command buffer. */
    struct {
       pvr_dev_addr_t heap;
-      bool heap_reset;
+      void *heap_map;
    } tess;
 
    /* Transform feedback bindings, and the capture offsets while active. */

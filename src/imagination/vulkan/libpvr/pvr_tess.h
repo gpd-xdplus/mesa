@@ -13,4 +13,16 @@
 /* Words of the grid written by cs_tess_setup_indirect: VS, TCS, tessellator. */
 #define PVR_TESS_GRIDS_DWORDS 9
 
+/* Heap BO layout: struct poly_heap, the high-water mark of earlier renders,
+ * then the data.
+ */
+#define PVR_TESS_HEAP_HIGH_WATER_OFFSET 16
+#define PVR_TESS_HEAP_DATA_OFFSET 32
+
+/* Bytes per command buffer; poly's overflow check is compiled out, so the
+ * driver grows the heap after a command buffer is seen to have overflowed.
+ */
+#define PVR_TESS_HEAP_MIN_SIZE (16u * 1024u * 1024u)
+#define PVR_TESS_HEAP_MAX_SIZE (256u * 1024u * 1024u)
+
 #endif /* PVR_TESS_H */
