@@ -189,6 +189,26 @@ typedef struct _pco_push_const_data {
    unsigned used;
 } pco_push_const_data;
 
+#define PCO_MAX_PROMOTED_UBOS 4U
+#define PCO_MAX_PROMOTED_UBO_DWORDS 128U
+
+/** PCO uniform buffer range promoted to the common store. */
+typedef struct _pco_promoted_ubo {
+   unsigned desc_set;
+   unsigned binding;
+   unsigned elem;
+
+   unsigned offset; /** Start of the range in the buffer, in dwords. */
+   unsigned count; /** Range size in dwords; 0 if not promoted. */
+   unsigned start; /** First shared register holding the range. */
+} pco_promoted_ubo;
+
+/** PCO promoted uniform buffer data. */
+typedef struct _pco_promoted_ubo_data {
+   unsigned count;
+   pco_promoted_ubo ubos[PCO_MAX_PROMOTED_UBOS];
+} pco_promoted_ubo_data;
+
 /** PCO common data. */
 typedef struct _pco_common_data {
    /** System value mappings. */
@@ -199,6 +219,9 @@ typedef struct _pco_common_data {
 
    /** Push constant data. */
    pco_push_const_data push_consts;
+
+   /** Uniform buffer ranges read from the common store. */
+   pco_promoted_ubo_data promoted_ubos;
 
    pco_range point_sampler;
    pco_range ia_sampler;

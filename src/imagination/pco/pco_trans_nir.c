@@ -1254,6 +1254,26 @@ static pco_instr *trans_atomic_shared(trans_ctx *tctx,
    return instr;
 }
 
+static const pco_promoted_ubo *
+find_promoted_ubo(const pco_common_data *common,
+                  uint32_t packed_desc,
+                  unsigned elem)
+{
+   unsigned desc_set;
+   unsigned binding;
+   pco_unpack_desc(packed_desc, &desc_set, &binding);
+
+   for (unsigned u = 0; u < common->promoted_ubos.count; ++u) {
+      const pco_promoted_ubo *ubo = &common->promoted_ubos.ubos[u];
+      if (ubo->count && ubo->desc_set == desc_set && ubo->binding == binding &&
+          ubo->elem == elem) {
+         return ubo;
+      }
+   }
+
+   return NULL;
+}
+
 static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                     nir_intrinsic_instr *intr,
                                     pco_ref dest,
@@ -1285,6 +1305,36 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    } else {
       packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
       elem = nir_src_comp_as_uint(intr->src[0], 1);
+   }
+
+   if (intr->intrinsic == nir_intrinsic_load_ubo && !is_dynidx &&
+       nir_src_is_const(intr->src[1])) {
+      const pco_promoted_ubo *ubo =
+         find_promoted_ubo(common, packed_desc, elem);
+      unsigned byte_offset = nir_src_as_uint(intr->src[1]);
+      unsigned offset = byte_offset / 4;
+
+      if (ubo && !(byte_offset % 4) && offset >= ubo->offset &&
+          offset + chans <= ubo->offset + ubo->count) {
+         unsigned sh_start = ubo->start + offset - ubo->offset;
+
+         if (chans <= 4) {
+            pco_ref src =
+               pco_ref_hwreg_vec(sh_start, PCO_REG_CLASS_SHARED, chans);
+            return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
+         }
+
+         /* The repeat count stops at 4; wider loads are copied per channel. */
+         pco_ref comps[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < chans; ++c) {
+            comps[c] = pco_ref_new_ssa32(tctx->func);
+            pco_mbyp(&tctx->b,
+                     comps[c],
+                     pco_ref_hwreg(sh_start + c, PCO_REG_CLASS_SHARED));
+         }
+
+         return pco_vec(&tctx->b, dest, chans, comps);
+      }
    }
 
    unsigned stride;

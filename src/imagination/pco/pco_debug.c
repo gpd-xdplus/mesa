@@ -43,6 +43,9 @@ static const struct debug_named_value pco_debug_options[] = {
      "Skip attempting to allocate temps with the optimal amount during RA." },
    { "no_dma_cache", PCO_DEBUG_NO_DMA_CACHE, "Disable DMA cache." },
    { "preamble", PCO_DEBUG_PREAMBLE, "Enable preamble shader." },
+   { "no_ubo_promote",
+     PCO_DEBUG_NO_UBO_PROMOTE,
+     "Read uniform buffers from memory, never from the common store." },
    DEBUG_NAMED_VALUE_END,
 };
 
