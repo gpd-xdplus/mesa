@@ -38,6 +38,10 @@ static const struct debug_named_value debug_control[] = {
      "Dump descriptor set and pipeline layouts." },
    { "info", PVR_DEBUG_INFO,
      "Display information about the driver and device." },
+   { "tess", PVR_DEBUG_TESS,
+     "Expose tessellation shaders, still incomplete." },
+   { "xfb", PVR_DEBUG_XFB,
+     "Expose transform feedback and primitives generated queries, still incomplete." },
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

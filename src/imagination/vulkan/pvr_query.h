@@ -23,6 +23,11 @@ struct pvr_device;
 struct pvr_query_pool {
    struct vk_object_base base;
 
+   VkQueryType type;
+
+   /* Counters per query when the type is counted by kernels, not hardware. */
+   uint32_t value_count;
+
    /* Stride of result_buffer to get to the start of the results for the next
     * Phantom.
     */
@@ -38,6 +43,11 @@ struct pvr_query_pool {
    struct pvr_suballoc_bo *result_buffer;
    struct pvr_suballoc_bo *availability_buffer;
 };
+
+static inline bool pvr_query_pool_is_counted(const struct pvr_query_pool *pool)
+{
+   return pool->type != VK_QUERY_TYPE_OCCLUSION;
+}
 
 struct pvr_query_info {
    enum pvr_query_type type;

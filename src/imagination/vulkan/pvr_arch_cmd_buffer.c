@@ -58,7 +58,10 @@
 #include "pvr_pds.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
+#include "pvr_nir_lower_tess.h"
+#include "pvr_precomp.h"
 #include "pvr_query.h"
+#include "pvr_tess.h"
 #include "pvr_rt_dataset.h"
 #include "pvr_tex_state.h"
 #include "pvr_types.h"
@@ -88,6 +91,8 @@
 #include "vk_pipeline_layout.h"
 #include "vk_synchronization.h"
 #include "vk_util.h"
+#include "poly/geometry.h"
+#include "poly/tessellator.h"
 
 #include "pdsc/programs/pdsc_coeff.h"
 #include "pdsc/programs/pdsc_compute.h"
@@ -2465,6 +2470,20 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
    switch (sub_cmd->type) {
    case PVR_SUB_CMD_TYPE_GRAPHICS: {
       struct pvr_sub_cmd_gfx *const gfx_sub_cmd = &sub_cmd->gfx;
+
+      if (gfx_sub_cmd->pre_compute) {
+         struct pvr_sub_cmd_compute *pre = &gfx_sub_cmd->pre_compute->compute;
+
+         pvr_arch_compute_generate_fence(cmd_buffer, pre, true);
+
+         result = pvr_arch_csb_emit_terminate(&pre->control_stream);
+         if (result != VK_SUCCESS)
+            return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
+         pre->num_shared_regs = MAX2(device->idfwdf_state.usc_shareds,
+                                     pre->num_shared_regs);
+      }
+
       const bool secondary_cont =
          cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
          cmd_buffer->usage_flags &
@@ -3299,7 +3318,11 @@ void PVR_PER_ARCH(CmdPushConstants2KHR)(
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
 
-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT) {
+   /* Every pre-rasterisation stage reads the vertex/geometry range. */
+   if (pPushConstantsInfo->stageFlags &
+       (VK_SHADER_STAGE_VERTEX_BIT |
+        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) {
       update_push_constants(
          &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY],
          pPushConstantsInfo->offset,
@@ -5706,49 +5729,21 @@ static VkResult pvr_flush_push_descriptors(
    return VK_SUCCESS;
 }
 
-static VkResult pvr_setup_descriptor_mappings(
+static VkResult pvr_setup_descriptor_mappings_for(
    struct pvr_cmd_buffer *const cmd_buffer,
    enum pvr_stage_allocation stage,
+   const struct pvr_descriptor_state *desc_state,
+   const pco_data *data,
+   const struct vk_pipeline_layout *layout,
+   const struct pvr_suballoc_bo *shader_bo,
    const struct pvr_stage_allocation_descriptor_state *descriptor_state,
    const pvr_dev_addr_t *const num_worgroups_buff_addr,
    uint32_t *const descriptor_data_offset_out)
 {
    struct pvr_device_info *dev_info = &cmd_buffer->device->pdevice->dev_info;
-   const struct pvr_graphics_pipeline *const gfx_pipeline =
-      cmd_buffer->state.gfx_pipeline;
-   const struct pvr_descriptor_state *desc_state;
-   const pco_data *data;
    VkResult result;
 
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
-   const struct vk_pipeline_layout *layout;
-   const struct pvr_suballoc_bo *shader_bo = NULL;
-   switch (stage) {
-   case PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY:
-      desc_state = &cmd_buffer->state.gfx_desc_state;
-      data = &gfx_pipeline->vs_data;
-      layout = gfx_pipeline->base.layout;
-      shader_bo = gfx_pipeline->shader_state.vertex.shader_bo;
-      break;
-
-   case PVR_STAGE_ALLOCATION_FRAGMENT:
-      desc_state = &cmd_buffer->state.gfx_desc_state;
-      data = &gfx_pipeline->fs_data;
-      layout = gfx_pipeline->base.layout;
-      shader_bo = gfx_pipeline->shader_state.fragment.shader_bo;
-      break;
-
-   case PVR_STAGE_ALLOCATION_COMPUTE:
-      desc_state = &cmd_buffer->state.compute_desc_state;
-      data = &cmd_buffer->state.compute_pipeline->cs_data;
-      layout = state->compute_pipeline->base.layout;
-      /* shader_bo unused for compute as preamble implemented via CCS. */
-      break;
-
-   default:
-      UNREACHABLE("Unsupported stage.");
-      break;
-   }
 
    pdsc_program *p = cmd_buffer->device->pdsc_precomp_programs.descriptor;
 
@@ -6241,6 +6236,58 @@ static VkResult pvr_setup_descriptor_mappings(
    return VK_SUCCESS;
 }
 
+static VkResult pvr_setup_descriptor_mappings(
+   struct pvr_cmd_buffer *const cmd_buffer,
+   enum pvr_stage_allocation stage,
+   const struct pvr_stage_allocation_descriptor_state *descriptor_state,
+   const pvr_dev_addr_t *const num_worgroups_buff_addr,
+   uint32_t *const descriptor_data_offset_out)
+{
+   const struct pvr_graphics_pipeline *const gfx_pipeline =
+      cmd_buffer->state.gfx_pipeline;
+   const struct pvr_descriptor_state *desc_state;
+   const struct vk_pipeline_layout *layout;
+   const struct pvr_suballoc_bo *shader_bo = NULL;
+   const pco_data *data;
+
+   switch (stage) {
+   case PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY:
+      desc_state = &cmd_buffer->state.gfx_desc_state;
+      data = &gfx_pipeline->vs_data;
+      layout = gfx_pipeline->base.layout;
+      shader_bo = gfx_pipeline->shader_state.vertex.shader_bo;
+      break;
+
+   case PVR_STAGE_ALLOCATION_FRAGMENT:
+      desc_state = &cmd_buffer->state.gfx_desc_state;
+      data = &gfx_pipeline->fs_data;
+      layout = gfx_pipeline->base.layout;
+      shader_bo = gfx_pipeline->shader_state.fragment.shader_bo;
+      break;
+
+   case PVR_STAGE_ALLOCATION_COMPUTE:
+      desc_state = &cmd_buffer->state.compute_desc_state;
+      data = &cmd_buffer->state.compute_pipeline->cs_data;
+      layout = cmd_buffer->state.compute_pipeline->base.layout;
+      /* shader_bo unused for compute as preamble implemented via CCS. */
+      break;
+
+   default:
+      UNREACHABLE("Unsupported stage.");
+      break;
+   }
+
+   return pvr_setup_descriptor_mappings_for(cmd_buffer,
+                                            stage,
+                                            desc_state,
+                                            data,
+                                            layout,
+                                            shader_bo,
+                                            descriptor_state,
+                                            num_worgroups_buff_addr,
+                                            descriptor_data_offset_out);
+}
+
 static void pvr_compute_update_shared(struct pvr_cmd_buffer *cmd_buffer,
                                       struct pvr_sub_cmd_compute *const sub_cmd)
 {
@@ -6636,6 +6683,127 @@ static VkResult pvr_cmd_upload_push_consts(struct pvr_cmd_buffer *cmd_buffer,
    push_consts->dirty = false;
 
    return VK_SUCCESS;
+}
+
+static struct pvr_compute_pipeline *
+pvr_precomp_get(struct pvr_device *device, enum pvr_libpoly_program program)
+{
+   struct pvr_precomp_state *precomp = &device->precomp;
+   struct pvr_compute_pipeline *pipeline;
+
+   simple_mtx_lock(&precomp->mtx);
+
+   if (!precomp->kernels[program]) {
+      pvr_arch_precomp_pipeline_create(device,
+                                       program,
+                                       &precomp->kernels[program]);
+   }
+
+   pipeline = precomp->kernels[program];
+
+   simple_mtx_unlock(&precomp->mtx);
+
+   return pipeline;
+}
+
+/* Dispatches a driver compute shader into sub_cmd, borrowing the compute
+ * bind point; push constants and descriptors come from the given stage.
+ */
+static VkResult
+pvr_cmd_dispatch_cs(struct pvr_cmd_buffer *cmd_buffer,
+                    struct pvr_sub_cmd_compute *sub_cmd,
+                    const struct pvr_compute_pipeline *pipeline,
+                    enum pvr_stage_allocation push_stage,
+                    const struct pvr_descriptor_state *desc_state,
+                    const uint32_t grid[static 3],
+                    pvr_dev_addr_t indirect_addr)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_compute_pipeline *saved_pipeline = state->compute_pipeline;
+   const uint32_t saved_desc_offset = state->pds_compute_descriptor_data_offset;
+   VkResult result;
+
+   state->compute_pipeline = pipeline;
+
+   sub_cmd->uses_atomic_ops |= pipeline->cs_data.common.uses.atomics;
+   sub_cmd->uses_barrier |= pipeline->cs_data.common.uses.barriers;
+
+   result = pvr_setup_descriptor_mappings_for(
+      cmd_buffer,
+      push_stage,
+      desc_state,
+      &pipeline->cs_data,
+      pipeline->base.layout,
+      NULL,
+      &pipeline->descriptor_state,
+      NULL,
+      &state->pds_compute_descriptor_data_offset);
+
+   if (result == VK_SUCCESS) {
+      pvr_compute_update_shared(cmd_buffer, sub_cmd);
+      pvr_compute_update_kernel(cmd_buffer,
+                                sub_cmd,
+                                indirect_addr,
+                                (uint32_t[]){ 0, 0, 0 },
+                                grid);
+   }
+
+   state->compute_pipeline = saved_pipeline;
+   state->pds_compute_descriptor_data_offset = saved_desc_offset;
+
+   return result;
+}
+
+VkResult PVR_PER_ARCH(cmd_dispatch_precomp)(
+   struct pvr_cmd_buffer *cmd_buffer,
+   struct pvr_sub_cmd_compute *sub_cmd,
+   enum pvr_libpoly_program program,
+   const void *args,
+   size_t args_size,
+   const uint32_t grid[static 3],
+   pvr_dev_addr_t indirect_addr)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_push_constants *push_consts =
+      &state->push_consts[PVR_STAGE_ALLOCATION_COMPUTE];
+   const struct pvr_compute_pipeline *pipeline =
+      pvr_precomp_get(cmd_buffer->device, program);
+   VkResult result;
+
+   if (!pipeline) {
+      return vk_command_buffer_set_error(&cmd_buffer->vk,
+                                         VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   /* Arguments are push constants; the application's come back after. */
+   const struct pvr_push_constants saved_push_consts = *push_consts;
+
+   assert(args_size <= sizeof(push_consts->data));
+   memcpy(push_consts->data, args, args_size);
+   push_consts->bytes_updated = args_size;
+   push_consts->dirty = true;
+
+   result = pvr_cmd_upload_push_consts(cmd_buffer, PVR_STAGE_ALLOCATION_COMPUTE);
+   if (result == VK_SUCCESS) {
+      result = pvr_cmd_dispatch_cs(cmd_buffer,
+                                   sub_cmd,
+                                   pipeline,
+                                   PVR_STAGE_ALLOCATION_COMPUTE,
+                                   &state->compute_desc_state,
+                                   grid,
+                                   indirect_addr);
+   }
+
+   *push_consts = saved_push_consts;
+
+   return result;
+}
+
+void PVR_PER_ARCH(cmd_precomp_barrier)(struct pvr_cmd_buffer *cmd_buffer,
+                                       struct pvr_sub_cmd_compute *sub_cmd)
+{
+   pvr_compute_generate_idfwdf(cmd_buffer, sub_cmd);
+   pvr_arch_compute_generate_fence(cmd_buffer, sub_cmd, false);
 }
 
 static void pvr_cmd_dispatch(
@@ -8884,8 +9052,8 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
                                    pvr_dev_addr_t idx_buffer_addr,
                                    uint32_t idx_stride,
                                    struct ROGUE_VDMCTRL_INDEX_LIST0 *list_hdr,
-                                   struct pvr_buffer *buffer,
-                                   VkDeviceSize offset,
+                                   pvr_dev_addr_t arg_addr,
+                                   bool indexed,
                                    uint32_t count,
                                    uint32_t stride)
 {
@@ -8902,7 +9070,6 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
     */
    /* Generate and upload the PDS programs (code + data). */
    for (uint32_t i = 0U; i < count; i++) {
-      struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
       struct pvr_suballoc_bo *dummy_bo;
       uint32_t *dummy_stream;
       VkResult result;
@@ -8916,13 +9083,13 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
       if (result != VK_SUCCESS)
          return result;
 
-      uint64_t addr = buffer->dev_addr.addr + offset + stride * i;
+      uint64_t addr = arg_addr.addr + stride * i;
       uint8_t align = (addr & 0b1111) >> 2;
 
       pdsc_program *p;
       uint32_t code_offset;
 
-      if (state->draw_state.draw_indexed) {
+      if (indexed) {
          p = cmd_buffer->device->pdsc_precomp_programs
                 .draw_indexed_indirect[align];
          code_offset = cmd_buffer->device->pdsc_precomp_programs
@@ -8941,7 +9108,7 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
       struct pdsc_draw_indirect_arguments args = {
          .draw_index = i,
          .index_buffer_addr =
-            state->draw_state.draw_indexed ? idx_buffer_addr.addr : 0,
+            indexed ? idx_buffer_addr.addr : 0,
          .index_buffer_stride = idx_stride,
          .indirect_buffer_addr = addr,
          .indirect_buffer_align = align,
@@ -9006,7 +9173,7 @@ pvr_write_draw_indirect_vdm_stream(struct pvr_cmd_buffer *cmd_buffer,
        * based on the indirect args) and increment by the in-use size of each
        * dummy block.
        */
-      if (!state->draw_state.draw_indexed) {
+      if (!indexed) {
          dummy_stream[0] = word0;
          dummy_stream += 4;
       } else {
@@ -9095,15 +9262,16 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
 
    if (state->draw_state.draw_indirect) {
       assert(buffer);
-      pvr_write_draw_indirect_vdm_stream(cmd_buffer,
-                                         csb,
-                                         index_buffer_addr,
-                                         index_stride,
-                                         &list_hdr,
-                                         buffer,
-                                         offset,
-                                         count,
-                                         stride);
+      pvr_write_draw_indirect_vdm_stream(
+         cmd_buffer,
+         csb,
+         index_buffer_addr,
+         index_stride,
+         &list_hdr,
+         PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset),
+         state->draw_state.draw_indexed,
+         count,
+         stride);
       return;
    }
 
@@ -9140,6 +9308,1211 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
    pvr_csb_clear_relocation_mark(csb);
 }
 
+/******************************************************************************
+   Emulated tessellation
+ ******************************************************************************/
+
+#define PVR_TESS_HEAP_SIZE (16u * 1024u * 1024u)
+
+/* One heap per command buffer, so submissions in flight never share one. */
+static VkResult pvr_tess_heap(struct pvr_cmd_buffer *cmd_buffer,
+                              pvr_dev_addr_t *heap_out)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   if (!state->tess.heap.addr) {
+      struct pvr_suballoc_bo *bo;
+      VkResult result =
+         pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                       cmd_buffer->device->heaps.general_heap,
+                                       PVR_TESS_HEAP_SIZE,
+                                       &bo);
+      if (result != VK_SUCCESS)
+         return result;
+
+      struct poly_heap *heap = pvr_bo_suballoc_get_map_addr(bo);
+      *heap = (struct poly_heap){
+         .base = bo->dev_addr.addr + sizeof(struct poly_heap),
+         .size = PVR_TESS_HEAP_SIZE - sizeof(struct poly_heap),
+      };
+
+      state->tess.heap = bo->dev_addr;
+   }
+
+   *heap_out = state->tess.heap;
+
+   return VK_SUCCESS;
+}
+
+static struct pvr_sub_cmd *
+pvr_cmd_insert_sub_cmd_before(struct pvr_cmd_buffer *cmd_buffer,
+                              struct pvr_sub_cmd *before,
+                              enum pvr_sub_cmd_type type)
+{
+   struct pvr_sub_cmd *sub_cmd = vk_zalloc(&cmd_buffer->vk.pool->alloc,
+                                           sizeof(*sub_cmd),
+                                           8,
+                                           VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!sub_cmd)
+      return NULL;
+
+   sub_cmd->type = type;
+   sub_cmd->owned = true;
+
+   if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
+      pvr_csb_init(cmd_buffer->device,
+                   PVR_CMD_STREAM_TYPE_COMPUTE,
+                   &sub_cmd->compute.control_stream);
+   }
+
+   list_addtail(&sub_cmd->link, &before->link);
+
+   return sub_cmd;
+}
+
+static void pvr_cmd_set_barrier(struct pvr_sub_cmd *sub_cmd,
+                                uint32_t wait_for,
+                                uint32_t wait_at)
+{
+   sub_cmd->event = (struct pvr_sub_cmd_event){
+      .type = PVR_EVENT_TYPE_BARRIER,
+      .barrier = {
+         .wait_for_stage_mask = wait_for,
+         .wait_at_stage_mask = wait_at,
+      },
+   };
+}
+
+/* The compute job ahead of the current render's geometry. It waits for all
+ * earlier work, since it reads what the vertex stage would read.
+ */
+static struct pvr_sub_cmd_compute *
+pvr_cmd_get_pre_compute(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_sub_cmd *gfx = cmd_buffer->state.current_sub_cmd;
+
+   assert(gfx && gfx->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+
+   if (gfx->gfx.pre_compute)
+      return &gfx->gfx.pre_compute->compute;
+
+   struct pvr_sub_cmd *wait =
+      pvr_cmd_insert_sub_cmd_before(cmd_buffer, gfx, PVR_SUB_CMD_TYPE_EVENT);
+   struct pvr_sub_cmd *compute =
+      wait ? pvr_cmd_insert_sub_cmd_before(cmd_buffer,
+                                           gfx,
+                                           PVR_SUB_CMD_TYPE_COMPUTE)
+           : NULL;
+   struct pvr_sub_cmd *signal =
+      compute ? pvr_cmd_insert_sub_cmd_before(cmd_buffer,
+                                              gfx,
+                                              PVR_SUB_CMD_TYPE_EVENT)
+              : NULL;
+   if (!signal) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+
+   pvr_cmd_set_barrier(wait,
+                       PVR_PIPELINE_STAGE_ALL_BITS |
+                          PVR_PIPELINE_STAGE_QUERY_BIT,
+                       PVR_PIPELINE_STAGE_COMPUTE_BIT);
+   pvr_cmd_set_barrier(signal,
+                       PVR_PIPELINE_STAGE_COMPUTE_BIT,
+                       PVR_PIPELINE_STAGE_GEOM_BIT);
+
+   gfx->gfx.pre_compute = compute;
+
+   return &compute->compute;
+}
+
+void PVR_PER_ARCH(cmd_precomp_pre_render)(struct pvr_cmd_buffer *cmd_buffer,
+                                          enum pvr_libpoly_program program,
+                                          const void *args,
+                                          size_t args_size)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   /* Inside a render, between draws: the render may not have its job yet. */
+   if (!state->current_sub_cmd ||
+       state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
+      if (pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
+                                            PVR_SUB_CMD_TYPE_GRAPHICS) !=
+          VK_SUCCESS) {
+         return;
+      }
+   }
+
+   struct pvr_sub_cmd_compute *pre = pvr_cmd_get_pre_compute(cmd_buffer);
+   if (!pre)
+      return;
+
+   /* The dispatch accounts shared registers to the compute job. */
+   const uint32_t gfx_shared_regs = state->max_shared_regs;
+   state->max_shared_regs = pre->num_shared_regs;
+
+   pvr_arch_cmd_dispatch_precomp(cmd_buffer,
+                                 pre,
+                                 program,
+                                 args,
+                                 args_size,
+                                 (uint32_t[]){ 1, 1, 1 },
+                                 PVR_DEV_ADDR_INVALID);
+   pvr_arch_cmd_precomp_barrier(cmd_buffer, pre);
+
+   pre->num_shared_regs = state->max_shared_regs;
+   state->max_shared_regs = gfx_shared_regs;
+}
+
+void PVR_PER_ARCH(cmd_precomp_standalone)(struct pvr_cmd_buffer *cmd_buffer,
+                                          enum pvr_libpoly_program program,
+                                          const void *args,
+                                          size_t args_size)
+{
+   const uint32_t all_stages =
+      PVR_PIPELINE_STAGE_ALL_BITS | PVR_PIPELINE_STAGE_QUERY_BIT;
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkResult result;
+
+   assert(!state->current_sub_cmd ||
+          state->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS);
+
+   /* A current event would be reused, and its barrier overwritten. */
+   if (state->current_sub_cmd) {
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return;
+   }
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT);
+   if (result != VK_SUCCESS)
+      return;
+
+   pvr_cmd_set_barrier(state->current_sub_cmd,
+                       all_stages,
+                       PVR_PIPELINE_STAGE_COMPUTE_BIT);
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
+   if (result != VK_SUCCESS)
+      return;
+
+   pvr_arch_cmd_dispatch_precomp(cmd_buffer,
+                                 &state->current_sub_cmd->compute,
+                                 program,
+                                 args,
+                                 args_size,
+                                 (uint32_t[]){ 1, 1, 1 },
+                                 PVR_DEV_ADDR_INVALID);
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT);
+   if (result != VK_SUCCESS)
+      return;
+
+   pvr_cmd_set_barrier(state->current_sub_cmd,
+                       PVR_PIPELINE_STAGE_COMPUTE_BIT,
+                       all_stages);
+
+   pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+}
+
+static VkPrimitiveTopology pvr_gs_topology(enum mesa_prim prim)
+{
+   switch (prim) {
+   case MESA_PRIM_POINTS:
+      return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   case MESA_PRIM_LINES:
+      return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+   case MESA_PRIM_LINE_STRIP:
+      return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+   case MESA_PRIM_TRIANGLE_STRIP:
+      return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+   default:
+      return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   }
+}
+
+static VkPrimitiveTopology pvr_tess_topology(enum mesa_prim prim)
+{
+   switch (prim) {
+   case MESA_PRIM_POINTS:
+      return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   case MESA_PRIM_LINES:
+      return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+   default:
+      return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   }
+}
+
+struct pvr_tess_draw {
+   bool indexed;
+   uint32_t count;
+   uint32_t instance_count;
+   uint32_t first;
+   int32_t vertex_offset;
+   uint32_t first_instance;
+   uint32_t draw_id;
+
+   /* One VkDraw[Indexed]IndirectCommand, or invalid for a direct draw. */
+   pvr_dev_addr_t indirect;
+};
+
+static VkResult pvr_tess_upload(struct pvr_cmd_buffer *cmd_buffer,
+                                const void *data,
+                                size_t size,
+                                pvr_dev_addr_t *addr_out)
+{
+   struct pvr_suballoc_bo *bo;
+   VkResult result =
+      pvr_arch_cmd_buffer_upload_general(cmd_buffer, data, size, &bo);
+   if (result == VK_SUCCESS)
+      *addr_out = bo->dev_addr;
+
+   return result;
+}
+
+static VkResult pvr_tess_alloc(struct pvr_cmd_buffer *cmd_buffer,
+                               size_t size,
+                               pvr_dev_addr_t *addr_out)
+{
+   struct pvr_suballoc_bo *bo;
+   VkResult result =
+      pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                    cmd_buffer->device->heaps.general_heap,
+                                    MAX2(size, 4),
+                                    &bo);
+   if (result == VK_SUCCESS)
+      *addr_out = bo->dev_addr;
+
+   return result;
+}
+
+static void pvr_tess_dispatch_kernel(struct pvr_cmd_buffer *cmd_buffer,
+                                     struct pvr_sub_cmd_compute *pre,
+                                     enum pvr_libpoly_program program,
+                                     const void *args,
+                                     size_t args_size,
+                                     const uint32_t grid[static 3],
+                                     pvr_dev_addr_t indirect)
+{
+   pvr_arch_cmd_dispatch_precomp(cmd_buffer,
+                                 pre,
+                                 program,
+                                 args,
+                                 args_size,
+                                 grid,
+                                 indirect);
+   pvr_arch_cmd_precomp_barrier(cmd_buffer, pre);
+}
+
+static void pvr_tess_dispatch_stage(struct pvr_cmd_buffer *cmd_buffer,
+                                    struct pvr_sub_cmd_compute *pre,
+                                    const struct pvr_compute_pipeline *cs,
+                                    const uint32_t grid[static 3],
+                                    pvr_dev_addr_t indirect)
+{
+   pvr_cmd_dispatch_cs(cmd_buffer,
+                       pre,
+                       cs,
+                       PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY,
+                       &cmd_buffer->state.gfx_desc_state,
+                       grid,
+                       indirect);
+   pvr_arch_cmd_precomp_barrier(cmd_buffer, pre);
+}
+
+/* A vertex shader running as compute fetches its own input. */
+struct pvr_sw_vs_input {
+   uint64_t index_buffer;
+   uint32_t index_size_B;
+   uint32_t index_range_el;
+   pvr_dev_addr_t first_vertex_addr;
+   pvr_dev_addr_t base_instance_addr;
+   pvr_dev_addr_t vb_table;
+};
+
+static VkResult pvr_sw_vs_input(struct pvr_cmd_buffer *cmd_buffer,
+                                const struct pvr_tess_draw *draw,
+                                struct pvr_sw_vs_input *in)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+   const bool indirect = !!draw->indirect.addr;
+   VkResult result;
+
+   uint64_t index_buffer = 0;
+   uint32_t index_size_B = 0;
+   uint32_t index_range_el = 0;
+   if (draw->indexed) {
+      const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+      uint64_t offset = state->index_buffer_binding.offset;
+
+      index_size_B = vk_index_type_to_bytes(state->index_buffer_binding.type);
+      if (!indirect)
+         offset += (uint64_t)draw->first * index_size_B;
+
+      index_buffer = ib->dev_addr.addr + offset;
+      if (ib->vk.size > offset) {
+         index_range_el =
+            MIN2((ib->vk.size - offset) / index_size_B, UINT32_MAX);
+      }
+   }
+
+   pvr_dev_addr_t first_vertex_addr;
+   pvr_dev_addr_t base_instance_addr;
+   if (indirect) {
+      first_vertex_addr = PVR_DEV_ADDR_OFFSET(
+         draw->indirect,
+         draw->indexed ? offsetof(VkDrawIndexedIndirectCommand, vertexOffset)
+                       : offsetof(VkDrawIndirectCommand, firstVertex));
+      base_instance_addr = PVR_DEV_ADDR_OFFSET(
+         draw->indirect,
+         draw->indexed ? offsetof(VkDrawIndexedIndirectCommand, firstInstance)
+                       : offsetof(VkDrawIndirectCommand, firstInstance));
+   } else {
+      const uint32_t values[2] = {
+         draw->indexed ? (uint32_t)draw->vertex_offset : draw->first,
+         draw->first_instance,
+      };
+
+      result = pvr_tess_upload(cmd_buffer,
+                               values,
+                               sizeof(values),
+                               &first_vertex_addr);
+      if (result != VK_SUCCESS)
+         return result;
+
+      base_instance_addr = PVR_DEV_ADDR_OFFSET(first_vertex_addr, 4);
+   }
+
+   struct pvr_tess_vb vbs[PVR_MAX_VERTEX_INPUT_BINDINGS] = { 0 };
+   for (unsigned b = 0; b < ARRAY_SIZE(vbs); ++b) {
+      const struct pvr_vertex_binding *binding = &state->vertex_bindings[b];
+      if (!binding->buffer)
+         continue;
+
+      vbs[b] = (struct pvr_tess_vb){
+         .addr = binding->buffer->dev_addr.addr + binding->offset,
+         .stride = dyn->vi_binding_strides[b],
+         .size = MIN2(binding->size, UINT32_MAX),
+      };
+   }
+
+   pvr_dev_addr_t vb_table;
+   result = pvr_tess_upload(cmd_buffer, vbs, sizeof(vbs), &vb_table);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *in = (struct pvr_sw_vs_input){
+      .index_buffer = index_buffer,
+      .index_size_B = index_size_B,
+      .index_range_el = index_range_el,
+      .first_vertex_addr = first_vertex_addr,
+      .base_instance_addr = base_instance_addr,
+      .vb_table = vb_table,
+   };
+
+   return VK_SUCCESS;
+}
+
+/* Vertex and control shaders, then the tessellator, all as compute ahead of
+ * the render; the evaluation shader runs as an indexed indirect draw.
+ */
+static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
+                              const struct pvr_tess_draw *draw)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_graphics_pipeline *pipeline = state->gfx_pipeline;
+   struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+   const bool indirect = !!draw->indirect.addr;
+   const uint32_t input_patch_size = dyn->ts.patch_control_points;
+   pvr_dev_addr_t heap;
+   VkResult result;
+
+   uint32_t patches = 0;
+   if (!indirect) {
+      patches = draw->count / input_patch_size;
+      if (!patches || !draw->instance_count)
+         return;
+   }
+
+   result = pvr_tess_heap(cmd_buffer, &heap);
+   if (result != VK_SUCCESS)
+      return;
+
+   struct pvr_sw_vs_input vs_in;
+   result = pvr_sw_vs_input(cmd_buffer, draw, &vs_in);
+   if (result != VK_SUCCESS)
+      return;
+
+   const uint64_t index_buffer = vs_in.index_buffer;
+   const uint32_t index_size_B = vs_in.index_size_B;
+   const uint32_t index_range_el = vs_in.index_range_el;
+   const pvr_dev_addr_t first_vertex_addr = vs_in.first_vertex_addr;
+   const pvr_dev_addr_t base_instance_addr = vs_in.base_instance_addr;
+   const pvr_dev_addr_t vb_table = vs_in.vb_table;
+
+   struct poly_vertex_params vp = {
+      .index_buffer = index_buffer,
+      .index_size_B = index_size_B,
+      .index_buffer_range_el = index_range_el,
+      .outputs = pipeline->tess.vs_outputs,
+   };
+
+   if (!indirect) {
+      uint32_t out_size =
+         poly_tcs_in_size(draw->count * draw->instance_count,
+                          pipeline->tess.vs_outputs);
+      pvr_dev_addr_t out = PVR_DEV_ADDR_INVALID;
+
+      if (out_size) {
+         result = pvr_tess_alloc(cmd_buffer, out_size, &out);
+         if (result != VK_SUCCESS)
+            return;
+      }
+
+      vp.verts_per_instance = draw->count;
+      vp.output_buffer = out.addr;
+   }
+
+   pvr_dev_addr_t vp_addr;
+   result = pvr_tess_upload(cmd_buffer, &vp, sizeof(vp), &vp_addr);
+   if (result != VK_SUCCESS)
+      return;
+
+   const struct pvr_tess_info *info = &pipeline->tess.info;
+   struct poly_tess_params tp = {
+      .heap = heap.addr,
+      .patch_coord_buffer = heap.addr + sizeof(struct poly_heap),
+      .tcs_per_vertex_outputs = pipeline->tess.tcs_per_vertex_outputs,
+      .input_patch_size = input_patch_size,
+      .output_patch_size = pipeline->tess.tcs_output_patch_size,
+      .tcs_patch_constants = pipeline->tess.tcs_nr_patch_outputs,
+      .tcs_stride_el = pipeline->tess.tcs_output_stride / 4,
+      .partitioning =
+         info->spacing == TESS_SPACING_EQUAL ? POLY_TESS_PARTITIONING_INTEGER
+         : info->spacing == TESS_SPACING_FRACTIONAL_ODD
+            ? POLY_TESS_PARTITIONING_FRACTIONAL_ODD
+            : POLY_TESS_PARTITIONING_FRACTIONAL_EVEN,
+      .points_mode = info->points,
+      .isolines = info->mode == TESS_PRIMITIVE_ISOLINES,
+   };
+
+   if (!info->points && info->mode != TESS_PRIMITIVE_ISOLINES) {
+      tp.ccw = info->ccw ^ (dyn->ts.domain_origin ==
+                            VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
+   }
+
+   pvr_dev_addr_t out_draws;
+   pvr_dev_addr_t grids = PVR_DEV_ADDR_INVALID;
+   result = pvr_tess_alloc(cmd_buffer, 5 * sizeof(uint32_t), &out_draws);
+   if (result != VK_SUCCESS)
+      return;
+
+   tp.out_draws = out_draws.addr;
+
+   if (indirect) {
+      result = pvr_tess_alloc(cmd_buffer,
+                              PVR_TESS_GRIDS_DWORDS * sizeof(uint32_t),
+                              &grids);
+      if (result != VK_SUCCESS)
+         return;
+   } else {
+      const uint32_t unrolled = patches * draw->instance_count;
+      const uint32_t tcs_size = unrolled * tp.tcs_stride_el * 4;
+      pvr_dev_addr_t per_patch;
+
+      result = pvr_tess_alloc(cmd_buffer,
+                              tcs_size + 2 * unrolled * sizeof(uint32_t),
+                              &per_patch);
+      if (result != VK_SUCCESS)
+         return;
+
+      tp.tcs_buffer = per_patch.addr;
+      tp.coord_allocs = per_patch.addr + tcs_size;
+      tp.counts = tp.coord_allocs + unrolled * sizeof(uint32_t);
+      tp.patches_per_instance = patches;
+      tp.nr_patches = unrolled;
+   }
+
+   pvr_dev_addr_t tp_addr;
+   result = pvr_tess_upload(cmd_buffer, &tp, sizeof(tp), &tp_addr);
+   if (result != VK_SUCCESS)
+      return;
+
+   /* Per-draw values follow the application's push constants. */
+   const struct pvr_tess_push push = {
+      .tess_params = tp_addr.addr,
+      .vertex_params = vp_addr.addr,
+      .vb_table = vb_table.addr,
+      .first_vertex_addr = first_vertex_addr.addr,
+      .base_instance_addr = base_instance_addr.addr,
+      .index_size_B = index_size_B,
+      .draw_id = draw->draw_id,
+   };
+   struct pvr_push_constants *push_consts =
+      &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
+
+   static_assert(PVR_TESS_PUSH_END <= sizeof(push_consts->data),
+                 "push constant room for tessellation");
+   memcpy(push_consts->data + PVR_TESS_PUSH_OFFSET, &push, sizeof(push));
+   push_consts->bytes_updated =
+      MAX2(push_consts->bytes_updated, PVR_TESS_PUSH_END);
+   push_consts->dirty = true;
+
+   /* The render sees the tessellator's primitives, not patches. */
+   const VkPrimitiveTopology patch_topology = dyn->ia.primitive_topology;
+   dyn->ia.primitive_topology = pvr_tess_topology(pipeline->tess.prim);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+
+   /* The indices keep the tessellator's order, so the face flips instead. */
+   const VkFrontFace front_face = dyn->rs.front_face;
+   if (tp.ccw) {
+      dyn->rs.front_face = front_face == VK_FRONT_FACE_CLOCKWISE
+                              ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                              : VK_FRONT_FACE_CLOCKWISE;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
+   }
+
+   pvr_update_draw_state(state,
+                         &(struct pvr_cmd_buffer_draw_state){
+                            .draw_indirect = true,
+                            .draw_indexed = true,
+                         });
+
+   result = pvr_validate_draw_state(cmd_buffer);
+   if (result != VK_SUCCESS)
+      goto out_restore;
+
+   struct pvr_sub_cmd_compute *pre = pvr_cmd_get_pre_compute(cmd_buffer);
+   if (!pre)
+      goto out_restore;
+
+   /* The dispatches account shared registers to the compute job. */
+   const uint32_t gfx_shared_regs = state->max_shared_regs;
+   state->max_shared_regs = pre->num_shared_regs;
+
+   if (!state->tess.heap_reset) {
+      const struct cs_write_u32_args args = {
+         .address = heap.addr + offsetof(struct poly_heap, bottom),
+         .value = 0,
+      };
+
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_WRITE_U32,
+                               &args,
+                               sizeof(args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
+      state->tess.heap_reset = true;
+   }
+
+   uint32_t vs_grid[3], tcs_grid[3], tess_grid[3];
+   pvr_dev_addr_t vs_indirect = PVR_DEV_ADDR_INVALID;
+   pvr_dev_addr_t tcs_indirect = PVR_DEV_ADDR_INVALID;
+   pvr_dev_addr_t tess_indirect = PVR_DEV_ADDR_INVALID;
+
+   if (indirect) {
+      const struct cs_tess_setup_indirect_args args = {
+         .p = tp_addr.addr,
+         .grids = grids.addr,
+         .vp = vp_addr.addr,
+         .indirect = draw->indirect.addr,
+         .in_index_buffer = index_buffer,
+         .in_index_buffer_range_el = index_range_el,
+         .in_index_size_B = index_size_B,
+         .vertex_outputs = pipeline->tess.vs_outputs,
+      };
+
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_TESS_SETUP_INDIRECT,
+                               &args,
+                               sizeof(args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
+
+      vs_indirect = grids;
+      tcs_indirect = PVR_DEV_ADDR_OFFSET(grids, 3 * sizeof(uint32_t));
+      tess_indirect = PVR_DEV_ADDR_OFFSET(grids, 6 * sizeof(uint32_t));
+      memset(vs_grid, 0, sizeof(vs_grid));
+      memset(tcs_grid, 0, sizeof(tcs_grid));
+      memset(tess_grid, 0, sizeof(tess_grid));
+   } else {
+      vs_grid[0] = DIV_ROUND_UP(draw->count, PVR_TESS_VS_WG_SIZE);
+      vs_grid[1] = draw->instance_count;
+      vs_grid[2] = 1;
+
+      tcs_grid[0] = patches;
+      tcs_grid[1] = draw->instance_count;
+      tcs_grid[2] = 1;
+
+      tess_grid[0] =
+         DIV_ROUND_UP(patches * draw->instance_count, PVR_TESS_WG_SIZE);
+      tess_grid[1] = 1;
+      tess_grid[2] = 1;
+   }
+
+   pvr_tess_dispatch_stage(cmd_buffer,
+                           pre,
+                           &pipeline->tess.vs,
+                           vs_grid,
+                           vs_indirect);
+   pvr_tess_dispatch_stage(cmd_buffer,
+                           pre,
+                           &pipeline->tess.tcs,
+                           tcs_grid,
+                           tcs_indirect);
+
+   const enum pvr_libpoly_program tessellator =
+      info->mode == TESS_PRIMITIVE_QUADS       ? CS_TESS_QUAD
+      : info->mode == TESS_PRIMITIVE_TRIANGLES ? CS_TESS_TRI
+                                               : CS_TESS_ISOLINE;
+
+   const struct cs_tess_tri_args count_args = {
+      .p = tp_addr.addr,
+      .tess_mode = POLY_TESS_MODE_COUNT,
+   };
+   pvr_tess_dispatch_kernel(cmd_buffer,
+                            pre,
+                            tessellator,
+                            &count_args,
+                            sizeof(count_args),
+                            tess_grid,
+                            tess_indirect);
+
+   const struct cs_tess_prefix_sum_args sum_args = { .p = tp_addr.addr };
+   pvr_tess_dispatch_kernel(cmd_buffer,
+                            pre,
+                            CS_TESS_PREFIX_SUM,
+                            &sum_args,
+                            sizeof(sum_args),
+                            (uint32_t[]){ 1, 1, 1 },
+                            PVR_DEV_ADDR_INVALID);
+
+   const pvr_dev_addr_t prims_counter =
+      state->counted_queries.prims_generated[0];
+   if (prims_counter.addr) {
+      const struct cs_count_tess_prims_args prims_args = {
+         .counter = prims_counter.addr,
+         .draw = out_draws.addr,
+         .verts_per_prim = mesa_vertices_per_prim(pipeline->tess.prim),
+      };
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_COUNT_TESS_PRIMS,
+                               &prims_args,
+                               sizeof(prims_args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
+   }
+
+   const struct cs_tess_tri_args write_args = {
+      .p = tp_addr.addr,
+      .tess_mode = POLY_TESS_MODE_WITH_COUNTS,
+   };
+   pvr_tess_dispatch_kernel(cmd_buffer,
+                            pre,
+                            tessellator,
+                            &write_args,
+                            sizeof(write_args),
+                            tess_grid,
+                            tess_indirect);
+
+   pre->num_shared_regs = state->max_shared_regs;
+   state->max_shared_regs = gfx_shared_regs;
+
+   /* The evaluation shader over the generated 32-bit indices. */
+   const pvr_dev_addr_t index_base =
+      PVR_DEV_ADDR_OFFSET(heap, sizeof(struct poly_heap));
+   struct ROGUE_VDMCTRL_INDEX_LIST0 list_hdr = { pvr_cmd_header(
+      VDMCTRL_INDEX_LIST0) };
+
+   list_hdr.primitive_topology =
+      pvr_get_hw_primitive_topology(dyn->ia.primitive_topology);
+   list_hdr.index_count_present = true;
+   list_hdr.index_size =
+      pvr_vdmctrl_index_size_from_type(VK_INDEX_TYPE_UINT32);
+   list_hdr.index_addr_present = true;
+   list_hdr.index_base_addrmsb = index_base;
+   list_hdr.degen_cull_enable =
+      PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
+                      vdm_degenerate_culling) &&
+      !pipeline->vs_data.common.uses.side_effects;
+
+   pvr_write_draw_indirect_vdm_stream(cmd_buffer,
+                                      &state->current_sub_cmd->gfx
+                                          .control_stream,
+                                      index_base,
+                                      sizeof(uint32_t),
+                                      &list_hdr,
+                                      out_draws,
+                                      true,
+                                      1,
+                                      0);
+
+out_restore:
+   dyn->ia.primitive_topology = patch_topology;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+
+   if (tp.ccw) {
+      dyn->rs.front_face = front_face;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE);
+   }
+}
+
+static VkResult pvr_xfb_sink(struct pvr_cmd_buffer *cmd_buffer,
+                             pvr_dev_addr_t *sink_out)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   if (!state->xfb.sink.addr) {
+      static const uint8_t zeros[PVR_SINK_SIZE] = { 0 };
+      VkResult result =
+         pvr_tess_upload(cmd_buffer, zeros, sizeof(zeros), &state->xfb.sink);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   *sink_out = state->xfb.sink;
+
+   return VK_SUCCESS;
+}
+
+/* The vertex shader as compute, then poly's pre_gs, which places this draw's
+ * primitives in the capture buffers and counts them; the rasterization
+ * shader then runs as the vertex shader and writes the captured data.
+ */
+static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
+                             const struct pvr_tess_draw *draw)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_graphics_pipeline *pipeline = state->gfx_pipeline;
+   struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+   const bool indirect = !!draw->indirect.addr;
+   const enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+   pvr_dev_addr_t heap, sink;
+   VkResult result;
+
+   if (!indirect && (!draw->count || !draw->instance_count))
+      return;
+
+   if (draw->indexed && dyn->ia.primitive_restart_enable)
+      mesa_logw_once("pvr: transform feedback ignores primitive restart");
+
+   result = pvr_tess_heap(cmd_buffer, &heap);
+   if (result != VK_SUCCESS)
+      return;
+
+   result = pvr_xfb_sink(cmd_buffer, &sink);
+   if (result != VK_SUCCESS)
+      return;
+
+   struct pvr_sw_vs_input vs_in;
+   result = pvr_sw_vs_input(cmd_buffer, draw, &vs_in);
+   if (result != VK_SUCCESS)
+      return;
+
+   struct poly_vertex_params vp = {
+      .index_buffer = vs_in.index_buffer,
+      .index_size_B = vs_in.index_size_B,
+      .index_buffer_range_el = vs_in.index_range_el,
+      .outputs = pipeline->tess.vs_outputs,
+   };
+
+   struct poly_geometry_params p;
+   poly_geometry_params_init(&p, prim, (uint32_t[]){ 1, 1, 1 });
+
+   if (!indirect) {
+      poly_vertex_params_set_draw(&vp, draw->count, draw->instance_count);
+      poly_geometry_params_set_draw(&p,
+                                    prim,
+                                    pipeline->gs.shape,
+                                    pipeline->gs.max_indices,
+                                    draw->count,
+                                    draw->instance_count);
+      if (!p.input_primitives)
+         return;
+
+      if (pipeline->gs.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+         pvr_dev_addr_t indices;
+         result = pvr_tess_alloc(cmd_buffer,
+                                 p.input_primitives * pipeline->gs.max_indices *
+                                    sizeof(uint32_t),
+                                 &indices);
+         if (result != VK_SUCCESS)
+            return;
+
+         p.output_index_buffer = indices.addr;
+      }
+
+      pvr_dev_addr_t out;
+      result = pvr_tess_alloc(cmd_buffer,
+                              poly_tcs_in_size(draw->count * draw->instance_count,
+                                               vp.outputs),
+                              &out);
+      if (result != VK_SUCCESS)
+         return;
+
+      vp.output_buffer = out.addr;
+   }
+
+   /* Unbound or inactive capture writes nothing and moves no offset. */
+   const uint64_t scratch = sink.addr + PVR_SINK_RW_OFFSET;
+   for (unsigned i = 0; i < PVR_MAX_XFB_BUFFERS; i++) {
+      if (state->xfb.active && state->xfb.buffers[i].addr.addr) {
+         p.xfb_base_original[i] = state->xfb.buffers[i].addr.addr;
+         p.xfb_size[i] = state->xfb.buffers[i].size;
+         p.xfb_offs_ptrs[i] = state->xfb.offsets.addr + i * sizeof(uint32_t);
+      } else {
+         p.xfb_offs_ptrs[i] = sink.addr;
+      }
+   }
+
+   for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; i++) {
+      p.prims_generated_counter[i] = scratch;
+      p.xfb_prims_generated_counter[i] = scratch;
+      p.xfb_overflow[i] = scratch;
+   }
+   p.xfb_any_overflow = scratch;
+
+   /* A transform feedback query counts only while capture is active. */
+   const pvr_dev_addr_t pgq = state->counted_queries.prims_generated[0];
+   const pvr_dev_addr_t tfq = state->xfb.active ? state->counted_queries.xfb[0]
+                                                : PVR_DEV_ADDR_INVALID;
+   pvr_dev_addr_t shared_count = PVR_DEV_ADDR_INVALID;
+
+   if (tfq.addr)
+      p.xfb_prims_generated_counter[0] = tfq.addr;
+
+   if (pgq.addr && tfq.addr) {
+      static const uint32_t zero = 0;
+      result = pvr_tess_upload(cmd_buffer, &zero, sizeof(zero), &shared_count);
+      if (result != VK_SUCCESS)
+         return;
+
+      p.prims_generated_counter[0] = shared_count.addr;
+   } else if (pgq.addr) {
+      p.prims_generated_counter[0] = pgq.addr;
+   } else if (tfq.addr) {
+      p.prims_generated_counter[0] = tfq.addr + sizeof(uint32_t);
+   }
+
+   pvr_dev_addr_t vp_addr, p_addr;
+   result = pvr_tess_upload(cmd_buffer, &vp, sizeof(vp), &vp_addr);
+   if (result != VK_SUCCESS)
+      return;
+
+   result = pvr_tess_upload(cmd_buffer, &p, sizeof(p), &p_addr);
+   if (result != VK_SUCCESS)
+      return;
+
+   pvr_dev_addr_t grid = PVR_DEV_ADDR_INVALID;
+   if (indirect) {
+      result = pvr_tess_alloc(cmd_buffer, 6 * sizeof(uint32_t), &grid);
+      if (result != VK_SUCCESS)
+         return;
+   }
+
+   /* What the rasterization draw indexes, if anything. */
+   const enum poly_gs_shape shape = pipeline->gs.shape;
+   const bool indexed = poly_gs_indexed(shape);
+   const VkIndexType index_type = shape == POLY_GS_SHAPE_STATIC_INDEXED
+                                     ? VK_INDEX_TYPE_UINT8
+                                     : VK_INDEX_TYPE_UINT32;
+   pvr_dev_addr_t index_base = PVR_DEV_ADDR_INVALID;
+
+   if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+      result = pvr_tess_upload(cmd_buffer,
+                               pipeline->gs.topology,
+                               pipeline->gs.max_indices,
+                               &index_base);
+      if (result != VK_SUCCESS)
+         return;
+   } else if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      index_base = indirect ? PVR_DEV_ADDR_OFFSET(heap, sizeof(struct poly_heap))
+                            : PVR_DEV_ADDR(p.output_index_buffer);
+   }
+
+   const struct pvr_tess_push push = {
+      .vertex_params = vp_addr.addr,
+      .vb_table = vs_in.vb_table.addr,
+      .first_vertex_addr = vs_in.first_vertex_addr.addr,
+      .base_instance_addr = vs_in.base_instance_addr.addr,
+      .geometry_params = p_addr.addr,
+      .sink = sink.addr,
+      .index_size_B = vs_in.index_size_B,
+      .draw_id = draw->draw_id,
+   };
+   struct pvr_push_constants *push_consts =
+      &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
+
+   memcpy(push_consts->data + PVR_TESS_PUSH_OFFSET, &push, sizeof(push));
+   push_consts->bytes_updated =
+      MAX2(push_consts->bytes_updated, PVR_TESS_PUSH_END);
+   push_consts->dirty = true;
+
+   /* The render draws the geometry shader's primitives, not the API's. */
+   const VkPrimitiveTopology api_topology = dyn->ia.primitive_topology;
+   const bool api_restart = dyn->ia.primitive_restart_enable;
+   const VkIndexType api_index_type = state->index_buffer_binding.type;
+
+   dyn->ia.primitive_topology = pvr_gs_topology(pipeline->gs.rast_prim);
+   dyn->ia.primitive_restart_enable = indexed;
+   state->index_buffer_binding.type = index_type;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+
+   pvr_update_draw_state(state,
+                         &(struct pvr_cmd_buffer_draw_state){
+                            .draw_indirect = true,
+                            .draw_indexed = indexed,
+                         });
+
+   result = pvr_validate_draw_state(cmd_buffer);
+   if (result != VK_SUCCESS)
+      goto out_restore;
+
+   struct pvr_sub_cmd_compute *pre = pvr_cmd_get_pre_compute(cmd_buffer);
+   if (!pre)
+      goto out_restore;
+
+   const uint32_t gfx_shared_regs = state->max_shared_regs;
+   state->max_shared_regs = pre->num_shared_regs;
+
+   if (!state->tess.heap_reset) {
+      const struct cs_write_u32_args args = {
+         .address = heap.addr + offsetof(struct poly_heap, bottom),
+         .value = 0,
+      };
+
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_WRITE_U32,
+                               &args,
+                               sizeof(args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
+      state->tess.heap_reset = true;
+   }
+
+   uint32_t vs_grid[3] = { 0, 0, 0 };
+   if (indirect) {
+      const struct cs_xfb_setup_indirect_args args = {
+         .vp = vp_addr.addr,
+         .p = p_addr.addr,
+         .grid = grid.addr,
+         .indirect = draw->indirect.addr,
+         .heap = heap.addr,
+         .in_index_buffer = vs_in.index_buffer,
+         .in_index_buffer_range_el = vs_in.index_range_el,
+         .in_index_size_B = vs_in.index_size_B,
+         .prim = prim,
+         .shape = shape,
+         .max_indices = pipeline->gs.max_indices,
+      };
+
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_XFB_SETUP_INDIRECT,
+                               &args,
+                               sizeof(args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
+   } else {
+      vs_grid[0] = DIV_ROUND_UP(draw->count, PVR_TESS_VS_WG_SIZE);
+      vs_grid[1] = draw->instance_count;
+      vs_grid[2] = 1;
+   }
+
+   pvr_tess_dispatch_stage(cmd_buffer, pre, &pipeline->tess.vs, vs_grid, grid);
+
+   if (pipeline->gs.main.shader_state.shader_bo) {
+      uint32_t gs_grid[3] = { 0, 0, 0 };
+      if (!indirect) {
+         gs_grid[0] = DIV_ROUND_UP(p.grid[0], PVR_TESS_WG_SIZE);
+         gs_grid[1] = p.grid[1];
+         gs_grid[2] = 1;
+      }
+
+      pvr_tess_dispatch_stage(
+         cmd_buffer,
+         pre,
+         &pipeline->gs.main,
+         gs_grid,
+         indirect ? PVR_DEV_ADDR_OFFSET(grid, 3 * sizeof(uint32_t))
+                  : PVR_DEV_ADDR_INVALID);
+   }
+
+   pvr_tess_dispatch_stage(cmd_buffer,
+                           pre,
+                           &pipeline->gs.pre_gs,
+                           (uint32_t[]){ 1, 1, 1 },
+                           PVR_DEV_ADDR_INVALID);
+
+   if (shared_count.addr) {
+      const struct cs_add_counter_args args = {
+         .a = pgq.addr,
+         .b = tfq.addr + sizeof(uint32_t),
+         .src = shared_count.addr,
+      };
+
+      pvr_tess_dispatch_kernel(cmd_buffer,
+                               pre,
+                               CS_ADD_COUNTER,
+                               &args,
+                               sizeof(args),
+                               (uint32_t[]){ 1, 1, 1 },
+                               PVR_DEV_ADDR_INVALID);
+   }
+
+   pre->num_shared_regs = state->max_shared_regs;
+   state->max_shared_regs = gfx_shared_regs;
+
+   /* The draw record is in the geometry parameters, CPU- or GPU-written. */
+   struct ROGUE_VDMCTRL_INDEX_LIST0 list_hdr = { pvr_cmd_header(
+      VDMCTRL_INDEX_LIST0) };
+
+   list_hdr.primitive_topology =
+      pvr_get_hw_primitive_topology(dyn->ia.primitive_topology);
+   list_hdr.index_count_present = true;
+
+   if (indexed) {
+      list_hdr.index_size = pvr_vdmctrl_index_size_from_type(index_type);
+      list_hdr.index_addr_present = true;
+      list_hdr.index_base_addrmsb = index_base;
+   }
+
+   pvr_write_draw_indirect_vdm_stream(
+      cmd_buffer,
+      &state->current_sub_cmd->gfx.control_stream,
+      index_base,
+      indexed ? vk_index_type_to_bytes(index_type) : 0,
+      &list_hdr,
+      PVR_DEV_ADDR_OFFSET(p_addr, offsetof(struct poly_geometry_params, draw)),
+      indexed,
+      1,
+      0);
+
+out_restore:
+   dyn->ia.primitive_topology = api_topology;
+   dyn->ia.primitive_restart_enable = api_restart;
+   state->index_buffer_binding.type = api_index_type;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+}
+
+/* Draws whose vertex shader runs as compute ahead of the render. */
+static void pvr_cmd_draw_sw_vs(struct pvr_cmd_buffer *cmd_buffer,
+                               const struct pvr_tess_draw *draw)
+{
+   if (cmd_buffer->state.gfx_pipeline->tess.enabled)
+      pvr_cmd_draw_tess(cmd_buffer, draw);
+   else
+      pvr_cmd_draw_xfb(cmd_buffer, draw);
+}
+
+static bool pvr_cmd_uses_tess(const struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_graphics_pipeline *pipeline =
+      cmd_buffer->state.gfx_pipeline;
+
+   return pipeline && (pipeline->tess.enabled || pipeline->gs.enabled);
+}
+
+static void pvr_cmd_draw_tess_indirect(struct pvr_cmd_buffer *cmd_buffer,
+                                       struct pvr_buffer *buffer,
+                                       VkDeviceSize offset,
+                                       uint32_t draw_count,
+                                       uint32_t stride,
+                                       bool indexed)
+{
+   for (uint32_t i = 0; i < draw_count; ++i) {
+      pvr_cmd_draw_sw_vs(cmd_buffer,
+                        &(struct pvr_tess_draw){
+                           .indexed = indexed,
+                           .draw_id = i,
+                           .indirect = PVR_DEV_ADDR_OFFSET(buffer->dev_addr,
+                                                           offset + i * stride),
+                        });
+   }
+}
+
+/* A draw without tessellation or capture, as a primitives-generated query
+ * counts it.
+ */
+struct pvr_count_draw {
+   bool indexed;
+   uint32_t count;
+   uint32_t instance_count;
+   uint32_t first;
+
+   /* Draw records, or invalid for a direct draw. */
+   pvr_dev_addr_t indirect;
+   uint32_t draw_count;
+   uint32_t stride;
+};
+
+static void pvr_cmd_count_draw_prims(struct pvr_cmd_buffer *cmd_buffer,
+                                     const struct pvr_count_draw *draw)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd_buffer->vk.dynamic_graphics_state;
+   const pvr_dev_addr_t counter = state->counted_queries.prims_generated[0];
+   const enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+
+   if (!counter.addr)
+      return;
+
+   if (draw->indexed && dyn->ia.primitive_restart_enable) {
+      const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+      const uint64_t offset = state->index_buffer_binding.offset;
+      const uint32_t index_size_B =
+         vk_index_type_to_bytes(state->index_buffer_binding.type);
+      const struct cs_count_prims_restart_args args = {
+         .counter = counter.addr,
+         .indirect = draw->indirect.addr,
+         .indirect_stride_B = draw->stride,
+         .draw_count = draw->draw_count,
+         .index_buffer = ib->dev_addr.addr + offset,
+         .index_size_B = index_size_B,
+         .index_range_el =
+            ib->vk.size > offset
+               ? MIN2((ib->vk.size - offset) / index_size_B, UINT32_MAX)
+               : 0,
+         .index_count = draw->count,
+         .first_index = draw->first,
+         .instance_count = draw->instance_count,
+         .prim = prim,
+      };
+
+      pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                      CS_COUNT_PRIMS_RESTART,
+                                      &args,
+                                      sizeof(args));
+      return;
+   }
+
+   const struct cs_count_prims_args args = {
+      .counter = counter.addr,
+      .indirect = draw->indirect.addr,
+      .indirect_stride_B = draw->stride,
+      .draw_count = draw->draw_count,
+      .vertex_count = draw->count,
+      .instance_count = draw->instance_count,
+      .prim = prim,
+   };
+
+   pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                   CS_COUNT_PRIMS,
+                                   &args,
+                                   sizeof(args));
+}
+
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
                            uint32_t vertexCount,
                            uint32_t instanceCount,
@@ -9159,6 +10532,16 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   if (pvr_cmd_uses_tess(cmd_buffer)) {
+      pvr_cmd_draw_sw_vs(cmd_buffer,
+                        &(struct pvr_tess_draw){
+                           .count = vertexCount,
+                           .instance_count = instanceCount,
+                           .first = firstVertex,
+                           .first_instance = firstInstance,
+                        });
+      return;
+   }
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW);
 
    pvr_update_draw_state(state, &draw_state);
@@ -9166,6 +10549,13 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
    result = pvr_validate_draw_state(cmd_buffer);
    if (result != VK_SUCCESS)
       goto end_cmd_draw;
+
+   pvr_cmd_count_draw_prims(cmd_buffer,
+                            &(struct pvr_count_draw){
+                               .count = vertexCount,
+                               .instance_count = instanceCount,
+                               .draw_count = 1,
+                            });
 
    /* Write the VDM control stream for the primitive. */
    pvr_emit_vdm_index_list(cmd_buffer,
@@ -9205,6 +10595,18 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   if (pvr_cmd_uses_tess(cmd_buffer)) {
+      pvr_cmd_draw_sw_vs(cmd_buffer,
+                        &(struct pvr_tess_draw){
+                           .indexed = true,
+                           .count = indexCount,
+                           .instance_count = instanceCount,
+                           .first = firstIndex,
+                           .vertex_offset = vertexOffset,
+                           .first_instance = firstInstance,
+                        });
+      return;
+   }
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED);
 
    pvr_update_draw_state(state, &draw_state);
@@ -9212,6 +10614,15 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    result = pvr_validate_draw_state(cmd_buffer);
    if (result != VK_SUCCESS)
       goto end_cmd_draw_indexed;
+
+   pvr_cmd_count_draw_prims(cmd_buffer,
+                            &(struct pvr_count_draw){
+                               .indexed = true,
+                               .count = indexCount,
+                               .instance_count = instanceCount,
+                               .first = firstIndex,
+                               .draw_count = 1,
+                            });
 
    /* Write the VDM control stream for the primitive. */
    pvr_emit_vdm_index_list(cmd_buffer,
@@ -9250,6 +10661,15 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   if (pvr_cmd_uses_tess(cmd_buffer)) {
+      pvr_cmd_draw_tess_indirect(cmd_buffer,
+                                 buffer,
+                                 offset,
+                                 drawCount,
+                                 stride,
+                                 true);
+      return;
+   }
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
 
    pvr_update_draw_state(state, &draw_state);
@@ -9257,6 +10677,15 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    result = pvr_validate_draw_state(cmd_buffer);
    if (result != VK_SUCCESS)
       goto end_cmd_draw_indexed_indirect;
+
+   pvr_cmd_count_draw_prims(cmd_buffer,
+                            &(struct pvr_count_draw){
+                               .indexed = true,
+                               .indirect = PVR_DEV_ADDR_OFFSET(buffer->dev_addr,
+                                                               offset),
+                               .draw_count = drawCount,
+                               .stride = stride,
+                            });
 
    /* Write the VDM control stream for the primitive. */
    pvr_emit_vdm_index_list(cmd_buffer,
@@ -9294,6 +10723,15 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   if (pvr_cmd_uses_tess(cmd_buffer)) {
+      pvr_cmd_draw_tess_indirect(cmd_buffer,
+                                 buffer,
+                                 offset,
+                                 drawCount,
+                                 stride,
+                                 false);
+      return;
+   }
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
 
    pvr_update_draw_state(state, &draw_state);
@@ -9301,6 +10739,14 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    result = pvr_validate_draw_state(cmd_buffer);
    if (result != VK_SUCCESS)
       goto end_cmd_draw_indirect;
+
+   pvr_cmd_count_draw_prims(cmd_buffer,
+                            &(struct pvr_count_draw){
+                               .indirect = PVR_DEV_ADDR_OFFSET(buffer->dev_addr,
+                                                               offset),
+                               .draw_count = drawCount,
+                               .stride = stride,
+                            });
 
    /* Write the VDM control stream for the primitive. */
    pvr_emit_vdm_index_list(cmd_buffer,
@@ -9538,6 +10984,150 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
                            0U);
 }
 
+/******************************************************************************
+   Transform feedback
+ ******************************************************************************/
+
+void PVR_PER_ARCH(CmdBindTransformFeedbackBuffersEXT)(
+   VkCommandBuffer commandBuffer,
+   uint32_t firstBinding,
+   uint32_t bindingCount,
+   const VkBuffer *pBuffers,
+   const VkDeviceSize *pOffsets,
+   const VkDeviceSize *pSizes)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      VK_FROM_HANDLE(pvr_buffer, buffer, pBuffers[i]);
+      const uint32_t b = firstBinding + i;
+      uint64_t size = buffer->vk.size - pOffsets[i];
+
+      assert(b < PVR_MAX_XFB_BUFFERS);
+
+      if (pSizes && pSizes[i] != VK_WHOLE_SIZE)
+         size = MIN2(size, pSizes[i]);
+
+      state->xfb.buffers[b].addr =
+         PVR_DEV_ADDR_OFFSET(buffer->dev_addr, pOffsets[i]);
+      state->xfb.buffers[b].size = MIN2(size, UINT32_MAX);
+   }
+}
+
+static void pvr_xfb_counters(uint64_t counters[static PVR_MAX_XFB_BUFFERS],
+                             uint32_t first,
+                             uint32_t count,
+                             const VkBuffer *buffers,
+                             const VkDeviceSize *offsets)
+{
+   memset(counters, 0, PVR_MAX_XFB_BUFFERS * sizeof(*counters));
+
+   for (uint32_t i = 0; buffers && i < count; i++) {
+      VK_FROM_HANDLE(pvr_buffer, buffer, buffers[i]);
+
+      if (buffer) {
+         counters[first + i] =
+            buffer->dev_addr.addr + (offsets ? offsets[i] : 0);
+      }
+   }
+}
+
+void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
+   VkCommandBuffer commandBuffer,
+   uint32_t firstCounterBuffer,
+   uint32_t counterBufferCount,
+   const VkBuffer *pCounterBuffers,
+   const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   uint64_t counters[PVR_MAX_XFB_BUFFERS];
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (pvr_tess_alloc(cmd_buffer,
+                      PVR_MAX_XFB_BUFFERS * sizeof(uint32_t),
+                      &state->xfb.offsets) != VK_SUCCESS) {
+      return;
+   }
+
+   pvr_xfb_counters(counters,
+                    firstCounterBuffer,
+                    counterBufferCount,
+                    pCounterBuffers,
+                    pCounterBufferOffsets);
+
+   const struct cs_xfb_begin_args args = {
+      .offsets = state->xfb.offsets.addr,
+      .counter0 = counters[0],
+      .counter1 = counters[1],
+      .counter2 = counters[2],
+      .counter3 = counters[3],
+   };
+
+   pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                   CS_XFB_BEGIN,
+                                   &args,
+                                   sizeof(args));
+
+   state->xfb.active = true;
+}
+
+void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
+   VkCommandBuffer commandBuffer,
+   uint32_t firstCounterBuffer,
+   uint32_t counterBufferCount,
+   const VkBuffer *pCounterBuffers,
+   const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   uint64_t counters[PVR_MAX_XFB_BUFFERS];
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   state->xfb.active = false;
+
+   pvr_xfb_counters(counters,
+                    firstCounterBuffer,
+                    counterBufferCount,
+                    pCounterBuffers,
+                    pCounterBufferOffsets);
+
+   if (!state->xfb.offsets.addr ||
+       !(counters[0] | counters[1] | counters[2] | counters[3])) {
+      return;
+   }
+
+   const struct cs_xfb_end_args args = {
+      .offsets = state->xfb.offsets.addr,
+      .counter0 = counters[0],
+      .counter1 = counters[1],
+      .counter2 = counters[2],
+      .counter3 = counters[3],
+   };
+
+   pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                   CS_XFB_END,
+                                   &args,
+                                   sizeof(args));
+}
+
+void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
+                                               uint32_t instanceCount,
+                                               uint32_t firstInstance,
+                                               VkBuffer counterBuffer,
+                                               VkDeviceSize counterBufferOffset,
+                                               uint32_t counterOffset,
+                                               uint32_t vertexStride)
+{
+   /* Not reachable: transformFeedbackDraw is not advertised. */
+   UNREACHABLE("vkCmdDrawIndirectByteCountEXT");
+}
+
 void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
                                      const VkSubpassEndInfo *pSubpassEndInfo)
 {
@@ -9670,7 +11260,8 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
  * sub_cmd list.
  */
 static VkResult pvr_execute_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
-                                    struct pvr_sub_cmd *sec_sub_cmd)
+                                    struct pvr_sub_cmd *sec_sub_cmd,
+                                    struct list_head *before)
 {
    struct pvr_sub_cmd *primary_sub_cmd =
       vk_zalloc(&cmd_buffer->vk.pool->alloc,
@@ -9688,7 +11279,7 @@ static VkResult pvr_execute_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
    primary_sub_cmd->is_suspend = sec_sub_cmd->is_suspend;
    primary_sub_cmd->is_resume = sec_sub_cmd->is_resume;
 
-   list_addtail(&primary_sub_cmd->link, &cmd_buffer->sub_cmds);
+   list_addtail(&primary_sub_cmd->link, before);
 
    switch (sec_sub_cmd->type) {
    case PVR_SUB_CMD_TYPE_GRAPHICS:
@@ -9729,11 +11320,20 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
    /* Inherited queries are not supported. */
    assert(!state->vis_test_enabled);
 
-   if (list_is_empty(&sec_cmd_buffer->sub_cmds))
-      return VK_SUCCESS;
+   /* Compute work ahead of a render is recorded before its graphics. */
+   first_sec_cmd = NULL;
+   list_for_each_entry (struct pvr_sub_cmd,
+                        sec_sub_cmd,
+                        &sec_cmd_buffer->sub_cmds,
+                        link) {
+      if (sec_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+         first_sec_cmd = sec_sub_cmd;
+         break;
+      }
+   }
 
-   first_sec_cmd =
-      list_first_entry(&sec_cmd_buffer->sub_cmds, struct pvr_sub_cmd, link);
+   if (!first_sec_cmd)
+      return VK_SUCCESS;
 
    /* Kick a render if we have a new base address. */
    if (primary_sub_cmd->gfx.query_pool && first_sec_cmd->gfx.query_pool &&
@@ -9762,8 +11362,19 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                         sec_sub_cmd,
                         &sec_cmd_buffer->sub_cmds,
                         link) {
-      /* Only graphics secondary execution supported within a renderpass. */
-      assert(sec_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+      /* A secondary's pre-render compute runs ahead of the primary's render. */
+      if (sec_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
+         assert(sec_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE ||
+                sec_sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT);
+
+         result = pvr_execute_sub_cmd(cmd_buffer,
+                                      sec_sub_cmd,
+                                      &primary_sub_cmd->link);
+         if (result != VK_SUCCESS)
+            return result;
+
+         continue;
+      }
 
       if (!sec_sub_cmd->gfx.empty_cmd)
          primary_sub_cmd->gfx.empty_cmd = false;
@@ -9844,6 +11455,9 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
       if (sec_sub_cmd->gfx.barrier_store) {
          struct pvr_sub_cmd *sec_next =
             list_entry(sec_sub_cmd->link.next, struct pvr_sub_cmd, link);
+
+         while (sec_next->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+            sec_next = list_entry(sec_next->link.next, struct pvr_sub_cmd, link);
 
          /* This shouldn't be the last sub cmd. There should be a barrier load
           * subsequent to the barrier store.
@@ -9943,7 +11557,9 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
                                    sec_sub_cmd,
                                    &sec_cmd_buffer->sub_cmds,
                                    link) {
-            result = pvr_execute_sub_cmd(cmd_buffer, sec_sub_cmd);
+            result = pvr_execute_sub_cmd(cmd_buffer,
+                                         sec_sub_cmd,
+                                         &cmd_buffer->sub_cmds);
             if (result != VK_SUCCESS)
                return;
          }

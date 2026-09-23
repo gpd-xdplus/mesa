@@ -137,6 +137,14 @@ struct pvr_compute_pipeline {
    const char *cs_nir_str;
 };
 
+/* Tessellation state merged from the control and evaluation shaders. */
+struct pvr_tess_info {
+   enum tess_primitive_mode mode;
+   enum gl_tess_spacing spacing;
+   bool ccw;
+   bool points;
+};
+
 struct pvr_graphics_pipeline {
    struct pvr_pipeline base;
 
@@ -153,6 +161,41 @@ struct pvr_graphics_pipeline {
       struct pvr_fragment_shader_state fragment;
       struct pvr_xfb_shader_state xfb_shader_state;
    } shader_state;
+
+   /* Emulated tessellation: the vertex and control shaders run as compute
+    * before the draw, the evaluation shader is the hardware vertex shader.
+    */
+   struct {
+      bool enabled;
+      struct pvr_compute_pipeline vs;
+      struct pvr_compute_pipeline tcs;
+      uint64_t vs_outputs;
+
+      struct pvr_tess_info info;
+      uint32_t tcs_output_patch_size;
+      uint64_t tcs_per_vertex_outputs;
+      uint32_t tcs_nr_patch_outputs;
+      uint32_t tcs_output_stride;
+      enum mesa_prim prim;
+   } tess;
+
+   /* Transform feedback through poly's passthrough geometry shader: the
+    * vertex shader runs as compute (tess.vs), pre_gs advances the capture
+    * state, and poly's rasterization shader is the hardware vertex shader.
+    */
+   struct {
+      bool enabled;
+
+      /* Writes the rasterization indices; only for dynamic topologies. */
+      struct pvr_compute_pipeline main;
+      struct pvr_compute_pipeline pre_gs;
+
+      /* enum poly_gs_shape */
+      uint32_t shape;
+      enum mesa_prim rast_prim;
+      uint32_t max_indices;
+      uint8_t topology[64];
+   } gs;
 
    /* Debug Info */
    struct pvr_stats *vs_stats;

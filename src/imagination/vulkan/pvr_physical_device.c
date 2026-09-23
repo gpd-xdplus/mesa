@@ -11,6 +11,7 @@
  */
 
 #include "pvr_physical_device.h"
+#include "pvr_precomp.h"
 
 #include <sys/sysmacros.h>
 
@@ -30,6 +31,7 @@
 #include "pco/pco.h"
 #include "pco_uscgen_programs.h"
 
+#include "pvr_debug.h"
 #include "pvr_device.h"
 #include "pvr_dump_info.h"
 #include "pvr_entrypoints.h"
@@ -123,9 +125,19 @@ void pvr_physical_device_free_pipeline_cache(
 #endif /* ENABLE_SHADER_CACHE */
 }
 
-static void pvr_physical_device_get_supported_extensions(
-   struct vk_device_extension_table *extensions, struct pvr_instance* instance)
+/* Emulated with the libpvr kernels, which exist per GPU. */
+static bool pvr_xfb_supported(const struct pvr_device_info *dev_info)
 {
+   return pvr_precomp_supported(dev_info) && PVR_IS_DEBUG_SET(XFB);
+}
+
+static void pvr_physical_device_get_supported_extensions(
+   struct vk_device_extension_table *extensions,
+   struct pvr_instance *instance,
+   const struct pvr_device_info *dev_info)
+{
+   const bool xfb = pvr_xfb_supported(dev_info);
+
    *extensions = (struct vk_device_extension_table){
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = false,
@@ -229,6 +241,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_non_seamless_cube_map = true,
       .EXT_physical_device_drm = true,
       .EXT_primitive_topology_list_restart = true,
+      .EXT_primitives_generated_query = xfb,
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
@@ -266,6 +279,11 @@ static void pvr_physical_device_get_supported_features(
    const struct pvr_device_info *const dev_info,
    struct vk_features *const features)
 {
+   /* Emulated with the libpvr kernels, which exist per GPU. */
+   const bool tess =
+      pvr_precomp_supported(dev_info) && PVR_IS_DEBUG_SET(TESS);
+   const bool xfb = pvr_xfb_supported(dev_info);
+
    *features = (struct vk_features){
       /* Vulkan 1.0 */
       .robustBufferAccess = true,
@@ -273,7 +291,7 @@ static void pvr_physical_device_get_supported_features(
       .imageCubeArray = true,
       .independentBlend = true,
       .geometryShader = false,
-      .tessellationShader = false,
+      .tessellationShader = tess,
       .sampleRateShading = true,
       .dualSrcBlend = false,
       .logicOp = true,
@@ -295,7 +313,7 @@ static void pvr_physical_device_get_supported_features(
       .pipelineStatisticsQuery = false,
       .vertexPipelineStoresAndAtomics = true,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize = false,
+      .shaderTessellationAndGeometryPointSize = tess,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -521,6 +539,11 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.4 / VK_KHR_push_descriptor */
       .pushDescriptor = true,
 
+      /* VK_EXT_primitives_generated_query */
+      .primitivesGeneratedQuery = xfb,
+      .primitivesGeneratedQueryWithRasterizerDiscard = xfb,
+      .primitivesGeneratedQueryWithNonZeroStreams = false,
+
       /* Vulkan 1.2 / VK_EXT_scalar_block_layout */
       .scalarBlockLayout = true,
 
@@ -649,6 +672,9 @@ static bool pvr_physical_device_get_properties(
    const uint32_t max_multisample =
       PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4);
 
+   const bool tess =
+      pvr_precomp_supported(dev_info) && PVR_IS_DEBUG_SET(TESS);
+
    UNUSED const uint32_t sub_pixel_precision =
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;
 
@@ -741,15 +767,15 @@ static bool pvr_physical_device_get_properties(
       .maxVertexOutputComponents = 64U,
 
       /* Tessellation Limits */
-      /* Requires tessellationShader */
-      .maxTessellationGenerationLevel = 0U,
-      .maxTessellationPatchSize = 0U,
-      .maxTessellationControlPerVertexInputComponents = 0U,
-      .maxTessellationControlPerVertexOutputComponents = 0U,
-      .maxTessellationControlPerPatchOutputComponents = 0U,
-      .maxTessellationControlTotalOutputComponents = 0U,
-      .maxTessellationEvaluationInputComponents = 0U,
-      .maxTessellationEvaluationOutputComponents = 0U,
+      /* Requires tessellationShader; GL hard-codes 64, 32 and 4096. */
+      .maxTessellationGenerationLevel = tess ? 64U : 0U,
+      .maxTessellationPatchSize = tess ? 32U : 0U,
+      .maxTessellationControlPerVertexInputComponents = tess ? 64U : 0U,
+      .maxTessellationControlPerVertexOutputComponents = tess ? 64U : 0U,
+      .maxTessellationControlPerPatchOutputComponents = tess ? 120U : 0U,
+      .maxTessellationControlTotalOutputComponents = tess ? 4096U : 0U,
+      .maxTessellationEvaluationInputComponents = tess ? 64U : 0U,
+      .maxTessellationEvaluationOutputComponents = tess ? 64U : 0U,
 
       /* Geometry Shader Limits */
       /* Requires geometryShader */
@@ -952,6 +978,18 @@ static bool pvr_physical_device_get_properties(
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,
       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
+
+      /* VK_EXT_transform_feedback */
+      .maxTransformFeedbackStreams = PVR_MAX_XFB_STREAMS,
+      .maxTransformFeedbackBuffers = PVR_MAX_XFB_BUFFERS,
+      .maxTransformFeedbackBufferSize = UINT32_MAX,
+      .maxTransformFeedbackStreamDataSize = 512,
+      .maxTransformFeedbackBufferDataSize = 512,
+      .maxTransformFeedbackBufferDataStride = 512,
+      .transformFeedbackQueries = true,
+      .transformFeedbackStreamsLinesTriangles = false,
+      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackDraw = false,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustStorageBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
@@ -1327,7 +1365,9 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       goto err_pvr_winsys_destroy;
    }
 
-   pvr_physical_device_get_supported_extensions(&supported_extensions, instance);
+   pvr_physical_device_get_supported_extensions(&supported_extensions,
+                                                instance,
+                                                &pdevice->dev_info);
    pvr_physical_device_get_supported_features(&pdevice->dev_info,
                                               &supported_features);
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
