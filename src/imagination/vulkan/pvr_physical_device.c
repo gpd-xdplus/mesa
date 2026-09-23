@@ -1206,6 +1206,18 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
    _mesa_blake3_update(&blake3_ctx,
                      instance->driver_build_sha,
                      sizeof(instance->driver_build_sha));
+
+   /* Settings that change the generated code invalidate cached pipelines. */
+   const uint32_t pvr_debug = PVR_DEBUG & ~PVR_DEBUG_PCACHE;
+   _mesa_blake3_update(&blake3_ctx, &pvr_debug, sizeof(pvr_debug));
+   const char *const codegen_env[] = { "PCO_DEBUG", "PCO_SKIP_PASSES" };
+   for (unsigned i = 0; i < ARRAY_SIZE(codegen_env); i++) {
+      const char *value = os_get_option(codegen_env[i]);
+      if (value)
+         _mesa_blake3_update(&blake3_ctx, value, strlen(value));
+      _mesa_blake3_update(&blake3_ctx, "", 1);
+   }
+
    _mesa_blake3_final(&blake3_ctx, uuid_out);
 }
 

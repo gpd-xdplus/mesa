@@ -53,6 +53,8 @@ struct pvr_compute_query_shader {
 
 #define PVR_RT_DATASET_POOL_SIZE 32
 
+#define PVR_CACHE_DISABLE_PIPELINES 64
+
 struct pvr_device {
    struct vk_device vk;
    struct pvr_instance *instance;
@@ -224,7 +226,8 @@ struct pvr_device {
 
    /* PVR_CACHE_DISABLE bits: 1 RT dataset pool, 2 load-op, 4 EOT,
     * 8 check every EOT hit against a fresh compile, 16 BO cache,
-    * 32 wait for the previous submit inside each submit (the old way).
+    * 32 wait for the previous submit inside each submit (the old way),
+    * 64 compiled pipelines (VkPipelineCache).
     */
    uint32_t cache_disable;
 

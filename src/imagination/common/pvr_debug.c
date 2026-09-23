@@ -46,6 +46,8 @@ static const struct debug_named_value debug_control[] = {
      "Expose geometry shaders, still incomplete." },
    { "rta", PVR_DEBUG_RTA,
      "Render layered framebuffers as render target arrays, still incomplete." },
+   { "pcache", PVR_DEBUG_PCACHE,
+     "Log every pipeline creation with its cache outcome and time." },
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

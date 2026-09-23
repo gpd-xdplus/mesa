@@ -222,6 +222,38 @@ VkResult pvr_CreateDescriptorSetLayout(
 
    assert(dynamic_buffer_count == dynamic_buffer_idx);
 
+   /* Everything shader compilation reads from the layout, for pipeline
+    * cache keys.
+    */
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, &layout->flags, sizeof(layout->flags));
+   _mesa_blake3_update(&ctx, &layout->size, sizeof(layout->size));
+   _mesa_blake3_update(&ctx,
+                       &layout->dynamic_buffer_count,
+                       sizeof(layout->dynamic_buffer_count));
+   _mesa_blake3_update(&ctx, &layout->stage_flags, sizeof(layout->stage_flags));
+   _mesa_blake3_update(&ctx, &layout->binding_count, sizeof(layout->binding_count));
+   for (unsigned b = 0; b < layout->binding_count; ++b) {
+      const struct pvr_descriptor_set_layout_binding *lb = &layout->bindings[b];
+      const uint32_t fields[] = {
+         lb->type,           lb->flags,  lb->stage_flags,
+         lb->descriptor_count, lb->offset, lb->dynamic_buffer_idx,
+         lb->stride,         lb->immutable_sampler_count,
+      };
+      _mesa_blake3_update(&ctx, fields, sizeof(fields));
+
+      for (unsigned s = 0; s < lb->immutable_sampler_count; ++s) {
+         const struct vk_ycbcr_conversion *conv =
+            lb->immutable_samplers[s]->vk.ycbcr_conversion;
+         const struct vk_ycbcr_conversion_state none = { 0 };
+         const struct vk_ycbcr_conversion_state *state =
+            conv ? &conv->state : &none;
+         _mesa_blake3_update(&ctx, state, sizeof(*state));
+      }
+   }
+   _mesa_blake3_final(&ctx, layout->vk.blake3);
+
    vk_destroy_sorted_bindings(&device->vk, pAllocator, sorted);
 
    *pSetLayout = pvr_descriptor_set_layout_to_handle(layout);
