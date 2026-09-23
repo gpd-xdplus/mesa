@@ -44,6 +44,8 @@ static const struct debug_named_value debug_control[] = {
      "Expose transform feedback and primitives generated queries, still incomplete." },
    { "gs", PVR_DEBUG_GS,
      "Expose geometry shaders, still incomplete." },
+   { "rta", PVR_DEBUG_RTA,
+     "Render layered framebuffers as render target arrays, still incomplete." },
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

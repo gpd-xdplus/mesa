@@ -29,6 +29,7 @@
 
 #include "drm-uapi/pvr_drm.h"
 #include "pvr_device_info.h"
+#include "pvr_debug.h"
 #include "pvr_drm.h"
 #include "pvr_drm_bo.h"
 #include "pvr_drm_job_compute.h"
@@ -415,6 +416,10 @@ pvr_drm_winsys_device_info_init(struct pvr_winsys *ws,
                          PVR_BVNC_UNPACK_C(drm_ws->bvnc));
       goto err_out;
    }
+
+   /* Upstream turned render target arrays off as unfinished; opt back in. */
+   if (PVR_IS_DEBUG_SET(RTA))
+      dev_info->features.has_gs_rta_support = true;
 
    result = pvr_drm_override_quirks(drm_ws, dev_info);
    if (result != VK_SUCCESS) {

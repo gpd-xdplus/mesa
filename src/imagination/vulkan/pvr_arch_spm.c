@@ -425,6 +425,7 @@ struct pvr_eot_key {
    uint32_t state_words[PVR_MAX_COLOR_ATTACHMENTS *
                         ROGUE_NUM_PBESTATE_STATE_WORDS];
    uint64_t tile_buffer_addrs[PVR_MAX_COLOR_ATTACHMENTS];
+   uint32_t layer_stride_dw[PVR_MAX_COLOR_ATTACHMENTS];
 };
 
 struct pvr_eot_cache_entry {
@@ -509,6 +510,9 @@ VkResult PVR_PER_ARCH(eot_program_get)(struct pvr_device *device,
    memcpy(key.tile_buffer_addrs,
           props->tile_buffer_addrs,
           sizeof(uint64_t) * props->emit_count);
+   memcpy(key.layer_stride_dw,
+          props->layer_stride_dw,
+          sizeof(uint32_t) * props->emit_count);
 
    simple_mtx_lock(&device->eot_cache_mtx);
 
