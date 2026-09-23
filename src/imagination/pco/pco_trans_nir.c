@@ -206,6 +206,9 @@ static enum pco_mcu_cache_mode_ld get_ld_cache_mode(nir_intrinsic_instr *intr)
 static enum pco_mcu_cache_mode_st get_st_cache_mode(nir_intrinsic_instr *intr,
                                                     trans_ctx *tctx)
 {
+   if (tctx->shader->data.common.coherent_memory)
+      return PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH;
+
    if (PCO_DEBUG(NO_DMA_CACHE) || !nir_intrinsic_has_access(intr))
       return PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH;
 
