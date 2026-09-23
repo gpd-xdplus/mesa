@@ -627,7 +627,7 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_subgroup_size:
-      new_def = nir_imm_int(b, info->api_subgroup_size);
+      new_def = nir_imm_int(b, ROGUE_MAX_INSTANCES_PER_TASK);
       break;
 
    case nir_intrinsic_load_num_subgroups:
@@ -679,9 +679,6 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
 
 bool pco_nir_lower_subgroups(nir_shader *shader)
 {
-   if (shader->info.internal)
-      return false;
-
    assert(!shader->info.api_subgroup_size ||
           shader->info.api_subgroup_size == ROGUE_MAX_INSTANCES_PER_TASK);
 
