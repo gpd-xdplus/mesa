@@ -324,9 +324,13 @@ convert_query_type(struct zink_screen *screen, enum pipe_query_type query_type, 
    case PIPE_QUERY_TIMESTAMP:
       return VK_QUERY_TYPE_TIMESTAMP;
    case PIPE_QUERY_PRIMITIVES_GENERATED:
-      return screen->info.have_EXT_primitives_generated_query ?
-             VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT :
-             VK_QUERY_TYPE_PIPELINE_STATISTICS;
+      if (screen->info.have_EXT_primitives_generated_query)
+         return VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT;
+      /* The fallback counts with statistics and transform feedback queries. */
+      if (!screen->info.feats.features.pipelineStatisticsQuery ||
+          !screen->info.have_EXT_transform_feedback)
+         return (VkQueryType)-1;
+      return VK_QUERY_TYPE_PIPELINE_STATISTICS;
    case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE:
       return VK_QUERY_TYPE_PIPELINE_STATISTICS;
    case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
@@ -530,8 +534,10 @@ zink_create_query(struct pipe_context *pctx,
    if (query->type == PIPE_QUERY_GPU_FINISHED || query->type == PIPE_QUERY_TIMESTAMP_DISJOINT)
       return (struct pipe_query *)query;
    query->vkqtype = convert_query_type(screen, query_type, &query->precise);
-   if (query->vkqtype == -1)
+   if (query->vkqtype == -1) {
+      FREE(query);
       return NULL;
+   }
 
    query->starts = UTIL_DYNARRAY_INIT;
 
