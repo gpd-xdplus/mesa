@@ -146,6 +146,10 @@ struct pvr_dynamic_render_info {
 
 struct pvr_sub_cmd_gfx {
    struct pvr_dynamic_render_info *dr_info;
+
+   /* Compute that runs before this render's geometry. */
+   struct pvr_sub_cmd *pre_compute;
+
    struct pvr_renderpass_hwsetup_render *hw_render;
    uint32_t attachment_count;
 
@@ -430,7 +434,8 @@ struct pvr_cmd_buffer_draw_state {
 };
 
 struct pvr_push_constants {
-   uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE];
+   /* Room after the application's range for emulated tessellation. */
+   uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE + 64];
    unsigned bytes_updated;
    pvr_dev_addr_t dev_addr;
    bool dirty;
@@ -549,10 +554,39 @@ struct pvr_cmd_buffer_state {
 
    struct util_dynarray query_indices;
 
+   /* Counters of the active kernel-counted queries per vertex stream, or
+    * invalid addresses.
+    */
+   struct {
+      pvr_dev_addr_t prims_generated[PVR_MAX_XFB_STREAMS];
+      pvr_dev_addr_t xfb[PVR_MAX_XFB_STREAMS];
+   } counted_queries;
+
    uint32_t max_shared_regs;
 
    uint64_t cond_render_buffer_addr;
    bool cond_render_invert;
+
+   /* Emulated tessellation's bump heap, one per command buffer. */
+   struct {
+      pvr_dev_addr_t heap;
+      bool heap_reset;
+   } tess;
+
+   /* Transform feedback bindings, and the capture offsets while active. */
+   struct {
+      struct {
+         pvr_dev_addr_t addr;
+         uint32_t size;
+      } buffers[PVR_MAX_XFB_BUFFERS];
+
+      /* One u32 byte offset per binding, advanced on the GPU. */
+      pvr_dev_addr_t offsets;
+      bool active;
+
+      /* PVR_SINK_SIZE bytes for poly's read-only zeros and scratch. */
+      pvr_dev_addr_t sink;
+   } xfb;
 
    /* Address of data segment for vertex attrib upload program. */
    uint32_t pds_vertex_attrib_offset;

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 subdir('pds')
+subdir('libpvr')
 
 pvr_entrypoints = custom_target(
   'pvr_entrypoints',
@@ -48,7 +49,9 @@ pvr_files = files(
   'pvr_image.c',
   'pvr_instance.c',
   'pvr_nir_lower_ycbcr.c',
+  'pvr_nir_lower_tess.c',
   'pvr_physical_device.c',
+  'pvr_precomp.c',
   'pvr_transfer_frag_store.c',
   'pvr_query.c',
   'pvr_robustness.c',
@@ -72,6 +75,7 @@ pvr_deps = [
   idep_pco_uscgen_programs,
   idep_pdsc_precomp_programs,
   idep_pvr_driver_ds,
+  idep_pvr_libpoly_programs,
   idep_vulkan_runtime,
   idep_vulkan_util,
   idep_vulkan_wsi,
@@ -167,6 +171,7 @@ foreach arch : ['rogue']
       idep_pco_uscgen_programs_headers,
       idep_pdsc_precomp_programs_headers,
       idep_pvr_driver_ds_headers,
+      idep_pvr_libpoly_programs_headers,
       idep_vulkan_runtime_headers,
       idep_vulkan_util_headers,
       idep_vulkan_wsi_headers,
@@ -194,6 +199,7 @@ libvulkan_powervr_mesa = shared_library(
     libpowervr_pdsc,
     libpowervr_pdsc_precomp,
     libpowervr_uscgen,
+    libpoly_nir,
     libvulkan_wsi,
   ],
   dependencies : [

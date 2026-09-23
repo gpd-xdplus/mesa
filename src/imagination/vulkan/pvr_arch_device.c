@@ -38,6 +38,7 @@
 #include "pvr_job_render.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_precomp.h"
 #include "pvr_query.h"
 #include "pvr_queue.h"
 #include "pvr_robustness.h"
@@ -867,6 +868,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->eot_cache = NULL;
    simple_mtx_init(&device->rt_pool_mtx, mtx_plain);
    memset(device->rt_pool, 0, sizeof(device->rt_pool));
+   simple_mtx_init(&device->precomp.mtx, mtx_plain);
+   memset(device->precomp.kernels, 0, sizeof(device->precomp.kernels));
    list_inithead(&device->render_states);
 
    *pDevice = pvr_device_to_handle(device);
@@ -974,6 +977,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_device_finish_graphics_static_clear_state(device);
    pvr_device_finish_compute_idfwdf_state(device);
    pvr_arch_device_destroy_compute_query_programs(device);
+   pvr_arch_precomp_finish(device);
    pvr_bo_suballoc_free(device->pds_compute_fence_program.pvr_bo);
    pvr_bo_suballoc_free(device->nop_program.pds.pvr_bo);
    pvr_bo_suballoc_free(device->nop_program.usc);
