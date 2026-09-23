@@ -2968,6 +2968,15 @@ zink_create_logical_device(struct zink_screen *screen)
        screen->video_decode_queue != screen->sparse_queue)
       qci[num_queues++].queueFamilyIndex = screen->video_decode_queue;
 
+   /* pvr compiles every buffer load under robustBufferAccess into
+    * bounds-checked scalar loads, several times the cost of one vector load.
+    * GL gains nothing from it here: KHR_robustness also needs
+    * robustImageAccess, which the driver lacks.
+    */
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
+       !screen->info.rb_image_feats.robustImageAccess)
+      screen->info.feats.features.robustBufferAccess = VK_FALSE;
+
    VkDeviceCreateInfo dci = {0};
    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
    dci.queueCreateInfoCount = num_queues;
