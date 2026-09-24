@@ -38,6 +38,7 @@
 #include "pvr_sampler.h"
 #include "util/bitset.h"
 #include "util/format/u_format.h"
+#include "util/format_srgb.h"
 #include "util/format/u_formats.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -509,13 +510,21 @@ static VkResult pvr_border_color_table_create_custom_entry(
    uint32_t *const index_out)
 {
    const bool is_int = vk_border_color_is_int(sampler->vk.border_color);
-   const VkClearColorValue color = sampler->vk.border_color_value;
+   VkClearColorValue color = sampler->vk.border_color_value;
    const VkFormat vk_format = sampler->vk.format;
    bool map_table;
    VkResult result;
    int32_t index;
 
    assert(vk_format != VK_FORMAT_UNDEFINED);
+
+   /* The TPU decodes an sRGB texture's border like its texels. */
+   if (!is_int && vk_format_is_srgb(vk_format)) {
+      for (uint32_t i = 0; i < 3; i++) {
+         color.float32[i] =
+            util_format_linear_to_srgb_float(CLAMP(color.float32[i], 0.0f, 1.0f));
+      }
+   }
 
    struct pvr_border_color_key key;
    memset(&key, 0, sizeof(key));
