@@ -1162,12 +1162,12 @@ static bool pvr_physical_device_setup_pipeline_cache(
    struct pvr_physical_device *const pdevice)
 {
 #ifdef ENABLE_SHADER_CACHE
-   const struct pvr_instance *instance = pdevice->instance;
    char device_id[BLAKE3_KEY_LEN * 2 + 1];
    char driver_id[BLAKE3_KEY_LEN * 2 + 1];
 
    _mesa_blake3_format(device_id, pdevice->device_uuid);
-   _mesa_blake3_format(driver_id, instance->driver_build_sha);
+   /* The cache UUID: the build plus the settings that change codegen. */
+   _mesa_blake3_format(driver_id, pdevice->cache_uuid);
 
    pdevice->vk.disk_cache = disk_cache_create(device_id, driver_id, 0U);
    return !!pdevice->vk.disk_cache;

@@ -880,7 +880,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
     */
    device->vk.mem_cache = vk_pipeline_cache_create(
       &device->vk,
-      &(struct vk_pipeline_cache_create_info){ .weak_ref = true },
+      &(struct vk_pipeline_cache_create_info){ .weak_ref = true,
+                                              .skip_disk_cache = true },
       NULL);
 
    *pDevice = pvr_device_to_handle(device);

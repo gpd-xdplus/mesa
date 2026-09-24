@@ -2942,22 +2942,15 @@ static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
 #define PVR_SLOT_GS_COUNT (MESA_SHADER_STAGES + 1)
 #define PVR_SLOTS (MESA_SHADER_STAGES + 2)
 
-/* Shader data owning its own descriptor binding arrays. */
+/* Shader data without the descriptor binding arrays: only compilation reads
+ * them, and the compile-time copies are freed once it is done.
+ */
 static void pvr_pco_data_copy(pco_data *dst, const pco_data *src)
 {
    memcpy(dst, src, sizeof(*dst));
 
-   for (unsigned u = 0; u < ARRAY_SIZE(dst->common.desc_sets); ++u) {
-      const pco_descriptor_set_data *set = &src->common.desc_sets[u];
-      if (!set->bindings)
-         continue;
-
-      dst->common.desc_sets[u].bindings =
-         rzalloc_array_size(NULL, sizeof(*set->bindings), set->binding_count);
-      memcpy(dst->common.desc_sets[u].bindings,
-             set->bindings,
-             sizeof(*set->bindings) * set->binding_count);
-   }
+   for (unsigned u = 0; u < ARRAY_SIZE(dst->common.desc_sets); ++u)
+      dst->common.desc_sets[u].bindings = NULL;
 }
 
 /* A compiled graphics pipeline in a pipeline cache: every slot's binary and
@@ -2969,23 +2962,88 @@ struct pvr_pcache_slot {
    pco_data data;
 };
 
+/* What compilation writes into the pipeline's tess and gs blocks; the rest
+ * of those blocks are compute pipelines built at instantiation.
+ */
+struct pvr_pcache_derived {
+   uint64_t tess_vs_outputs;
+   uint64_t tess_tcs_per_vertex_outputs;
+   uint64_t gs_producer_outputs;
+   struct pvr_tess_info tess_info;
+   uint32_t tess_tcs_output_patch_size;
+   uint32_t tess_tcs_nr_patch_outputs;
+   uint32_t tess_tcs_output_stride;
+   uint32_t tess_prim;
+   uint32_t gs_count_words;
+   uint32_t gs_shape;
+   uint32_t gs_rast_prim;
+   uint32_t gs_max_indices;
+   bool tess_enabled;
+   bool gs_enabled;
+   bool gs_api;
+   bool gs_prefix_sum;
+   uint8_t gs_topology[64];
+};
+
 struct pvr_pcache_obj {
    struct vk_pipeline_cache_object base;
    blake3_hash key;
 
-   struct pvr_pcache_slot slots[PVR_SLOTS];
+   /* Only the slots the pipeline uses are allocated. */
+   struct pvr_pcache_slot *slots[PVR_SLOTS];
 
    /* What the fragment coefficient program reads from the shader. */
    uint64_t fs_inputs_read;
    uint8_t fs_interp[MAX_VARYING];
    bool fs_passthrough;
 
-   /* The pipeline's tess and gs blocks as compilation left them, before any
-    * of their compute pipelines exist.
-    */
-   uint8_t tess[sizeof(((struct pvr_graphics_pipeline *)NULL)->tess)];
-   uint8_t gs[sizeof(((struct pvr_graphics_pipeline *)NULL)->gs)];
+   struct pvr_pcache_derived derived;
 };
+
+static void pvr_pcache_derived_save(struct pvr_pcache_derived *d,
+                                    const struct pvr_graphics_pipeline *gfx)
+{
+   memset(d, 0, sizeof(*d));
+   d->tess_vs_outputs = gfx->tess.vs_outputs;
+   d->tess_tcs_per_vertex_outputs = gfx->tess.tcs_per_vertex_outputs;
+   d->gs_producer_outputs = gfx->gs.producer_outputs;
+   d->tess_info = gfx->tess.info;
+   d->tess_tcs_output_patch_size = gfx->tess.tcs_output_patch_size;
+   d->tess_tcs_nr_patch_outputs = gfx->tess.tcs_nr_patch_outputs;
+   d->tess_tcs_output_stride = gfx->tess.tcs_output_stride;
+   d->tess_prim = gfx->tess.prim;
+   d->gs_count_words = gfx->gs.count_words;
+   d->gs_shape = gfx->gs.shape;
+   d->gs_rast_prim = gfx->gs.rast_prim;
+   d->gs_max_indices = gfx->gs.max_indices;
+   d->tess_enabled = gfx->tess.enabled;
+   d->gs_enabled = gfx->gs.enabled;
+   d->gs_api = gfx->gs.api;
+   d->gs_prefix_sum = gfx->gs.prefix_sum;
+   memcpy(d->gs_topology, gfx->gs.topology, sizeof(d->gs_topology));
+}
+
+static void pvr_pcache_derived_restore(struct pvr_graphics_pipeline *gfx,
+                                       const struct pvr_pcache_derived *d)
+{
+   gfx->tess.vs_outputs = d->tess_vs_outputs;
+   gfx->tess.tcs_per_vertex_outputs = d->tess_tcs_per_vertex_outputs;
+   gfx->gs.producer_outputs = d->gs_producer_outputs;
+   gfx->tess.info = d->tess_info;
+   gfx->tess.tcs_output_patch_size = d->tess_tcs_output_patch_size;
+   gfx->tess.tcs_nr_patch_outputs = d->tess_tcs_nr_patch_outputs;
+   gfx->tess.tcs_output_stride = d->tess_tcs_output_stride;
+   gfx->tess.prim = d->tess_prim;
+   gfx->gs.count_words = d->gs_count_words;
+   gfx->gs.shape = d->gs_shape;
+   gfx->gs.rast_prim = d->gs_rast_prim;
+   gfx->gs.max_indices = d->gs_max_indices;
+   gfx->tess.enabled = d->tess_enabled;
+   gfx->gs.enabled = d->gs_enabled;
+   gfx->gs.api = d->gs_api;
+   gfx->gs.prefix_sum = d->gs_prefix_sum;
+   memcpy(gfx->gs.topology, d->gs_topology, sizeof(d->gs_topology));
+}
 
 static void pvr_pcache_obj_destroy(struct vk_device *vk_device,
                                    struct vk_pipeline_cache_object *object)
@@ -2994,8 +3052,9 @@ static void pvr_pcache_obj_destroy(struct vk_device *vk_device,
       container_of(object, struct pvr_pcache_obj, base);
 
    for (unsigned s = 0; s < PVR_SLOTS; ++s) {
-      free(obj->slots[s].binary);
-      pvr_pipeline_destroy_shader_data(&obj->slots[s].data);
+      if (obj->slots[s])
+         free(obj->slots[s]->binary);
+      free(obj->slots[s]);
    }
 
    vk_pipeline_cache_object_finish(&obj->base);
@@ -3008,7 +3067,7 @@ static struct pvr_pcache_obj *pvr_pcache_obj_create(struct pvr_device *device,
 /* Raw structs are safe to store: the cache UUID includes the driver's build
  * id, so data only ever comes back to the binary that wrote it.
  */
-#define PVR_PCACHE_VERSION 2
+#define PVR_PCACHE_VERSION 3
 
 /* Shader data is mostly zeros, and Android's blob cache takes at most 64 KiB
  * per entry: store it as (zero run, literal run, literal bytes) pairs.
@@ -3061,33 +3120,20 @@ static bool pvr_pcache_obj_serialize(struct vk_pipeline_cache_object *object,
    blob_write_uint32(blob, PVR_PCACHE_VERSION);
 
    for (unsigned s = 0; s < PVR_SLOTS; ++s) {
-      const struct pvr_pcache_slot *slot = &obj->slots[s];
+      const struct pvr_pcache_slot *slot = obj->slots[s];
 
-      blob_write_uint32(blob, slot->size);
-      if (!slot->size)
+      blob_write_uint32(blob, slot ? slot->size : 0);
+      if (!slot)
          continue;
 
       blob_write_bytes(blob, slot->binary, slot->size);
-
-      pco_data data = slot->data;
-      for (unsigned u = 0; u < ARRAY_SIZE(data.common.desc_sets); ++u)
-         data.common.desc_sets[u].bindings = NULL;
-      pvr_blob_write_sparse(blob, &data, sizeof(data));
-
-      for (unsigned u = 0; u < ARRAY_SIZE(data.common.desc_sets); ++u) {
-         const pco_descriptor_set_data *set = &slot->data.common.desc_sets[u];
-         const uint32_t count = set->bindings ? set->binding_count : 0;
-
-         blob_write_uint32(blob, count);
-         blob_write_bytes(blob, set->bindings, sizeof(*set->bindings) * count);
-      }
+      pvr_blob_write_sparse(blob, &slot->data, sizeof(slot->data));
    }
 
    blob_write_uint64(blob, obj->fs_inputs_read);
    blob_write_bytes(blob, obj->fs_interp, sizeof(obj->fs_interp));
    blob_write_uint8(blob, obj->fs_passthrough);
-   pvr_blob_write_sparse(blob, obj->tess, sizeof(obj->tess));
-   pvr_blob_write_sparse(blob, obj->gs, sizeof(obj->gs));
+   pvr_blob_write_sparse(blob, &obj->derived, sizeof(obj->derived));
 
    if (PVR_IS_DEBUG_SET(PCACHE))
       mesa_logi("pvr pcache: stored %zu bytes", blob->size);
@@ -3114,15 +3160,18 @@ pvr_pcache_obj_deserialize(struct vk_pipeline_cache *cache,
       return NULL;
 
    for (unsigned s = 0; s < PVR_SLOTS && !blob->overrun; ++s) {
-      struct pvr_pcache_slot *slot = &obj->slots[s];
       const uint32_t size = blob_read_uint32(blob);
       if (!size)
          continue;
 
       const void *binary = blob_read_bytes(blob, size);
-      pvr_blob_read_sparse(blob, &slot->data, sizeof(slot->data));
       if (blob->overrun)
          break;
+
+      struct pvr_pcache_slot *slot = calloc(1, sizeof(*slot));
+      if (!slot)
+         goto err_unref;
+      obj->slots[s] = slot;
 
       slot->binary = malloc(size);
       if (!slot->binary)
@@ -3130,27 +3179,14 @@ pvr_pcache_obj_deserialize(struct vk_pipeline_cache *cache,
 
       slot->size = size;
       memcpy(slot->binary, binary, size);
-
-      for (unsigned u = 0; u < ARRAY_SIZE(slot->data.common.desc_sets); ++u) {
-         pco_descriptor_set_data *set = &slot->data.common.desc_sets[u];
-         const uint32_t count = blob_read_uint32(blob);
-         const size_t bytes = sizeof(*set->bindings) * count;
-         const void *bindings = blob_read_bytes(blob, bytes);
-
-         set->bindings = NULL;
-         if (!count || blob->overrun)
-            continue;
-
-         set->bindings = rzalloc_array_size(NULL, sizeof(*set->bindings), count);
-         memcpy(set->bindings, bindings, bytes);
-      }
+      pvr_blob_read_sparse(blob, &slot->data, sizeof(slot->data));
+      pvr_pco_data_copy(&slot->data, &slot->data);
    }
 
    obj->fs_inputs_read = blob_read_uint64(blob);
    blob_copy_bytes(blob, obj->fs_interp, sizeof(obj->fs_interp));
    obj->fs_passthrough = blob_read_uint8(blob);
-   pvr_blob_read_sparse(blob, obj->tess, sizeof(obj->tess));
-   pvr_blob_read_sparse(blob, obj->gs, sizeof(obj->gs));
+   pvr_blob_read_sparse(blob, &obj->derived, sizeof(obj->derived));
 
    if (blob->overrun)
       goto err_unref;
@@ -3188,8 +3224,14 @@ static struct pvr_pcache_obj *pvr_pcache_obj_create(struct pvr_device *device,
    return obj;
 }
 
-static VkResult pvr_pcache_slot_set(struct pvr_pcache_slot *slot, pco_shader *pco)
+static VkResult pvr_pcache_slot_set(struct pvr_pcache_slot **slot_out,
+                                    pco_shader *pco)
 {
+   struct pvr_pcache_slot *slot = calloc(1, sizeof(*slot));
+   if (!slot)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   *slot_out = slot;
+
    slot->size = pco_shader_binary_size(pco);
    slot->binary = malloc(slot->size);
    if (!slot->binary)
@@ -3277,9 +3319,14 @@ static void pvr_graphics_pipeline_key(const struct pvr_device *device,
    const struct vk_pipeline_layout *layout = gfx->base.layout;
    struct mesa_blake3 ctx;
 
+   /* The only create flag that reaches the compiler. */
+   const VkPipelineCreateFlags2KHR flags =
+      gfx->base.pipeline_flags &
+      VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR;
+
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, "pvr-gfx", 7);
-   PVR_HASH(&ctx, gfx->base.pipeline_flags);
+   PVR_HASH(&ctx, flags);
 
    for (uint32_t i = 0; i < info->stageCount; i++) {
       const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
@@ -3290,10 +3337,7 @@ static void pvr_graphics_pipeline_key(const struct pvr_device *device,
                                         &rs,
                                         info->pNext,
                                         stage->pNext);
-      vk_pipeline_hash_shader_stage(gfx->base.pipeline_flags,
-                                    stage,
-                                    &rs,
-                                    stage_hash);
+      vk_pipeline_hash_shader_stage(flags, stage, &rs, stage_hash);
       _mesa_blake3_update(&ctx, stage_hash, sizeof(stage_hash));
    }
 
@@ -3969,8 +4013,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
    }
    obj->fs_passthrough = build_fs_passthrough;
 
-   memcpy(obj->tess, &gfx_pipeline->tess, sizeof(obj->tess));
-   memcpy(obj->gs, &gfx_pipeline->gs, sizeof(obj->gs));
+   pvr_pcache_derived_save(&obj->derived, gfx_pipeline);
 
    if (pCreateInfo->flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR ||
        gfx_pipeline->base.pipeline_flags &
@@ -4055,18 +4098,16 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
    uint32_t vtx_dma_count = 0;
    VkResult result;
 
-   memcpy(&gfx_pipeline->tess, obj->tess, sizeof(obj->tess));
-   memcpy(&gfx_pipeline->gs, obj->gs, sizeof(obj->gs));
+   pvr_pcache_derived_restore(gfx_pipeline, &obj->derived);
 
    const bool tess = gfx_pipeline->tess.enabled;
    const bool xfb = gfx_pipeline->gs.enabled;
-   const struct pvr_pcache_slot *slots = obj->slots;
+   struct pvr_pcache_slot *const *slots = obj->slots;
    const struct pvr_pcache_slot *vs =
-      &slots[xfb    ? MESA_SHADER_GEOMETRY
-             : tess ? MESA_SHADER_TESS_EVAL
-                    : MESA_SHADER_VERTEX];
-   const struct pvr_pcache_slot *fs =
-      slots[MESA_SHADER_FRAGMENT].size ? &slots[MESA_SHADER_FRAGMENT] : NULL;
+      slots[xfb    ? MESA_SHADER_GEOMETRY
+            : tess ? MESA_SHADER_TESS_EVAL
+                   : MESA_SHADER_VERTEX];
+   const struct pvr_pcache_slot *fs = slots[MESA_SHADER_FRAGMENT];
 
    pvr_vertex_state_save(gfx_pipeline, &vs->data);
 
@@ -4075,7 +4116,7 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
                                   allocator,
                                   layout,
                                   MESA_SHADER_VERTEX,
-                                  &slots[MESA_SHADER_VERTEX],
+                                  slots[MESA_SHADER_VERTEX],
                                   &gfx_pipeline->tess.vs);
       if (result != VK_SUCCESS)
          return result;
@@ -4086,7 +4127,7 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
                                   allocator,
                                   layout,
                                   MESA_SHADER_TESS_CTRL,
-                                  &slots[MESA_SHADER_TESS_CTRL],
+                                  slots[MESA_SHADER_TESS_CTRL],
                                   &gfx_pipeline->tess.tcs);
       if (result != VK_SUCCESS)
          goto err_free_tess_vs;
@@ -4097,7 +4138,7 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
                                   allocator,
                                   layout,
                                   MESA_SHADER_TESS_EVAL,
-                                  &slots[MESA_SHADER_TESS_EVAL],
+                                  slots[MESA_SHADER_TESS_EVAL],
                                   &gfx_pipeline->tess.tes);
       if (result != VK_SUCCESS)
          goto err_free_tess_tcs;
@@ -4114,14 +4155,14 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
       };
 
       for (unsigned i = 0; i < ARRAY_SIZE(gs_cs); i++) {
-         if (!slots[gs_cs[i].slot].size)
+         if (!slots[gs_cs[i].slot])
             continue;
 
          result = pvr_tess_cs_create(device,
                                      allocator,
                                      layout,
-                                     slots[gs_cs[i].slot].data.common.api_stage,
-                                     &slots[gs_cs[i].slot],
+                                     slots[gs_cs[i].slot]->data.common.api_stage,
+                                     slots[gs_cs[i].slot],
                                      gs_cs[i].cs);
          if (result != VK_SUCCESS)
             goto err_free_tess_tcs;
