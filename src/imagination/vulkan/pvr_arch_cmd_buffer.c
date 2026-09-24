@@ -1796,6 +1796,19 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       if (result != VK_SUCCESS)
          return result;
 
+      /* After a partial render into the scratch buffer the pass restarts
+       * from what it stored there, not from its own load op.
+       */
+      if (hw_render->requires_frag_pr) {
+         for (uint32_t i = 0; i < load_op_state->load_op_count; i++) {
+            const uint32_t v = load_op_state->load_ops[i].view_indices[0];
+
+            typed_memcpy(job->view_state.view[v].pr_pds_bgnd_reg_values,
+                         spm_bgobj_state->pds_reg_values,
+                         ARRAY_SIZE(spm_bgobj_state->pds_reg_values));
+         }
+      }
+
       job->enable_bg_tag = render_pass_info->enable_bg_tag;
       job->process_empty_tiles = render_pass_info->process_empty_tiles;
    }
@@ -1811,6 +1824,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
              sizeof(job->pbe_reg_words));
       job->pr_pds_pixel_event_data_offset =
          spm_eot_state->pixel_event_program_data_offset;
+
+      /* Partial renders go to the scratch buffer; the flag also makes the
+       * firmware copy every tile back on the last render.
+       */
+      job->requires_spm_scratch_buffer = true;
    }
 
    render_target = pvr_get_render_target(hw_render, rstate);
@@ -4471,6 +4489,10 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
           attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
          dr_info->hw_render.color_init_count++;
       }
+
+      /* Only a LOAD reloads the attachment after a partial render into it. */
+      if (attachment->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
+         dr_info->hw_render.requires_frag_pr = true;
 
       if (attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE)
          dr_info->hw_render.eot_surface_count++;
