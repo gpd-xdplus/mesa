@@ -767,7 +767,14 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.general_heap,
                             device,
                             PVR_SUBALLOCATOR_GENERAL_SIZE);
-   device->tess_heap_size = PVR_TESS_HEAP_MIN_SIZE;
+   {
+      /* PVR_TESS_HEAP_SIZE starts the heap small, to test overflow. */
+      const char *opt = os_get_option("PVR_TESS_HEAP_SIZE");
+      const uint64_t size =
+         opt ? strtoull(opt, NULL, 0) : PVR_TESS_HEAP_MIN_SIZE;
+      device->tess_heap_size =
+         CLAMP(ALIGN_POT(size, 16), 64, PVR_TESS_HEAP_MAX_SIZE);
+   }
    pvr_bo_suballocator_init(&device->suballoc_pds,
                             device->heaps.pds_heap,
                             device,
