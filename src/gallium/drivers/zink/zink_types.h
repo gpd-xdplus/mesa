@@ -1730,6 +1730,10 @@ struct zink_screen {
       bool always_feedback_loop;
       bool always_feedback_loop_zs;
       bool track_renderpasses;
+      /* transform feedback captures run in submission order (pvr emulates
+       * them with ordered compute), so back-to-back ones need no barrier
+       */
+      bool xfb_captures_ordered;
       bool no_linestipple;
       bool no_linesmooth;
       bool no_thin_rectangular_lines;

@@ -891,8 +891,18 @@ zink_draw_atoms(struct zink_context *ctx,
                   struct zink_so_target *t = (struct zink_so_target *)ctx->so_targets[i];
                   if (t) {
                      struct zink_resource *res = zink_resource(t->base.buffer);
-                     zink_screen(ctx->base.screen)->buffer_barrier(ctx, res,
-                                                  VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT);
+                     struct zink_screen *screen = zink_screen(ctx->base.screen);
+                     /* A capture after a capture, into a buffer nothing else has
+                      * bound, needs no barrier (and no render split) there.
+                      */
+                     const bool ordered_recapture =
+                        screen->driver_workarounds.xfb_captures_ordered && ctx->in_rp &&
+                        !(res->obj->access & ~VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT) &&
+                        res->obj->last_write == VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT &&
+                        res->bind_count[0] == res->so_bind_count && !res->bind_count[1];
+                     if (!ordered_recapture)
+                        screen->buffer_barrier(ctx, res,
+                                               VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT);
                      if (!ctx->unordered_blitting)
                         zink_resource_disable_unordered(res, true);
                   }

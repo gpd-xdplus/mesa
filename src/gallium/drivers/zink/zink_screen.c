@@ -3420,6 +3420,12 @@ init_driver_workarounds(struct zink_screen *screen)
    default:
       break;
    }
+   /* pvr runs each capture as a compute pass ahead of the render, one after
+    * another in submission order.
+    */
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA)
+      screen->driver_workarounds.xfb_captures_ordered = true;
+
    if (zink_debug & ZINK_DEBUG_RP)
       screen->driver_workarounds.track_renderpasses = true;
    else if (zink_debug & ZINK_DEBUG_NORP)
