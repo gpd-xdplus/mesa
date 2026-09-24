@@ -1257,13 +1257,66 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
       UNREACHABLE("");
    }
 
-   return pvr_copy_image_to_buffer_region_format(cmd_buffer,
-                                                 image,
-                                                 buffer_dev_addr,
-                                                 buffer_alignment,
-                                                 region,
-                                                 src_format,
-                                                 dst_format);
+   const uint32_t row_length = region->bufferRowLength
+                                  ? region->bufferRowLength
+                                  : region->imageExtent.width;
+   const uint32_t height = region->imageExtent.height;
+
+   if (!(row_length & 1U) || height == 1U || !(height & 1U) ||
+       vk_format_is_compressed(image->vk.format)) {
+      return pvr_copy_image_to_buffer_region_format(cmd_buffer,
+                                                    image,
+                                                    buffer_dev_addr,
+                                                    buffer_alignment,
+                                                    region,
+                                                    src_format,
+                                                    dst_format);
+   }
+
+   /* An odd line stride is written as two half-height surfaces at double
+    * stride, which needs an even row count: the last row goes on its own.
+    */
+   const uint32_t image_height =
+      region->bufferImageHeight ? region->bufferImageHeight : height;
+   const VkDeviceSize row_size =
+      (VkDeviceSize)row_length * vk_format_get_blocksize(dst_format);
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
+   VkDeviceSize offset = region->bufferOffset;
+
+   for (uint32_t l = 0; l < layer_count; l++) {
+      for (uint32_t z = 0; z < region->imageExtent.depth; z++) {
+         VkBufferImageCopy2 part = *region;
+
+         part.imageSubresource.baseArrayLayer += l;
+         part.imageSubresource.layerCount = 1;
+         part.imageOffset.z += z;
+         part.imageExtent.depth = 1;
+         part.bufferRowLength = row_length;
+         part.bufferImageHeight = 0;
+
+         for (uint32_t i = 0; i < 2; i++) {
+            part.imageOffset.y = region->imageOffset.y + (i ? height - 1 : 0);
+            part.imageExtent.height = i ? 1 : height - 1;
+            part.bufferOffset = offset + (i ? (height - 1) * row_size : 0);
+
+            VkResult result =
+               pvr_copy_image_to_buffer_region_format(cmd_buffer,
+                                                      image,
+                                                      buffer_dev_addr,
+                                                      buffer_alignment,
+                                                      &part,
+                                                      src_format,
+                                                      dst_format);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+
+         offset += image_height * row_size;
+      }
+   }
+
+   return VK_SUCCESS;
 }
 
 void pvr_rogue_CmdCopyImageToBuffer2(
