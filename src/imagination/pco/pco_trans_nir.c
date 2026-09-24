@@ -18,6 +18,7 @@
 #include "pvr_iface.h"
 #include "util/bitset.h"
 #include "util/list.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
 
@@ -289,8 +290,14 @@ trans_store_output_vs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
    assert(write_mask == BITFIELD_MASK(chans));
 
    assert(location < ARRAY_SIZE(tctx->shader->data.vs.varyings));
+   /* Release builds lose the assert; a slot-less store would hit position. */
    const pco_range *range = &tctx->shader->data.vs.varyings[location];
-   assert(component + chans <= range->count);
+   if (component + chans > range->count) {
+      mesa_loge("pco: vertex output %u.%u (%u chans) outside its %u-dword slot",
+                location, component, chans, range->count);
+      if (!range->count)
+         return NULL;
+   }
 
    pco_ref vtxout_addr = pco_ref_val8(range->start + component);
    return pco_uvsw_write(&tctx->b, src, vtxout_addr, .rpt = chans);
