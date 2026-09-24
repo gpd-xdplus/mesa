@@ -2632,6 +2632,10 @@ VkResult pvr_arch_create_renderpass_hwsetup(
          requires_frag_pr |= color_output_uses != 0 &&
                              pass->attachments[i].stencil_store_op !=
                                 VK_ATTACHMENT_STORE_OP_STORE;
+         /* Only a LOAD reloads the attachment after a partial render into it. */
+         requires_frag_pr |= color_output_uses != 0 &&
+                             pass->attachments[i].load_op !=
+                                VK_ATTACHMENT_LOAD_OP_LOAD;
       }
 
       if (int_attach->attachment->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
