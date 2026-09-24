@@ -474,6 +474,23 @@ get_border_color(const union pipe_color_union *color, bool is_integer, bool need
    return need_custom ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 }
 
+/* The built-in colour closest to a custom one. */
+static VkBorderColor
+nearest_border_color(const union pipe_color_union *color, bool is_integer)
+{
+   bool opaque, white;
+   if (is_integer) {
+      opaque = color->ui[3] != 0;
+      white = color->ui[0] && color->ui[1] && color->ui[2];
+      return !opaque ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK :
+             white ? VK_BORDER_COLOR_INT_OPAQUE_WHITE : VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+   }
+   opaque = color->f[3] >= 0.5f;
+   white = color->f[0] + color->f[1] + color->f[2] >= 1.5f;
+   return !opaque ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK :
+          white ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+}
+
 static void *
 zink_create_sampler_state(struct pipe_context *pctx,
                           const struct pipe_sampler_state *state)
@@ -626,6 +643,21 @@ zink_create_sampler_state(struct pipe_context *pctx,
       return NULL;
 
    VkResult result = VKSCR(CreateSampler)(screen->dev, &sci, NULL, &sampler->sampler);
+   if (result != VK_SUCCESS && sci.pNext == &cbci) {
+      /* GL has no limit on live custom border colours; some drivers keep
+       * very few (pvr: 58). A wrong border beats a NULL sampler. */
+      static bool warned = false;
+      if (!warned) {
+         mesa_logw("ZINK: out of custom border colors, using built-in ones");
+         warned = true;
+      }
+      sci.pNext = cbci.pNext;
+      sci.borderColor = nearest_border_color(&state->border_color, is_integer);
+      need_clamped_border_color = false;
+      need_custom = false;
+      p_atomic_dec(&screen->cur_custom_border_color_samplers);
+      result = VKSCR(CreateSampler)(screen->dev, &sci, NULL, &sampler->sampler);
+   }
    if (result != VK_SUCCESS) {
       mesa_loge("ZINK: vkCreateSampler failed (%s)", vk_Result_to_str(result));
       FREE(sampler);
