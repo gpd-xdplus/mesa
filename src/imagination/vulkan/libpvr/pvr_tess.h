@@ -19,8 +19,8 @@
 #define PVR_TESS_HEAP_HIGH_WATER_OFFSET 16
 #define PVR_TESS_HEAP_DATA_OFFSET 32
 
-/* Bytes per command buffer; poly's overflow check is compiled out, so the
- * driver grows the heap after a command buffer is seen to have overflowed.
+/* Bytes per command buffer, plus poly's overflow region. A render that
+ * overflows draws its heap-backed work empty; the driver then grows the heap.
  */
 #define PVR_TESS_HEAP_MIN_SIZE (16u * 1024u * 1024u)
 #define PVR_TESS_HEAP_MAX_SIZE (256u * 1024u * 1024u)
