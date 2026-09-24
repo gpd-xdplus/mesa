@@ -15,6 +15,30 @@ struct lower_null_descriptors_state {
    const pco_common_data *common;
 };
 
+/* A null combined image sampler holds a state that samples zeros. */
+static bool samples_null_state(nir_tex_instr *tex)
+{
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+   case nir_texop_tg4:
+      break;
+   default:
+      return false;
+   }
+
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+      return false;
+
+   nir_deref_instr *deref = nir_get_tex_deref(tex, nir_tex_src_texture_deref);
+   nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
+   return var && glsl_type_is_sampler(glsl_without_array(var->type));
+}
+
 static nir_def *get_is_null(nir_builder *b,
                             nir_instr *instr,
                             nir_def **def,
@@ -83,6 +107,9 @@ static nir_def *get_is_null(nir_builder *b,
       nir_tex_instr *tex = nir_instr_as_tex(instr);
       nir_def *deref_def = nir_get_tex_src(tex, nir_tex_src_texture_deref);
       if (!deref_def)
+         return NULL;
+
+      if (samples_null_state(tex))
          return NULL;
 
       *def = &tex->def;

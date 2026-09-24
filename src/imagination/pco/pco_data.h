@@ -154,6 +154,9 @@ enum pco_image_meta {
    PCO_IMAGE_META_COUNT,
 };
 
+/* BUFFER_ELEMS of a null combined image sampler, whose state samples zeros. */
+#define PCO_IMAGE_META_NULL 0xffffffffu
+
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {
    PCO_SAMPLER_META_COMPARE_OP,

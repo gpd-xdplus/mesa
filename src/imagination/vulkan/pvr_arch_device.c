@@ -471,7 +471,35 @@ static VkResult pvr_init_null_pages(struct pvr_device *device)
    if (result != VK_SUCCESS)
       goto err_free_zero_buffer;
 
+   const struct pvr_texture_state_info null_info = {
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .mem_layout = PVR_MEMLAYOUT_LINEAR,
+      .type = VK_IMAGE_VIEW_TYPE_2D,
+      .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .extent = { .width = 16, .height = 16, .depth = 1 },
+      .mip_levels = 1,
+      .sample_count = 1,
+      .stride = 16,
+      .swizzle = { PIPE_SWIZZLE_X,
+                   PIPE_SWIZZLE_Y,
+                   PIPE_SWIZZLE_Z,
+                   PIPE_SWIZZLE_W },
+      .addr = device->null_state.zero_bo->vma->dev_addr,
+   };
+
+   result = pvr_arch_pack_tex_state(device,
+                                    &null_info,
+                                    &device->null_state.null_image);
+   if (result != VK_SUCCESS)
+      goto err_free_null_buffer;
+
+   device->null_state.null_image.meta[PCO_IMAGE_META_BUFFER_ELEMS] =
+      PCO_IMAGE_META_NULL;
+
    return VK_SUCCESS;
+
+err_free_null_buffer:
+   pvr_bo_free(device, device->null_state.null_bo);
 
 err_free_zero_buffer:
    pvr_bo_free(device, device->null_state.zero_bo);
