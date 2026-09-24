@@ -50,6 +50,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
+#include "pvr_rt_dataset.h"
 
 #include "util/macros.h"
 #include "util/u_atomic.h"
@@ -923,6 +924,24 @@ static VkResult pvr_process_event_cmd(struct pvr_device *device,
    };
 }
 
+/* A scene a failed submit left open: drop its dataset, start a new one. */
+static void pvr_sub_cmd_gfx_start_scene(struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   struct pvr_rt_dataset **rt_datasets = sub_cmd->job.view_state.rt_datasets;
+
+   if (!rt_datasets)
+      return;
+
+   u_foreach_bit (view_idx, sub_cmd->view_mask) {
+      struct pvr_rt_dataset *d = rt_datasets[view_idx];
+
+      if (d && d->need_frag) {
+         pvr_rt_dataset_pool_poison(d);
+         d->need_frag = false;
+      }
+   }
+}
+
 struct pvr_suspended_data {
    struct pvr_rt_dataset **rts;
    bool frag_uses_atomic_ops;
@@ -968,6 +987,12 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
             if (result != VK_SUCCESS)
                break;
          }
+
+         /* Only a resume or a suspended render's next part continues a
+          * scene.
+          */
+         if (!sub_cmd->is_resume && !suspended_data->rts)
+            pvr_sub_cmd_gfx_start_scene(&sub_cmd->gfx);
 
          if (sub_cmd->is_resume) {
             sub_cmd->gfx.job.view_state.rt_datasets = suspended_data->rts;
@@ -1283,6 +1308,9 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
 
    struct pvr_suspended_data suspended_data = {0};
 
+   /* Queues share datasets' scene state; submits must not interleave. */
+   result = VK_SUCCESS;
+   simple_mtx_lock(&device->rt_submit_mtx);
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
       result = pvr_process_cmd_buffer(
          device,
@@ -1290,8 +1318,11 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
          container_of(submit->command_buffers[i], struct pvr_cmd_buffer, vk),
          &suspended_data);
       if (result != VK_SUCCESS)
-         return result;
+         break;
    }
+   simple_mtx_unlock(&device->rt_submit_mtx);
+   if (result != VK_SUCCESS)
+      return result;
 
    assert(suspended_data.rts == NULL && "suspended graphics job never resumed");
 

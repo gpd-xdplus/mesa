@@ -33,6 +33,7 @@
 #include "pvr_spm.h"
 #include "pvr_usc.h"
 #include "pvr_winsys.h"
+#include "util/u_dynarray.h"
 
 typedef struct _pco_ctx pco_ctx;
 typedef struct _pdsc_program pdsc_program;
@@ -52,6 +53,10 @@ struct pvr_compute_query_shader {
 };
 
 #define PVR_RT_DATASET_POOL_SIZE 32
+/* Datasets per render size shared by dynamic renders; PVR_RT_DATASET_WAYS
+ * overrides it.
+ */
+#define PVR_RT_DATASET_WAYS 2
 
 #define PVR_CACHE_DISABLE_PIPELINES 64
 
@@ -211,9 +216,6 @@ struct pvr_device {
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
-   /* Idle RT datasets kept for reuse; dynamic rendering would otherwise
-    * rebuild them for every render.
-    */
    /* Load-op shaders by shape; dynamic rendering would otherwise compile
     * one for every render.
     */
@@ -238,8 +240,18 @@ struct pvr_device {
    struct list_head bo_cache;
    uint64_t bo_cache_size;
 
+   /* RT datasets by size: dynamic renders share up to rt_pool_ways of a
+    * size; at most PVR_RT_DATASET_POOL_SIZE idle ones are kept.
+    */
    simple_mtx_t rt_pool_mtx;
-   struct pvr_rt_dataset *rt_pool[PVR_RT_DATASET_POOL_SIZE];
+   struct util_dynarray rt_pool; /* struct pvr_rt_dataset * */
+   uint32_t rt_pool_idle;
+   uint32_t rt_pool_ways;
+   uint32_t rt_pool_warn;
+   uint64_t rt_pool_stamp;
+
+   /* Held across a submit: dataset scene state is not per queue. */
+   simple_mtx_t rt_submit_mtx;
 
    struct pvr_precomp_state precomp;
 
