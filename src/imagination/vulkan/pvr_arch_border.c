@@ -448,6 +448,7 @@ VkResult pvr_arch_border_color_table_init(struct pvr_device *const device)
 
    /* Initialize to ones so ffs can be used to find unused entries. */
    BITSET_ONES(table->unused_entries);
+   simple_mtx_init(&table->mutex, mtx_plain);
 
    result = pvr_bo_alloc(device,
                          device->heaps.general_heap,
@@ -480,6 +481,7 @@ VkResult pvr_arch_border_color_table_init(struct pvr_device *const device)
    return VK_SUCCESS;
 
 err_out:
+   simple_mtx_destroy(&table->mutex);
    vk_free(&device->vk.alloc, table);
 
    return result;
@@ -496,6 +498,7 @@ void pvr_arch_border_color_table_finish(struct pvr_device *const device)
 #endif
 
    pvr_bo_free(device, device->border_color_table->table);
+   simple_mtx_destroy(&device->border_color_table->mutex);
    vk_free(&device->vk.alloc, device->border_color_table);
 }
 
@@ -508,15 +511,36 @@ static VkResult pvr_border_color_table_create_custom_entry(
    const bool is_int = vk_border_color_is_int(sampler->vk.border_color);
    const VkClearColorValue color = sampler->vk.border_color_value;
    const VkFormat vk_format = sampler->vk.format;
-   const bool map_table = !table->table->bo->map;
+   bool map_table;
    VkResult result;
    int32_t index;
 
    assert(vk_format != VK_FORMAT_UNDEFINED);
 
+   struct pvr_border_color_key key;
+   memset(&key, 0, sizeof(key));
+   key.format = vk_format;
+   key.color = color;
+   key.is_int = is_int;
+
+   simple_mtx_lock(&table->mutex);
+
+   for (uint32_t i = PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES;
+        i < PVR_BORDER_COLOR_TABLE_NR_ENTRIES;
+        i++) {
+      if (table->refs[i] && !memcmp(&table->keys[i], &key, sizeof(key))) {
+         table->refs[i]++;
+         simple_mtx_unlock(&table->mutex);
+         *index_out = i;
+         return VK_SUCCESS;
+      }
+   }
+
    index = pvr_border_color_table_alloc_entry(table);
    if (index < 0)
       goto err_out;
+
+   map_table = !table->table->bo->map;
 
    if (map_table) {
       result = pvr_bo_cpu_map_unchanged(device, table->table);
@@ -535,6 +559,10 @@ static VkResult pvr_border_color_table_create_custom_entry(
    if (map_table)
       pvr_bo_cpu_unmap(device, table->table);
 
+   table->keys[index] = key;
+   table->refs[index] = 1;
+   simple_mtx_unlock(&table->mutex);
+
    *index_out = index;
 
    return VK_SUCCESS;
@@ -543,6 +571,7 @@ err_free_entry:
    pvr_border_color_table_free_entry(table, index);
 
 err_out:
+   simple_mtx_unlock(&table->mutex);
    return vk_errorf(sampler,
                     VK_ERROR_OUT_OF_DEVICE_MEMORY,
                     "Failed to allocate border color table entry");
@@ -574,5 +603,9 @@ void pvr_arch_border_color_table_release_entry(
    if (index < PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES)
       return;
 
-   pvr_border_color_table_free_entry(table, index);
+   simple_mtx_lock(&table->mutex);
+   assert(table->refs[index] > 0);
+   if (!--table->refs[index])
+      pvr_border_color_table_free_entry(table, index);
+   simple_mtx_unlock(&table->mutex);
 }

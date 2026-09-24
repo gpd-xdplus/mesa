@@ -32,6 +32,7 @@
 
 #include "pvr_csb.h"
 #include "pvr_macros.h"
+#include "util/simple_mtx.h"
 
 #define PVR_BORDER_COLOR_TABLE_NR_ENTRIES \
    (ROGUE_TEXSTATE_SAMPLER_WORD0_BORDERCOLOR_INDEX_MAX_SIZE + 1)
@@ -52,8 +53,21 @@ struct pvr_bo;
 /* Forward declaration from "pvr_device.h" */
 struct pvr_device;
 
+struct pvr_border_color_key {
+   VkFormat format;
+   VkClearColorValue color;
+   bool is_int;
+};
+
 struct pvr_border_color_table {
    BITSET_DECLARE(unused_entries, PVR_BORDER_COLOR_TABLE_NR_ENTRIES);
+
+   /* Custom entries are shared by samplers with the same colour: the index
+    * field is only 6 bits wide.
+    */
+   simple_mtx_t mutex;
+   struct pvr_border_color_key keys[PVR_BORDER_COLOR_TABLE_NR_ENTRIES];
+   uint32_t refs[PVR_BORDER_COLOR_TABLE_NR_ENTRIES];
 
    /* Contains an array of:
     * PVR_BORDER_COLOR_TABLE_NR_ENTRIES x struct pvr_border_color_table_entry
