@@ -1730,10 +1730,15 @@ struct zink_screen {
       bool always_feedback_loop;
       bool always_feedback_loop_zs;
       bool track_renderpasses;
-      /* transform feedback captures run in submission order (pvr emulates
-       * them with ordered compute), so back-to-back ones need no barrier
+      /* the driver orders a capture after an overlapping capture in the same
+       * render, so back-to-back ones need no barrier
        */
       bool xfb_captures_ordered;
+      /* the driver orders a vertex fetch after a capture in the same render,
+       * and a capture after a fetch, including vertex stages it runs as
+       * compute (capture, GS, tess)
+       */
+      bool xfb_vertex_fetch_ordered;
       bool no_linestipple;
       bool no_linesmooth;
       bool no_thin_rectangular_lines;
