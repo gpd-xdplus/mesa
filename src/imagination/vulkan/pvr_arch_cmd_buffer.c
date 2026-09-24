@@ -4231,6 +4231,94 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
    return pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
 }
 
+static VkResult
+pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
+                                    uint32_t src_stage_mask,
+                                    uint32_t dst_stage_mask);
+
+/* hw_render value selecting the dependencies out of the pass. */
+#define PVR_RP_DEPS_END UINT32_MAX
+
+/* Sources each job type already follows: same-type jobs run in submission
+ * order, and a render's fragment work follows its geometry.
+ */
+static const uint32_t pvr_rp_dep_implicit[PVR_NUM_SYNC_PIPELINE_STAGES] = {
+   [PVR_JOB_TYPE_GEOM] = PVR_PIPELINE_STAGE_GEOM_BIT,
+   [PVR_JOB_TYPE_FRAG] = PVR_PIPELINE_STAGE_GEOM_BIT |
+                         PVR_PIPELINE_STAGE_FRAG_BIT,
+   [PVR_JOB_TYPE_COMPUTE] = PVR_PIPELINE_STAGE_COMPUTE_BIT,
+   [PVR_JOB_TYPE_TRANSFER] = PVR_PIPELINE_STAGE_TRANSFER_BIT,
+};
+
+static bool pvr_rp_dep_enters(const struct pvr_render_pass *pass,
+                              const struct pvr_render_pass_dep *dep,
+                              uint32_t hw_render)
+{
+   const struct pvr_renderpass_hw_map *const map = pass->hw_setup->subpass_map;
+
+   if (hw_render == PVR_RP_DEPS_END)
+      return dep->dst_subpass == VK_SUBPASS_EXTERNAL;
+
+   /* All external sources wait before the first render. */
+   if (dep->src_subpass == VK_SUBPASS_EXTERNAL)
+      return hw_render == 0;
+
+   if (dep->dst_subpass == VK_SUBPASS_EXTERNAL)
+      return false;
+
+   /* Inside one hw render the tiles order the subpasses. */
+   return map[dep->dst_subpass].render == hw_render &&
+          map[dep->src_subpass].render != hw_render;
+}
+
+/* Emits the pass's dependencies entering hw_render as barrier events, one
+ * per distinct wait set so no destination waits on another's sources.
+ */
+static void pvr_cmd_buffer_emit_rp_deps(struct pvr_cmd_buffer *cmd_buffer,
+                                        const struct pvr_render_pass *pass,
+                                        uint32_t hw_render)
+{
+   uint32_t *const barriers_needed = cmd_buffer->state.barriers_needed;
+   uint32_t wait[PVR_NUM_SYNC_PIPELINE_STAGES] = { 0 };
+   uint32_t done = 0;
+
+   for (uint32_t i = 0; i < pass->sync_dep_count; i++) {
+      const struct pvr_render_pass_dep *dep = &pass->sync_deps[i];
+
+      if (!pvr_rp_dep_enters(pass, dep, hw_render))
+         continue;
+
+      u_foreach_bit (stage, dep->dst_stages & PVR_PIPELINE_STAGE_ALL_BITS)
+         wait[stage] |= dep->src_stages;
+   }
+
+   for (uint32_t stage = 0; stage < PVR_NUM_SYNC_PIPELINE_STAGES; stage++) {
+      wait[stage] &= barriers_needed[stage] & ~pvr_rp_dep_implicit[stage];
+      barriers_needed[stage] &= ~wait[stage];
+   }
+
+   for (uint32_t stage = 0; stage < PVR_NUM_SYNC_PIPELINE_STAGES; stage++) {
+      uint32_t dst = 0;
+
+      if (!wait[stage] || (done & BITFIELD_BIT(stage)))
+         continue;
+
+      for (uint32_t other = stage; other < PVR_NUM_SYNC_PIPELINE_STAGES;
+           other++) {
+         if (wait[other] == wait[stage])
+            dst |= BITFIELD_BIT(other);
+      }
+
+      done |= dst;
+
+      /* A failure is already recorded on the command buffer. */
+      if (pvr_cmd_buffer_insert_barrier_event(cmd_buffer, wait[stage], dst) !=
+          VK_SUCCESS) {
+         return;
+      }
+   }
+}
+
 void PVR_PER_ARCH(CmdBeginRenderPass2)(
    VkCommandBuffer commandBuffer,
    const VkRenderPassBeginInfo *pRenderPassBeginInfo,
@@ -4249,6 +4337,9 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
 
    assert(!state->render_pass_info.pass);
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+
+   /* Dependencies from outside the pass wait before its first render. */
+   pvr_cmd_buffer_emit_rp_deps(cmd_buffer, pass, 0);
 
    /* FIXME: Create a separate function for everything using pass->subpasses,
     * look at cmd_buffer_begin_subpass() for example. */
@@ -11261,7 +11352,15 @@ pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
                                     uint32_t src_stage_mask,
                                     uint32_t dst_stage_mask)
 {
+   struct pvr_sub_cmd *const current_sub_cmd = cmd_buffer->state.current_sub_cmd;
    VkResult result;
+
+   /* An open event (a query copy's) would be joined and its barrier lost. */
+   if (current_sub_cmd && current_sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT) {
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    result =
       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_EVENT);
@@ -11624,6 +11723,7 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_render_pass *const pass = state->render_pass_info.pass;
    struct pvr_image_view **attachments;
    VkClearValue *clear_values;
    VkResult result;
@@ -11650,6 +11750,9 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
 
    state->render_pass_info.attachments = attachments;
    state->render_pass_info.clear_values = clear_values;
+
+   /* After the resolves, so it follows every job this render made. */
+   pvr_cmd_buffer_emit_rp_deps(cmd_buffer, pass, PVR_RP_DEPS_END);
 }
 
 static VkResult
@@ -12142,6 +12245,9 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       result = pvr_resolve_unemitted_resolve_attachments(cmd_buffer, rp_info);
       if (result != VK_SUCCESS)
          return;
+
+      /* Earlier renders' writes that this render depends on. */
+      pvr_cmd_buffer_emit_rp_deps(cmd_buffer, pass, next_map->render);
 
       rp_info->current_hw_subpass = next_map->render;
 

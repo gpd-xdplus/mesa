@@ -764,6 +764,18 @@ err_return:
    return result;
 }
 
+/* A VkMemoryBarrier2 in pNext replaces the dependency's stage masks. */
+static void pvr_subpass_dep_stage_masks(const VkSubpassDependency2 *dep,
+                                        VkPipelineStageFlags2 *src_stage_mask,
+                                        VkPipelineStageFlags2 *dst_stage_mask)
+{
+   const VkMemoryBarrier2 *barrier =
+      vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
+
+   *src_stage_mask = barrier ? barrier->srcStageMask : dep->srcStageMask;
+   *dst_stage_mask = barrier ? barrier->dstStageMask : dep->dstStageMask;
+}
+
 VkResult
 PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
                                 const VkRenderPassCreateInfo2 *pCreateInfo,
@@ -782,6 +794,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    struct pvr_render_attachment *subpass_preserve_attachments;
    uint32_t *subpass_attachments;
    struct pvr_render_pass *pass;
+   struct pvr_render_pass_dep *sync_deps;
    uint32_t *dep_list;
    bool *flush_on_dep;
    VkResult result;
@@ -831,6 +844,10 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
                      &flush_on_dep,
                      __typeof__(*flush_on_dep),
                      pCreateInfo->dependencyCount);
+   vk_multialloc_add(&ma,
+                     &sync_deps,
+                     __typeof__(*sync_deps),
+                     pCreateInfo->dependencyCount);
 
    if (!vk_multialloc_zalloc(&ma, alloc, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT))
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -841,6 +858,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    pass->subpass_count = pCreateInfo->subpassCount;
    pass->subpasses = subpasses;
    pass->max_sample_count = 1;
+   pass->sync_deps = sync_deps;
 
    /* Copy attachment descriptions. */
    for (uint32_t i = 0; i < pass->attachment_count; i++) {
@@ -1037,6 +1055,26 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    /* Compute dependencies and populate dep_list and flush_on_dep. */
    for (uint32_t i = 0; i < pCreateInfo->dependencyCount; i++) {
       const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[i];
+      VkPipelineStageFlags2 src_stage_mask;
+      VkPipelineStageFlags2 dst_stage_mask;
+
+      pvr_subpass_dep_stage_masks(dep, &src_stage_mask, &dst_stage_mask);
+
+      if (dep->srcSubpass != dep->dstSubpass) {
+         const uint32_t src_stages = pvr_stage_mask_src(src_stage_mask);
+         const uint32_t dst_stages = pvr_stage_mask_dst(dst_stage_mask);
+
+         /* TOP/BOTTOM/NONE-only sides order nothing. */
+         if (src_stages && dst_stages) {
+            pass->sync_deps[pass->sync_dep_count++] =
+               (struct pvr_render_pass_dep){
+                  .src_subpass = dep->srcSubpass,
+                  .dst_subpass = dep->dstSubpass,
+                  .src_stages = src_stages,
+                  .dst_stages = dst_stages,
+               };
+         }
+      }
 
       if (dep->srcSubpass != VK_SUBPASS_EXTERNAL &&
           dep->dstSubpass != VK_SUBPASS_EXTERNAL &&
@@ -1044,8 +1082,8 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
          struct pvr_render_subpass *subpass = &pass->subpasses[dep->dstSubpass];
          const bool is_dep_fb_local =
             vk_subpass_dependency_is_fb_local(dep,
-                                              dep->srcStageMask,
-                                              dep->dstStageMask);
+                                              src_stage_mask,
+                                              dst_stage_mask);
          const bool dst_has_resolve = subpass->stencil_resolve_mode ||
                                       subpass->depth_resolve_mode;
          const bool src_has_resolve =

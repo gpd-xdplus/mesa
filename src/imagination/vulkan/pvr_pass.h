@@ -98,6 +98,16 @@ struct pvr_render_subpass {
    uint32_t view_mask;
 };
 
+/* A dependency between hw renders or with outside the pass; stages are
+ * pvr_pipeline_stage_bits.
+ */
+struct pvr_render_pass_dep {
+   uint32_t src_subpass;
+   uint32_t dst_subpass;
+   uint32_t src_stages;
+   uint32_t dst_stages;
+};
+
 struct pvr_render_pass {
    struct vk_object_base base;
 
@@ -125,6 +135,10 @@ struct pvr_render_pass {
     * pvr_render_pass::multiview_enabled.
     */
    bool multiview_enabled;
+
+   /* Dependencies that need a barrier event at a hw render boundary. */
+   uint32_t sync_dep_count;
+   struct pvr_render_pass_dep *sync_deps;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_render_pass,
