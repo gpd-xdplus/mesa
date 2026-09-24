@@ -13,6 +13,7 @@
 #include "pvr_device.h"
 #include "pvr_tess.h"
 #include "util/os_misc.h"
+#include "util/u_debug.h"
 #include "pvr_mrt.h"
 #include "pvr_spm.h"
 #include "pvr_rt_dataset.h"
@@ -804,11 +805,24 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_dec_device_count;
 
+   /* PVR_PB_INITIAL / PVR_PB_MAX (bytes) size the parameter buffer, to force
+    * or rule out partial renders in tests; equal sizes disable growth.
+    */
+   const uint64_t pb_initial =
+      debug_get_num_option("PVR_PB_INITIAL", initial_free_list_size);
+   const uint64_t pb_max =
+      MAX2(debug_get_num_option("PVR_PB_MAX", PVR_GLOBAL_FREE_LIST_MAX_SIZE),
+           pb_initial);
+
    result = pvr_free_list_create(device,
-                                 initial_free_list_size,
-                                 PVR_GLOBAL_FREE_LIST_MAX_SIZE,
-                                 PVR_GLOBAL_FREE_LIST_GROW_SIZE,
-                                 PVR_GLOBAL_FREE_LIST_GROW_THRESHOLD,
+                                 pb_initial,
+                                 pb_max,
+                                 pb_max > pb_initial
+                                    ? PVR_GLOBAL_FREE_LIST_GROW_SIZE
+                                    : 0,
+                                 pb_max > pb_initial
+                                    ? PVR_GLOBAL_FREE_LIST_GROW_THRESHOLD
+                                    : 0,
                                  NULL /* parent_free_list */,
                                  &device->global_free_list);
    if (result != VK_SUCCESS)
