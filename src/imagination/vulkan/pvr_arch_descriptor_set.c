@@ -140,6 +140,11 @@ write_image_sampler(const struct pvr_descriptor_set *set,
                image_view->sampler_words[i];
          }
       }
+   } else {
+      /* Samples need no null check: they read zeros through this state. */
+      const struct pvr_device *device =
+         container_of(set->base.device, struct pvr_device, vk);
+      image_sampler_desc.image = device->null_state.null_image;
    }
 
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));

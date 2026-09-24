@@ -2577,6 +2577,56 @@ static pco_instr *trans_is_null_desc(trans_ctx *tctx,
       all_dwords_zero = _all_dwords_zero;
    }
 
+   /* A null combined image sampler holds a valid state plus this marker. */
+   if (is_img_smp) {
+      pco_ref marker_reg =
+         pco_ref_hwreg(sh_index + ROGUE_NUM_TEXSTATE_DWORDS +
+                          PCO_IMAGE_META_BUFFER_ELEMS,
+                       PCO_REG_CLASS_SHARED);
+      if (is_dynidx) {
+         pco_ref dynidx_marker_reg = pco_ref_new_ssa32(tctx->func);
+         pco_dynidx(&tctx->b,
+                    dynidx_marker_reg,
+                    pco_ref_null(),
+                    marker_reg,
+                    pco_ref_null(),
+                    dynidx_elem,
+                    dynidx_stride);
+         marker_reg = dynidx_marker_reg;
+      }
+
+      pco_ref marker = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, marker, pco_ref_imm32(PCO_IMAGE_META_NULL));
+
+      pco_ref diff = pco_ref_new_ssa32(tctx->func);
+      pco_logical(&tctx->b,
+                  diff,
+                  pco_ref_null(),
+                  marker_reg,
+                  pco_ref_null(),
+                  marker,
+                  .logiop = PCO_LOGIOP_XOR);
+
+      pco_ref is_marker =
+         pco_ref_new_ssa(tctx->func, pco_ref_get_bits(dest), 1);
+      pco_tstz(&tctx->b,
+               is_marker,
+               pco_ref_null(),
+               diff,
+               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+
+      pco_ref is_null =
+         pco_ref_new_ssa(tctx->func, pco_ref_get_bits(dest), 1);
+      pco_logical(&tctx->b,
+                  is_null,
+                  pco_ref_null(),
+                  all_dwords_zero,
+                  pco_ref_null(),
+                  is_marker,
+                  .logiop = PCO_LOGIOP_OR);
+      all_dwords_zero = is_null;
+   }
+
    return pco_mov(&tctx->b, dest, all_dwords_zero);
 }
 
