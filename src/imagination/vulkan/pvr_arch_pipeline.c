@@ -2341,6 +2341,8 @@ static void pvr_early_init_shader_data(pco_data *data,
 
    data->common.image_2d_view_of_3d =
       device->vk.enabled_features.image2DViewOf3D;
+   data->common.sampler_2d_view_of_3d =
+      device->vk.enabled_features.sampler2DViewOf3D;
 
    data->common.image_sliced_view_of_3d =
       device->vk.enabled_features.imageSlicedViewOf3D;
@@ -3263,6 +3265,7 @@ static void pvr_graphics_pipeline_key(const struct pvr_device *device,
    const bool features[] = {
       device->vk.enabled_features.nullDescriptor,
       device->vk.enabled_features.image2DViewOf3D,
+      device->vk.enabled_features.sampler2DViewOf3D,
       device->vk.enabled_features.transformFeedback,
    };
    _mesa_blake3_update(&ctx, features, sizeof(features));
@@ -4392,6 +4395,7 @@ static void pvr_compute_pipeline_key(const struct pvr_device *device,
    const bool features[] = {
       device->vk.enabled_features.nullDescriptor,
       device->vk.enabled_features.image2DViewOf3D,
+      device->vk.enabled_features.sampler2DViewOf3D,
    };
    _mesa_blake3_update(&ctx, features, sizeof(features));
 

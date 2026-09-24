@@ -538,7 +538,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          nir_vec2(b,
                   nir_umod_imm(b, tex_srcs[nir_tex_src_coord], 8192),
                   nir_udiv_imm(b, tex_srcs[nir_tex_src_coord], 8192));
-   } else if (data->common.image_2d_view_of_3d && tex->op != nir_texop_lod &&
+   } else if (data->common.sampler_2d_view_of_3d && tex->op != nir_texop_lod &&
               tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
       tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
       params.sampler_dim = tex->sampler_dim;

@@ -523,7 +523,8 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_image_2d_view_of_3d */
       .image2DViewOf3D = true,
-      .sampler2DViewOf3D = true,
+      /* Every 2D sample would become a 3D one with a per-pixel LOD. */
+      .sampler2DViewOf3D = false,
 
       /* VK_EXT_image_sliced_view_of_3d */
       .imageSlicedViewOf3D = true,

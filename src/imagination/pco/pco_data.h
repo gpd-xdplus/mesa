@@ -276,6 +276,7 @@ typedef struct _pco_common_data {
    bool null_descriptor;
    bool image_2d_view_of_3d;
    bool image_sliced_view_of_3d;
+   bool sampler_2d_view_of_3d; /** Sampled 2D views of 3D images. */
    bool multiview;
 } pco_common_data;
 
