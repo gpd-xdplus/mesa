@@ -66,4 +66,13 @@ void pvr_process_debug_variable(void)
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
       PVR_DEBUG_SET(TRACK_BOS);
+
+   /* Without xfb, capture from a TES or GS is lost; a GS writing gl_Layer
+    * without render target arrays faults the geometry data master.
+    */
+   if (PVR_IS_DEBUG_SET(TESS) || PVR_IS_DEBUG_SET(GS))
+      PVR_DEBUG_SET(XFB);
+
+   if (PVR_IS_DEBUG_SET(GS))
+      PVR_DEBUG_SET(RTA);
 }
