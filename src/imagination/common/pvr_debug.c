@@ -56,6 +56,8 @@ static const struct debug_named_value debug_control[] = {
      "Render one layer at a time, and hide geometry shaders." },
    { "astc", PVR_DEBUG_ASTC,
      "Expose ASTC LDR textures, still incomplete." },
+   { "noxfbkick", PVR_DEBUG_NO_XFB_KICK,
+     "Do not end the geometry kick before a draw that reads captured data." },
    { "pcache", PVR_DEBUG_PCACHE,
      "Log every pipeline creation with its cache outcome and time." },
    DEBUG_NAMED_VALUE_END

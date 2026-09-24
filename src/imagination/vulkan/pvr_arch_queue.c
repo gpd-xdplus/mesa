@@ -359,6 +359,29 @@ static void pvr_update_job_syncs(struct pvr_device *device,
    queue->last_job_signal_sync[submitted_job_type] = new_signal_sync;
 }
 
+static VkResult pvr_split_sync_create(struct pvr_device *device,
+                                      struct util_dynarray *syncs,
+                                      struct vk_sync **sync_out)
+{
+   VkResult result = vk_sync_create(&device->vk,
+                                    &device->pdevice->ws->syncobj_type,
+                                    0U,
+                                    0UL,
+                                    sync_out);
+   if (result == VK_SUCCESS)
+      util_dynarray_append(syncs, *sync_out);
+
+   return result;
+}
+
+static void pvr_split_syncs_destroy(struct pvr_device *device,
+                                    struct util_dynarray *syncs)
+{
+   util_dynarray_foreach (syncs, struct vk_sync *, sync)
+      vk_sync_destroy(&device->vk, *sync);
+   util_dynarray_fini(syncs);
+}
+
 static VkResult
 pvr_process_graphics_cmd_for_view(struct pvr_device *device,
                                   struct pvr_queue *queue,
@@ -368,6 +391,11 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 {
    pvr_dev_addr_t original_ctrl_stream_addr = { 0 };
    struct pvr_render_job *job = &sub_cmd->job;
+   const pvr_dev_addr_t whole_ctrl_stream_addr = job->ctrl_stream_addr;
+   struct vk_sync *geom_wait = queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM];
+   struct util_dynarray split_syncs;
+
+   util_dynarray_init(&split_syncs, NULL);
    struct vk_sync *geom_signal_sync;
    struct vk_sync *frag_signal_sync = NULL;
    VkResult result;
@@ -396,6 +424,53 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
    /* FIXME: DoShadowLoadOrStore() */
 
+   /* Earlier geometry kicks of a render split at transform feedback captures;
+    * the last segment is submitted below as a whole render would be. A split
+    * with a compute job runs it between the kicks.
+    */
+   util_dynarray_foreach (&sub_cmd->geom_splits, struct pvr_geom_split, split) {
+      const bool geometry_terminate = job->geometry_terminate;
+      const bool run_frag = job->run_frag;
+      struct vk_sync *kick_sync = NULL;
+
+      if (split->compute) {
+         result = pvr_split_sync_create(device, &split_syncs, &kick_sync);
+         if (result != VK_SUCCESS)
+            goto err_destroy_frag_sync;
+      }
+
+      job->geometry_terminate = false;
+      job->run_frag = false;
+
+      result = pvr_arch_render_job_submit(queue->gfx_ctx,
+                                          &sub_cmd->job,
+                                          geom_wait,
+                                          NULL,
+                                          kick_sync,
+                                          NULL);
+
+      job->geometry_terminate = geometry_terminate;
+      job->run_frag = run_frag;
+
+      if (result != VK_SUCCESS)
+         goto err_destroy_frag_sync;
+
+      if (split->compute) {
+         result = pvr_split_sync_create(device, &split_syncs, &geom_wait);
+         if (result != VK_SUCCESS)
+            goto err_destroy_frag_sync;
+
+         result = pvr_arch_compute_job_submit(queue->compute_ctx,
+                                              &split->compute->compute,
+                                              kick_sync,
+                                              geom_wait);
+         if (result != VK_SUCCESS)
+            goto err_destroy_frag_sync;
+      }
+
+      job->ctrl_stream_addr = split->addr;
+   }
+
    /* Perform two render submits when using multiple framebuffer layers. The
     * first submit contains just geometry, while the second only terminates
     * (and triggers the fragment render if originally specified). This is needed
@@ -413,13 +488,12 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       job->geometry_terminate = false;
       job->run_frag = false;
 
-      result = pvr_arch_render_job_submit(
-         queue->gfx_ctx,
-         &sub_cmd->job,
-         queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM],
-         NULL,
-         NULL,
-         NULL);
+      result = pvr_arch_render_job_submit(queue->gfx_ctx,
+                                          &sub_cmd->job,
+                                          geom_wait,
+                                          NULL,
+                                          NULL,
+                                          NULL);
 
       job->geometry_terminate = true;
       job->run_frag = true;
@@ -444,13 +518,14 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
    result =
       pvr_arch_render_job_submit(queue->gfx_ctx,
                                  &sub_cmd->job,
-                                 queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM],
+                                 geom_wait,
                                  queue->next_job_wait_sync[PVR_JOB_TYPE_FRAG],
                                  geom_signal_sync,
                                  frag_signal_sync);
 
    if (original_ctrl_stream_addr.addr > 0)
       job->ctrl_stream_addr = original_ctrl_stream_addr;
+   job->ctrl_stream_addr = whole_ctrl_stream_addr;
 
    if (result != VK_SUCCESS)
       goto err_destroy_frag_sync;
@@ -462,9 +537,13 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
    /* FIXME: DoShadowLoadOrStore() */
 
+   pvr_split_syncs_destroy(device, &split_syncs);
+
    return VK_SUCCESS;
 
 err_destroy_frag_sync:
+   job->ctrl_stream_addr = whole_ctrl_stream_addr;
+   pvr_split_syncs_destroy(device, &split_syncs);
    if (frag_signal_sync)
       vk_sync_destroy(&device->vk, frag_signal_sync);
 err_destroy_geom_sync:

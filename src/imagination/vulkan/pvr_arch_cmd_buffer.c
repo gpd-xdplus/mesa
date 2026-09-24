@@ -40,6 +40,7 @@
 #include "pvr_common.h"
 #include "pvr_csb.h"
 #include "pvr_csb_enum_helpers.h"
+#include "pvr_debug.h"
 #include "pvr_descriptor_set.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
@@ -157,6 +158,13 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
+         util_dynarray_foreach (&sub_cmd->gfx.geom_splits,
+                                struct pvr_geom_split,
+                                split) {
+            if (split->compute)
+               pvr_cmd_buffer_free_sub_cmd(cmd_buffer, split->compute);
+         }
+         util_dynarray_fini(&sub_cmd->gfx.geom_splits);
          pvr_csb_finish(&sub_cmd->gfx.control_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.terminate_ctrl_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.multiview_ctrl_stream);
@@ -2551,6 +2559,25 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
          pre->num_shared_regs = MAX2(device->idfwdf_state.usc_shareds,
                                      pre->num_shared_regs);
       }
+
+      util_dynarray_foreach (&gfx_sub_cmd->geom_splits,
+                             struct pvr_geom_split,
+                             split) {
+         if (!split->compute)
+            continue;
+
+         struct pvr_sub_cmd_compute *mid = &split->compute->compute;
+
+         pvr_arch_compute_generate_fence(cmd_buffer, mid, true);
+
+         result = pvr_arch_csb_emit_terminate(&mid->control_stream);
+         if (result != VK_SUCCESS)
+            return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
+         mid->num_shared_regs = MAX2(device->idfwdf_state.usc_shareds,
+                                     mid->num_shared_regs);
+      }
+      gfx_sub_cmd->mid_compute = NULL;
 
       const bool secondary_cont =
          cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
@@ -9047,6 +9074,215 @@ static void pvr_emit_dirty_vdm_state(struct pvr_cmd_buffer *const cmd_buffer,
    pvr_csb_clear_relocation_mark(csb);
 }
 
+/* Ends the geometry kick so the next draw sees the captures; the render and
+ * its fragment job stay whole. With a compute job, the vertex stages run as
+ * compute from here on wait for the earlier kicks.
+ */
+static void pvr_cmd_split_geom_kick(struct pvr_cmd_buffer *cmd_buffer,
+                                    struct pvr_sub_cmd *compute)
+{
+   struct pvr_sub_cmd_gfx *gfx = &cmd_buffer->state.current_sub_cmd->gfx;
+   struct pvr_csb *csb = &gfx->control_stream;
+   struct pvr_geom_split split = { .compute = compute };
+
+   gfx->kick_captured.count = 0;
+   gfx->kick_captured.overflow = false;
+   gfx->kick_fetched.count = 0;
+   gfx->kick_fetched.overflow = false;
+
+   if (pvr_cmd_buffer_emit_ppp_state(cmd_buffer, csb) != VK_SUCCESS ||
+       pvr_arch_csb_emit_terminate(csb) != VK_SUCCESS)
+      return;
+
+   split.addr = pvr_csb_get_next_address(csb);
+   util_dynarray_append(&gfx->geom_splits, split);
+
+   if (compute) {
+      gfx->mid_compute = compute;
+      gfx->seg_captured.count = 0;
+      gfx->seg_captured.overflow = false;
+   }
+
+   /* Every geometry kick starts from no hardware state. */
+   pvr_arch_reset_graphics_dirty_state(cmd_buffer, true);
+}
+
+static void pvr_captured_add(struct pvr_captured_ranges *ranges,
+                             uint64_t addr,
+                             uint64_t size)
+{
+   for (uint32_t i = 0; i < ranges->count; i++) {
+      if (addr <= ranges->r[i].end && ranges->r[i].start <= addr + size) {
+         ranges->r[i].start = MIN2(ranges->r[i].start, addr);
+         ranges->r[i].end = MAX2(ranges->r[i].end, addr + size);
+         return;
+      }
+   }
+
+   if (ranges->count == ARRAY_SIZE(ranges->r)) {
+      ranges->overflow = true;
+      return;
+   }
+
+   ranges->r[ranges->count].start = addr;
+   ranges->r[ranges->count].end = addr + size;
+   ranges->count++;
+}
+
+/* Captures are stored by the TA, unordered against later vertex fetches in
+ * the same geometry kick, and after the compute job ahead of it.
+ */
+static void pvr_cmd_note_capture(struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_sub_cmd_gfx *gfx = &state->current_sub_cmd->gfx;
+
+   if (PVR_IS_DEBUG_SET(NO_XFB_KICK) || !state->xfb.active ||
+       gfx->control_stream.stream_type != PVR_CMD_STREAM_TYPE_GRAPHICS ||
+       gfx->multiview_enabled)
+      return;
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(state->xfb.buffers); i++) {
+      const uint64_t addr = state->xfb.buffers[i].addr.addr;
+      const uint32_t size = state->xfb.buffers[i].size;
+
+      if (!addr || !size)
+         continue;
+
+      pvr_captured_add(&gfx->kick_captured, addr, size);
+      pvr_captured_add(&gfx->seg_captured, addr, size);
+   }
+}
+
+static bool pvr_captured_overlaps(const struct pvr_captured_ranges *ranges,
+                                  uint64_t start,
+                                  uint64_t size)
+{
+   if (!size || (!ranges->count && !ranges->overflow))
+      return false;
+
+   if (ranges->overflow)
+      return true;
+
+   for (uint32_t i = 0; i < ranges->count; i++) {
+      if (start < ranges->r[i].end && ranges->r[i].start < start + size)
+         return true;
+   }
+
+   return false;
+}
+
+/* Vertex input is baked into the pipeline; any bound buffer may be read. */
+static bool pvr_cmd_inputs_captured(const struct pvr_cmd_buffer_state *state,
+                                    const struct pvr_captured_ranges *ranges)
+{
+   if (!ranges->count && !ranges->overflow)
+      return false;
+
+   for (uint32_t b = 0; b < ARRAY_SIZE(state->vertex_bindings); b++) {
+      const struct pvr_vertex_binding *binding = &state->vertex_bindings[b];
+
+      if (binding->buffer &&
+          pvr_captured_overlaps(ranges,
+                                binding->buffer->dev_addr.addr + binding->offset,
+                                binding->size))
+         return true;
+   }
+
+   if (state->index_buffer_binding.buffer) {
+      const struct pvr_buffer *buffer = state->index_buffer_binding.buffer;
+      const VkDeviceSize offset = MIN2(state->index_buffer_binding.offset,
+                                       buffer->vk.size);
+
+      if (pvr_captured_overlaps(ranges,
+                                buffer->dev_addr.addr + offset,
+                                buffer->vk.size - offset))
+         return true;
+   }
+
+   return false;
+}
+
+static bool pvr_cmd_uses_tess(const struct pvr_cmd_buffer *cmd_buffer);
+
+static bool pvr_cmd_needs_geom_split(struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_sub_cmd_gfx *gfx = &state->current_sub_cmd->gfx;
+
+   if (!gfx->kick_captured.count && !gfx->kick_captured.overflow)
+      return false;
+
+   /* A vertex stage run as compute read its inputs ahead of the kick; only
+    * its captures are ordered here, after earlier captures and fetches.
+    */
+   if (pvr_cmd_uses_tess(cmd_buffer)) {
+      for (uint32_t i = 0; state->xfb.active && i < ARRAY_SIZE(state->xfb.buffers); i++) {
+         const uint64_t addr = state->xfb.buffers[i].addr.addr;
+         const uint32_t size = state->xfb.buffers[i].size;
+
+         if (addr && (pvr_captured_overlaps(&gfx->kick_captured, addr, size) ||
+                      pvr_captured_overlaps(&gfx->kick_fetched, addr, size)))
+            return true;
+      }
+      return false;
+   }
+
+   return pvr_cmd_inputs_captured(state, &gfx->kick_captured);
+}
+
+/* A later capture in this kick would be unordered against these fetches. */
+static void pvr_cmd_note_fetch(struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_sub_cmd_gfx *gfx = &state->current_sub_cmd->gfx;
+
+   if (PVR_IS_DEBUG_SET(NO_XFB_KICK) || pvr_cmd_uses_tess(cmd_buffer) ||
+       gfx->control_stream.stream_type != PVR_CMD_STREAM_TYPE_GRAPHICS ||
+       gfx->multiview_enabled)
+      return;
+
+   for (uint32_t b = 0; b < ARRAY_SIZE(state->vertex_bindings); b++) {
+      const struct pvr_vertex_binding *binding = &state->vertex_bindings[b];
+
+      if (binding->buffer && binding->size)
+         pvr_captured_add(&gfx->kick_fetched,
+                          binding->buffer->dev_addr.addr + binding->offset,
+                          binding->size);
+   }
+}
+
+/* A vertex stage run as compute reading data captured since the compute job
+ * ahead of the current kick gets a compute job of its own after this kick.
+ */
+static void pvr_cmd_order_sw_vs_inputs(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_sub_cmd *sub_cmd = state->current_sub_cmd;
+
+   if (!sub_cmd || sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+       !pvr_cmd_inputs_captured(state, &sub_cmd->gfx.seg_captured))
+      return;
+
+   struct pvr_sub_cmd *compute = vk_zalloc(&cmd_buffer->vk.pool->alloc,
+                                           sizeof(*compute),
+                                           8,
+                                           VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!compute) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   compute->type = PVR_SUB_CMD_TYPE_COMPUTE;
+   compute->owned = true;
+   list_inithead(&compute->link);
+   pvr_csb_init(cmd_buffer->device,
+                PVR_CMD_STREAM_TYPE_COMPUTE,
+                &compute->compute.control_stream);
+
+   pvr_cmd_split_geom_kick(cmd_buffer, compute);
+}
+
 static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
@@ -9070,6 +9306,10 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 
    sub_cmd = &state->current_sub_cmd->gfx;
    sub_cmd->empty_cmd = false;
+
+   if (pvr_cmd_needs_geom_split(cmd_buffer))
+      pvr_cmd_split_geom_kick(cmd_buffer, NULL);
+   pvr_cmd_note_fetch(cmd_buffer);
 
    /* Determine pipeline depth/stencil usage. If a pipeline uses depth or
     * stencil testing, those attachments are using their loaded values, and
@@ -9694,6 +9934,9 @@ pvr_cmd_get_pre_compute(struct pvr_cmd_buffer *cmd_buffer)
    struct pvr_sub_cmd *gfx = cmd_buffer->state.current_sub_cmd;
 
    assert(gfx && gfx->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+
+   if (gfx->gfx.mid_compute)
+      return &gfx->gfx.mid_compute->compute;
 
    if (gfx->gfx.pre_compute)
       return &gfx->gfx.pre_compute->compute;
@@ -10704,6 +10947,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       state->max_shared_regs = gfx_shared_regs;
 
       pvr_gs_emit_draw(cmd_buffer, pipeline, p_addr, gs_index_base);
+      pvr_cmd_note_capture(cmd_buffer);
       goto out_restore;
    }
 
@@ -11053,6 +11297,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
    state->max_shared_regs = gfx_shared_regs;
 
    pvr_gs_emit_draw(cmd_buffer, pipeline, p_addr, index_base);
+   pvr_cmd_note_capture(cmd_buffer);
 
 out_restore:
    pvr_gs_restore_state(cmd_buffer, &saved);
@@ -11062,6 +11307,8 @@ out_restore:
 static void pvr_cmd_draw_sw_vs(struct pvr_cmd_buffer *cmd_buffer,
                                const struct pvr_tess_draw *draw)
 {
+   pvr_cmd_order_sw_vs_inputs(cmd_buffer);
+
    if (cmd_buffer->state.gfx_pipeline->tess.enabled)
       pvr_cmd_draw_tess(cmd_buffer, draw);
    else
