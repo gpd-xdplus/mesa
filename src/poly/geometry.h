@@ -115,26 +115,49 @@ struct poly_heap {
 static_assert(sizeof(struct poly_heap) == 4 * 4,
               "struct poly_heap must be 4 words");
 
+/* Mapped past size: an allocation that does not fit gets this region, which
+ * holds one patch's points.
+ */
+#define POLY_HEAP_OVERFLOW_B 65536
+
 #ifdef __OPENCL_VERSION__
+/* Sticky until the render starts the heap over. Only for earlier kernels'
+ * allocations: a load right after the atomic may not observe it.
+ */
+static inline bool
+poly_heap_overflowed(global struct poly_heap *heap)
+{
+   return *(volatile global uint *)&heap->bottom > heap->size;
+}
+
+/* Never fails its caller: past the end, it returns the overflow region and
+ * stops counting, so bottom cannot wrap.
+ */
 static inline uint
 poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B, uint align_B)
 {
+   if (poly_heap_overflowed(heap))
+      return heap->size;
+
+   size_B = min(size_B, 1u << 30);
+
    /* We need to overallocate in order to leave room to align the allocation
     * regardless of the alignment of the heap bottom */
    uint offs = atomic_fetch_add((volatile atomic_uint *)(&heap->bottom),
                                 size_B + align_B);
    offs = align(offs, align_B);
 
-   /* Use printf+abort because assert is stripped from release builds. */
-   if (heap->bottom >= heap->size) {
-      printf(
-         "FATAL: GPU heap overflow, allocating size %u, at offset %u, heap size %u!",
-         size_B, offs, heap->size);
-
-      abort();
-   }
+   if (offs > heap->size || size_B > heap->size - offs)
+      return heap->size;
 
    return offs;
+}
+
+/* Whether poly_heap_alloc_offs() handed out the overflow region. */
+static inline bool
+poly_heap_alloc_failed(global struct poly_heap *heap, uint offs)
+{
+   return offs == heap->size;
 }
 
 static inline global void *
@@ -436,6 +459,8 @@ poly_tcs_out_stride(uint nr_patch_out, uint out_patch_size,
 
 /* In a tess eval shader, stride for hw vertex ID */
 #define POLY_TES_PATCH_ID_STRIDE 8192
+static_assert(POLY_HEAP_OVERFLOW_B >= POLY_TES_PATCH_ID_STRIDE * 8,
+              "one patch's points must fit the heap's overflow region");
 
 static inline uint
 poly_compact_prim(enum mesa_prim prim)

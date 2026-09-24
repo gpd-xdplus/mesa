@@ -42,7 +42,14 @@ cs_tess_setup_indirect(global struct poly_tess_params *p,
    uint32_t vb_offs = alloc;
    alloc += poly_tcs_in_size(count * instance_count, vertex_outputs);
 
-   global uchar *blob = poly_heap_alloc(p->heap, alloc);
+   uint32_t blob_offs = poly_heap_alloc_offs(p->heap, alloc);
+   global uchar *blob = p->heap->base + blob_offs;
+
+   /* Out of heap: this draw does no work; the driver grows the heap. */
+   if (poly_heap_alloc_failed(p->heap, blob_offs)) {
+      count = instance_count = in_patches = unrolled_patches = 0;
+      tcs_out_offs = patch_coord_offs = count_offs = vb_offs = 0;
+   }
 
    p->tcs_buffer = (global float *)(blob + tcs_out_offs);
    p->patches_per_instance = in_patches;
@@ -105,17 +112,27 @@ KERNEL(1)
 cs_tess_prefix_sum(global struct poly_tess_params *p)
 {
    uint32_t total = 0;
+   bool wrapped = false;
    for (uint32_t i = 0; i < p->nr_patches; ++i) {
-      total += p->counts[i];
+      uint32_t n = p->counts[i];
+      total += n;
+      wrapped |= total < n;
       p->counts[i] = total;
    }
 
-   uint32_t alloc_B = poly_heap_alloc_offs(p->heap, total * sizeof(uint32_t));
+   wrapped |= total > ~0u / sizeof(uint32_t);
+   uint32_t alloc_B = poly_heap_alloc_offs(
+      p->heap, wrapped ? ~0u : total * sizeof(uint32_t));
    p->index_buffer = (global uint32_t *)(((uintptr_t)p->heap->base) + alloc_B);
 
+   /* Out of heap: the tessellator writes no indices and nothing is drawn. */
+   const bool empty = poly_heap_alloc_failed(p->heap, alloc_B);
+   if (empty)
+      p->nr_patches = 0;
+
    global uint32_t *desc = p->out_draws;
-   desc[0] = total;
-   desc[1] = 1;
+   desc[0] = empty ? 0 : total;
+   desc[1] = empty ? 0 : 1;
    desc[2] = alloc_B / sizeof(uint32_t);
    desc[3] = 0;
    desc[4] = 0;
