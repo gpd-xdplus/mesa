@@ -1011,7 +1011,7 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->vertex_color_unclamped = true;
 
-   caps->conditional_render = true;
+   caps->conditional_render = screen->info.have_EXT_conditional_rendering;
 
    caps->glsl_feature_level_compatibility =
    caps->glsl_feature_level = 460;
