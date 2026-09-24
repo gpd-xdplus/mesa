@@ -39,13 +39,21 @@ static const struct debug_named_value debug_control[] = {
    { "info", PVR_DEBUG_INFO,
      "Display information about the driver and device." },
    { "tess", PVR_DEBUG_TESS,
-     "Expose tessellation shaders, still incomplete." },
+     "Expose tessellation shaders (the default)." },
    { "xfb", PVR_DEBUG_XFB,
-     "Expose transform feedback and primitives generated queries, still incomplete." },
+     "Expose transform feedback and primitives generated queries (the default)." },
    { "gs", PVR_DEBUG_GS,
-     "Expose geometry shaders, still incomplete." },
+     "Expose geometry shaders (the default)." },
    { "rta", PVR_DEBUG_RTA,
-     "Render layered framebuffers as render target arrays, still incomplete." },
+     "Render layered framebuffers as render target arrays (the default)." },
+   { "notess", PVR_DEBUG_NO_TESS,
+     "Hide tessellation shaders." },
+   { "noxfb", PVR_DEBUG_NO_XFB,
+     "Hide transform feedback, and with it tessellation and geometry shaders." },
+   { "nogs", PVR_DEBUG_NO_GS,
+     "Hide geometry shaders." },
+   { "norta", PVR_DEBUG_NO_RTA,
+     "Render one layer at a time, and hide geometry shaders." },
    { "pcache", PVR_DEBUG_PCACHE,
      "Log every pipeline creation with its cache outcome and time." },
    DEBUG_NAMED_VALUE_END
@@ -67,12 +75,20 @@ void pvr_process_debug_variable(void)
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
       PVR_DEBUG_SET(TRACK_BOS);
 
-   /* Without xfb, capture from a TES or GS is lost; a GS writing gl_Layer
-    * without render target arrays faults the geometry data master.
+   /* On unless opted out. Without xfb, capture from a TES or GS is lost; a
+    * GS writing gl_Layer without render target arrays faults the GPU.
     */
-   if (PVR_IS_DEBUG_SET(TESS) || PVR_IS_DEBUG_SET(GS))
-      PVR_DEBUG_SET(XFB);
+   PVR_DEBUG |= PVR_DEBUG_TESS | PVR_DEBUG_XFB | PVR_DEBUG_GS | PVR_DEBUG_RTA;
 
-   if (PVR_IS_DEBUG_SET(GS))
-      PVR_DEBUG_SET(RTA);
+   if (PVR_IS_DEBUG_SET(NO_XFB))
+      PVR_DEBUG &= ~(PVR_DEBUG_XFB | PVR_DEBUG_TESS | PVR_DEBUG_GS);
+
+   if (PVR_IS_DEBUG_SET(NO_RTA))
+      PVR_DEBUG &= ~(PVR_DEBUG_RTA | PVR_DEBUG_GS);
+
+   if (PVR_IS_DEBUG_SET(NO_TESS))
+      PVR_DEBUG &= ~PVR_DEBUG_TESS;
+
+   if (PVR_IS_DEBUG_SET(NO_GS))
+      PVR_DEBUG &= ~PVR_DEBUG_GS;
 }
