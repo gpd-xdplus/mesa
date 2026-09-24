@@ -206,6 +206,12 @@ pvr_subpass_load_op_init(struct pvr_device *device,
          load_op->clears_loads_state.rt_clear_mask |= BITFIELD_BIT(i);
    }
 
+   /* The framebuffer is unknown here: layer 0 reads as before. */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, gs_rta_support)) {
+      load_op->clears_loads_state.rt_layered_mask =
+         load_op->clears_loads_state.rt_load_mask;
+   }
+
    load_op->is_hw_object = false;
    load_op->subpass = subpass;
    load_op->clears_loads_state.mrt_setup = &hw_subpass->setup;
@@ -322,6 +328,12 @@ static VkResult pvr_render_load_op_init(
       } else if (color_init->op == VK_ATTACHMENT_LOAD_OP_LOAD) {
          load_op->clears_loads_state.rt_load_mask |= BITFIELD_BIT(i);
       }
+   }
+
+   /* The framebuffer is unknown here: layer 0 reads as before. */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, gs_rta_support)) {
+      load_op->clears_loads_state.rt_layered_mask =
+         load_op->clears_loads_state.rt_load_mask;
    }
 
    load_op->is_hw_object = true;

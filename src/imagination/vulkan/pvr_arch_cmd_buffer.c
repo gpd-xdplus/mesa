@@ -739,6 +739,18 @@ static VkResult pvr_setup_texture_state_words(
       &descriptor->image.words[1],
       TEXSTATE_IMAGE_WORD1);
 
+   /* The load reads one face at a time, as a 2D texture. */
+   if (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+       image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+      struct ROGUE_TEXSTATE_IMAGE_WORD0 word0 =
+         pvr_csb_unpack(&descriptor->image.words[0], TEXSTATE_IMAGE_WORD0);
+
+      word0.textype = ROGUE_TEXSTATE_TEXTYPE_2D;
+      pvr_csb_pack (&descriptor->image.words[0], TEXSTATE_IMAGE_WORD0, w) {
+         w = word0;
+      }
+   }
+
    pvr_csb_pack (&descriptor->image.words[1],
                  TEXSTATE_IMAGE_WORD1,
                  word1) {

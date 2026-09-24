@@ -129,6 +129,8 @@ struct pvr_load_op {
       uint16_t rt_clear_mask;
       uint16_t rt_load_mask;
       uint16_t rt_2d_view_3d_mask;
+      /* Read the layer being rendered, not layer 0. */
+      uint16_t rt_layered_mask;
 
       bool rta_load_clear;
 
