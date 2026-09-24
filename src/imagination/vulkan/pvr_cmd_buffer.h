@@ -144,6 +144,22 @@ struct pvr_dynamic_render_info {
    struct pvr_renderpass_hwsetup_render hw_render;
 };
 
+struct pvr_captured_ranges {
+   struct {
+      uint64_t start;
+      uint64_t end;
+   } r[16];
+   uint8_t count;
+   bool overflow;
+};
+
+struct pvr_geom_split {
+   pvr_dev_addr_t addr;
+
+   /* Runs after the earlier kicks' geometry and before this one, or NULL. */
+   struct pvr_sub_cmd *compute;
+};
+
 struct pvr_sub_cmd_gfx {
    struct pvr_dynamic_render_info *dr_info;
 
@@ -152,6 +168,19 @@ struct pvr_sub_cmd_gfx {
 
    /* The pre-render compute has started the heap over for this render. */
    bool tess_heap_reset;
+
+   /* Where each later geometry kick starts (struct pvr_geom_split). */
+   struct util_dynarray geom_splits;
+
+   /* The compute job ahead of the current kick, when not pre_compute. */
+   struct pvr_sub_cmd *mid_compute;
+
+   /* Ranges captured in the current geometry kick and since the compute job
+    * ahead of it, and vertex buffers fetched in the current kick.
+    */
+   struct pvr_captured_ranges kick_captured;
+   struct pvr_captured_ranges seg_captured;
+   struct pvr_captured_ranges kick_fetched;
 
    struct pvr_renderpass_hwsetup_render *hw_render;
    uint32_t attachment_count;

@@ -161,6 +161,12 @@ pvr_csb_get_start_address(const struct pvr_csb *csb)
    return PVR_DEV_ADDR_INVALID;
 }
 
+static inline pvr_dev_addr_t pvr_csb_get_next_address(const struct pvr_csb *csb)
+{
+   return PVR_DEV_ADDR_OFFSET(csb->pvr_bo->vma->dev_addr,
+                              (uint8_t *)csb->next - (uint8_t *)csb->start);
+}
+
 /** \defgroup CSB relocation marking.
  * Functions and macros related to relocation marking for control stream words.
  *
