@@ -67,9 +67,11 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
    }
 
    poly_vertex_params_set_draw(vp, count, instance_count);
-   vp->output_buffer = (uintptr_t)poly_heap_alloc(
+   uint32_t vb_offs = poly_heap_alloc_offs(
       heap,
       poly_tcs_in_size(count * instance_count, vp->outputs));
+   vp->output_buffer = (uintptr_t)(heap->base + vb_offs);
+   bool oom = poly_heap_alloc_failed(heap, vb_offs);
 
    poly_geometry_params_set_draw(p,
                                  prim,
@@ -79,9 +81,11 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
                                  instance_count);
 
    if (prefix_sum) {
-      p->count_buffer = (global uint *)poly_heap_alloc(
+      uint32_t offs = poly_heap_alloc_offs(
          heap,
          p->input_primitives * p->count_buffer_stride);
+      p->count_buffer = (global uint *)(heap->base + offs);
+      oom |= poly_heap_alloc_failed(heap, offs);
    }
 
    /* The draw indexes from the heap's base. */
@@ -92,6 +96,16 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
 
       p->output_index_buffer = (global uint *)(heap->base + offs);
       p->draw.first_index = offs / sizeof(uint32_t);
+      oom |= poly_heap_alloc_failed(heap, offs);
+   }
+
+   /* Out of heap: the draw does no work; the driver grows the heap. */
+   if (oom) {
+      count = instance_count = 0;
+      poly_vertex_params_set_draw(vp, 0, 0);
+      poly_geometry_params_set_draw(p, prim, shape, max_indices, 0, 0);
+      p->draw.index_count = 0;
+      p->draw.instance_count = 0;
    }
 
    grid[0] = DIV_ROUND_UP(count, PVR_TESS_VS_WG_SIZE);
@@ -148,6 +162,13 @@ cs_gs_unroll_restart(global uint32_t *out_draw,
    out_draw[2] = offs / 4;
    out_draw[3] = in_draw[3];
    out_draw[4] = in_draw[4];
+
+   /* Out of heap: an empty draw; the driver grows the heap. */
+   if (poly_heap_alloc_failed(heap, offs)) {
+      out_draw[0] = 0;
+      out_draw[1] = 0;
+      return;
+   }
 
    /* poly_load_index reads element 0 for an out-of-range index and returns
     * 0, so element 0 must stay inside the buffer.
@@ -208,15 +229,19 @@ cs_xfb_setup_tess(constant uint32_t *tess_draw,
    uint32_t count = tess_draw[0];
 
    poly_vertex_params_set_draw(vp, count, 1);
-   vp->output_buffer =
-      (uintptr_t)poly_heap_alloc(heap, poly_tcs_in_size(count, vp->outputs));
+   uint32_t vb_offs =
+      poly_heap_alloc_offs(heap, poly_tcs_in_size(count, vp->outputs));
+   vp->output_buffer = (uintptr_t)(heap->base + vb_offs);
+   bool oom = poly_heap_alloc_failed(heap, vb_offs);
 
    poly_geometry_params_set_draw(p, prim, shape, max_indices, count, 1);
 
    if (prefix_sum) {
-      p->count_buffer = (global uint *)poly_heap_alloc(
+      uint32_t offs = poly_heap_alloc_offs(
          heap,
          p->input_primitives * p->count_buffer_stride);
+      p->count_buffer = (global uint *)(heap->base + offs);
+      oom |= poly_heap_alloc_failed(heap, offs);
    }
 
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
@@ -226,6 +251,16 @@ cs_xfb_setup_tess(constant uint32_t *tess_draw,
 
       p->output_index_buffer = (global uint *)(heap->base + offs);
       p->draw.first_index = offs / sizeof(uint32_t);
+      oom |= poly_heap_alloc_failed(heap, offs);
+   }
+
+   /* Out of heap: the draw does no work; the driver grows the heap. */
+   if (oom) {
+      count = 0;
+      poly_vertex_params_set_draw(vp, 0, 0);
+      poly_geometry_params_set_draw(p, prim, shape, max_indices, 0, 0);
+      p->draw.index_count = 0;
+      p->draw.instance_count = 0;
    }
 
    grid[0] = DIV_ROUND_UP(count, PVR_TESS_VS_WG_SIZE);

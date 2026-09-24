@@ -9374,7 +9374,7 @@ static VkResult pvr_tess_heap(struct pvr_cmd_buffer *cmd_buffer,
       VkResult result =
          pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
                                        cmd_buffer->device->heaps.general_heap,
-                                       size,
+                                       size + POLY_HEAP_OVERFLOW_B,
                                        &bo);
       if (result != VK_SUCCESS)
          return result;
@@ -9431,8 +9431,8 @@ static void pvr_tess_heap_reset(struct pvr_cmd_buffer *cmd_buffer,
    gfx->gfx.tess_heap_reset = true;
 }
 
-/* Runs once the command buffer has completed: an overflow wrote past the
- * heap, so later command buffers get room for what this one needed.
+/* Runs once the command buffer has completed: an overflowing render lost
+ * its heap-backed geometry, so later command buffers get room for it.
  */
 static void pvr_tess_heap_check(struct pvr_cmd_buffer *cmd_buffer)
 {
