@@ -910,7 +910,10 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const VkFormat dst_format,
                                        const uint32_t flags)
 {
-   enum pipe_format pformat = vk_format_to_pipe_format(dst_format);
+   /* dst_format is the raw copy alias; block sizes come from the image. */
+   enum pipe_format pformat = vk_format_to_pipe_format(
+      vk_format_get_plane_aspect_format(image->vk.format,
+                                        region->imageSubresource.aspectMask));
    uint32_t row_length_in_texels;
    uint32_t buffer_slice_size;
    uint32_t buffer_layer_size;
@@ -929,16 +932,14 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       height_in_blks = region->bufferImageHeight;
 
    if (util_format_is_compressed(pformat)) {
-      uint32_t block_width = util_format_get_blockwidth(pformat);
-      uint32_t block_height = util_format_get_blockheight(pformat);
-      uint32_t block_size = util_format_get_blocksize(pformat);
-
-      height_in_blks = DIV_ROUND_UP(height_in_blks, block_height);
-      row_length_in_texels =
-         DIV_ROUND_UP(row_length_in_texels, block_width) * block_size;
+      height_in_blks =
+         DIV_ROUND_UP(height_in_blks, util_format_get_blockheight(pformat));
+      row_length =
+         DIV_ROUND_UP(row_length_in_texels, util_format_get_blockwidth(pformat)) *
+         vk_format_get_blocksize(src_format);
+   } else {
+      row_length = row_length_in_texels * vk_format_get_blocksize(src_format);
    }
-
-   row_length = row_length_in_texels * vk_format_get_blocksize(src_format);
 
    buffer_slice_size = height_in_blks * row_length;
    buffer_layer_size = buffer_slice_size * region->imageExtent.depth;
@@ -1115,8 +1116,10 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       region->imageSubresource.baseArrayLayer +
       vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
 
-   buffer_slice_size = buffer_image_height * buffer_row_length *
-                       vk_format_get_blocksize(dst_format);
+   buffer_slice_size =
+      DIV_ROUND_UP(buffer_image_height, util_format_get_blockheight(pformat)) *
+      DIV_ROUND_UP(buffer_row_length, util_format_get_blockwidth(pformat)) *
+      vk_format_get_blocksize(dst_format);
 
    buffer_slice_size = align(buffer_slice_size, buffer_alignment);
 
