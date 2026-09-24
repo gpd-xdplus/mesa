@@ -760,7 +760,8 @@ static VkResult pvr_setup_texture_state_words(
                              plane->layer_size * view_index);
    }
 
-   if (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
+   if ((image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D ||
+        image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
        image->vk.image_type == VK_IMAGE_TYPE_3D) {
       descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
          fui(image_view->vk.base_array_layer);
@@ -1613,7 +1614,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                : ~0;
 
          /* A render target array's layers share one PBE state. A 3D image's
-          * slices are twiddled together, so no stride can reach one.
+          * render targets are its slices, which the PBE steps through itself.
           */
          const struct pvr_image *image = pvr_image_view_get_image(iview);
          if (PVR_HAS_FEATURE(dev_info, gs_rta_support) && rstate->layers > 1 &&

@@ -1281,6 +1281,13 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             params.sampler_dim = GLSL_SAMPLER_DIM_3D;
             params.coords = nir_pad_vector(&b, params.coords, 3);
             nir_def *z_slice = nir_channel(&b, tex_meta, PCO_IMAGE_META_Z_SLICE);
+            /* Each render target of a layered render is the next slice. */
+            if (load_op->clears_loads_state.rt_layered_mask &
+                BITFIELD_BIT(rt_idx)) {
+               z_slice = nir_fadd(&b,
+                                  z_slice,
+                                  nir_u2f32(&b, nir_load_layer_id(&b)));
+            }
             params.coords = nir_vector_insert_imm(&b, params.coords, z_slice, 2);
          } else if (load_op->clears_loads_state.rt_layered_mask &
                     BITFIELD_BIT(rt_idx)) {
