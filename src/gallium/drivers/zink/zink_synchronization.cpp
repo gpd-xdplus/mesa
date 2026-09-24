@@ -620,6 +620,18 @@ zink_resource_memory_barrier(struct zink_context *ctx, struct zink_resource *res
    }
    if (!resource_needs_barrier(res, flags, pipeline, unordered))
       return;
+   /* The driver orders this fetch after the capture inside the render, and a
+    * later capture after it; re-check on the next draw.
+    */
+   if (!GENERAL_IMAGE && !UNSYNCHRONIZED && !unordered && ctx->in_rp &&
+       zink_screen(ctx->base.screen)->driver_workarounds.xfb_vertex_fetch_ordered &&
+       flags == VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT &&
+       pipeline == VK_PIPELINE_STAGE_VERTEX_INPUT_BIT &&
+       res->obj->last_write == VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT &&
+       !ctx->fb_state.viewmask) {
+      _mesa_set_add(ctx->need_barriers[0], res);
+      return;
+   }
    if (completed) {
       /* reset access on complete */
       res->obj->access = VK_ACCESS_NONE;

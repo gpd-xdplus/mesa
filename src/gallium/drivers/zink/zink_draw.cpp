@@ -893,11 +893,16 @@ zink_draw_atoms(struct zink_context *ctx,
                      struct zink_resource *res = zink_resource(t->base.buffer);
                      struct zink_screen *screen = zink_screen(ctx->base.screen);
                      /* A capture after a capture, into a buffer nothing else has
-                      * bound, needs no barrier (and no render split) there.
+                * bound, needs no barrier (and no render split) there; nor
+                * after vertex fetches, where the driver orders those too.
                       */
+               const VkAccessFlags ordered_access =
+                  VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
+                  (screen->driver_workarounds.xfb_vertex_fetch_ordered ?
+                   VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT : 0);
                      const bool ordered_recapture =
                         screen->driver_workarounds.xfb_captures_ordered && ctx->in_rp &&
-                        !(res->obj->access & ~VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT) &&
+                  !(res->obj->access & ~ordered_access) &&
                         res->obj->last_write == VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT &&
                         res->bind_count[0] == res->so_bind_count && !res->bind_count[1];
                      if (!ordered_recapture)
