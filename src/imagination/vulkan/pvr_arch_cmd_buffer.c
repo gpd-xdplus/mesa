@@ -6946,6 +6946,12 @@ pvr_update_draw_state(struct pvr_cmd_buffer_state *const state,
       state->dirty.draw_variant = true;
    } else if (state->draw_state.base_instance != draw_state->base_instance) {
       state->dirty.draw_base_instance = true;
+   } else if (state->draw_state.base_vertex != draw_state->base_vertex &&
+              state->gfx_pipeline &&
+              state->gfx_pipeline->vs_data.common.sys_vals[SYSTEM_VALUE_BASE_VERTEX]
+                 .count) {
+      /* gl_BaseVertex is a constant in the same data section. */
+      state->dirty.draw_base_instance = true;
    }
 
    state->draw_state = *draw_state;
