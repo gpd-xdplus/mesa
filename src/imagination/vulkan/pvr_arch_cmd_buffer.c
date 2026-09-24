@@ -162,7 +162,8 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.multiview_ctrl_stream);
          pvr_bo_suballoc_free(sub_cmd->gfx.depth_bias_bo);
          pvr_bo_suballoc_free(sub_cmd->gfx.scissor_bo);
-         if (sub_cmd->is_dynamic_render && !secondary_cont) {
+         if (sub_cmd->is_dynamic_render && !secondary_cont &&
+             sub_cmd->gfx.dr_info) {
             pvr_rstate_entry_remove(cmd_buffer->device, sub_cmd->gfx.rstate);
             pvr_dynamic_render_info_destroy(cmd_buffer->device,
                                             cmd_buffer,
@@ -2837,6 +2838,25 @@ pvr_cmd_buffer_in_render_pass(const struct pvr_cmd_buffer *const cmd_buffer)
    return rp_info->pass || rp_info->dynamic_render;
 }
 
+/* A split render: its newest part owns the rstate and dr_info. */
+static void
+pvr_cmd_buffer_take_dr_info(struct pvr_cmd_buffer *cmd_buffer,
+                            const struct pvr_dynamic_render_info *dr_info)
+{
+   list_for_each_entry_rev (struct pvr_sub_cmd,
+                            prev,
+                            &cmd_buffer->sub_cmds,
+                            link) {
+      if (prev->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+         continue;
+
+      if (prev->owned && prev->gfx.dr_info == dr_info)
+         prev->gfx.dr_info = NULL;
+
+      break;
+   }
+}
+
 VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                            enum pvr_sub_cmd_type type)
 {
@@ -2907,6 +2927,8 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                state->render_pass_info.hw_render->multiview_enabled;
             sub_cmd->gfx.hw_render_idx = 0;
             sub_cmd->gfx.dr_info = state->render_pass_info.dr_info;
+            if (sub_cmd->gfx.dr_info)
+               pvr_cmd_buffer_take_dr_info(cmd_buffer, sub_cmd->gfx.dr_info);
          } else {
             sub_cmd->gfx.hw_render_idx =
                state->render_pass_info.current_hw_subpass;
@@ -12476,8 +12498,6 @@ PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cm
    if (result != VK_SUCCESS)
       return result;
 
-   cmd_buffer->state.current_sub_cmd->gfx.dr_info = prev_sub_cmd->gfx.dr_info;
-   prev_sub_cmd->gfx.dr_info = NULL;
    assert(cmd_buffer->state.current_sub_cmd->gfx.dr_info ==
           cmd_buffer->state.render_pass_info.dr_info);
 
