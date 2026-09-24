@@ -1609,8 +1609,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                : ~0;
 
          /* A render target array's layers share one PBE state. */
-         if (PVR_HAS_FEATURE(dev_info, gs_rta_support) && rstate->layers > 1 &&
-             !surface->need_resolve) {
+         if (PVR_HAS_FEATURE(dev_info, gs_rta_support) && rstate->layers > 1) {
             const struct pvr_image_plane *plane =
                pvr_single_plane_const(pvr_image_view_get_image(iview));
 
