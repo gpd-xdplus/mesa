@@ -54,6 +54,16 @@ struct pvr_rt_dataset {
 
    uint8_t rt_data_idx;
 
+   /* Pool state, under device->rt_pool_mtx. pool_refs counts the dynamic
+    * renders holding it; 0 means idle or exclusive.
+    */
+   uint32_t pool_refs;
+   uint32_t pool_view;
+   uint64_t pool_stamp;
+   bool in_pool;
+   /* Holds a scene a failed submit left open: never handed out again. */
+   bool poisoned;
+
    struct {
       pvr_dev_addr_t mta_dev_addr;
       pvr_dev_addr_t mlist_dev_addr;
@@ -75,7 +85,17 @@ struct pvr_rt_dataset *pvr_rt_dataset_pool_get(struct pvr_device *device,
                                                uint32_t height,
                                                uint32_t samples,
                                                uint32_t layers);
+struct pvr_rt_dataset *pvr_rt_dataset_pool_share(struct pvr_device *device,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 uint32_t samples,
+                                                 uint32_t layers,
+                                                 uint32_t view,
+                                                 bool force);
+void pvr_rt_dataset_pool_add(struct pvr_rt_dataset *rt_dataset, uint32_t view);
 void pvr_rt_dataset_pool_put(struct pvr_rt_dataset *rt_dataset);
+void pvr_rt_dataset_pool_poison(struct pvr_rt_dataset *rt_dataset);
+uint32_t pvr_rt_dataset_pool_trim(struct pvr_device *device);
 void pvr_rt_dataset_pool_finish(struct pvr_device *device);
 
 static inline void
