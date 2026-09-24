@@ -766,6 +766,10 @@ static VkResult pvr_setup_texture_state_words(
          fui(image_view->vk.base_array_layer);
    }
 
+   /* A layered load steps by this size; a 3D image's is the whole volume. */
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D)
+      descriptor->image.meta[PCO_IMAGE_META_LAYER_SIZE] = 0;
+
    pvr_csb_pack (&descriptor->sampler.words[0],
                  TEXSTATE_SAMPLER_WORD0,
                  sampler) {
@@ -1608,10 +1612,13 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                ? mrt_resource->mem.tile_buffer
                : ~0;
 
-         /* A render target array's layers share one PBE state. */
-         if (PVR_HAS_FEATURE(dev_info, gs_rta_support) && rstate->layers > 1) {
-            const struct pvr_image_plane *plane =
-               pvr_single_plane_const(pvr_image_view_get_image(iview));
+         /* A render target array's layers share one PBE state. A 3D image's
+          * slices are twiddled together, so no stride can reach one.
+          */
+         const struct pvr_image *image = pvr_image_view_get_image(iview);
+         if (PVR_HAS_FEATURE(dev_info, gs_rta_support) && rstate->layers > 1 &&
+             image->vk.image_type != VK_IMAGE_TYPE_3D) {
+            const struct pvr_image_plane *plane = pvr_single_plane_const(image);
 
             emit_state->layer_stride_dw[emit_state->emit_count] =
                plane->layer_size / sizeof(uint32_t);
