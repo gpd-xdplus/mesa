@@ -36,6 +36,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_limits.h"
 #include "pvr_formats.h"
+#include "pvr_debug.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "vk_android.h"
@@ -230,12 +231,23 @@ void pvr_get_hw_clear_color(
 #undef f32_to_snorm16
 #undef f32_to_f16
 
+/* ASTC is opt-in until its twiddled block layout is proven. */
+static inline bool pvr_format_exposed(const struct pvr_physical_device *pdevice,
+                                      enum pipe_format format)
+{
+   if (util_format_description(format)->layout != UTIL_FORMAT_LAYOUT_ASTC)
+      return true;
+
+   return PVR_HAS_FEATURE(&pdevice->dev_info, astc) && PVR_IS_DEBUG_SET(ASTC);
+}
+
 static inline const struct pvr_format *
 pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
 {
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
    if (format < pdevice->formats.count &&
-       pdevice->formats.formats[format].bind != 0) {
+       pdevice->formats.formats[format].bind != 0 &&
+       pvr_format_exposed(pdevice, format)) {
       return &pdevice->formats.formats[format];
    }
 
