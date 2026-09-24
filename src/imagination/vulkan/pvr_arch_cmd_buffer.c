@@ -1659,7 +1659,8 @@ pvr_is_render_area_tile_aligned(const struct pvr_cmd_buffer *cmd_buffer,
 static VkResult pvr_render_targets_dataset_init(
    struct pvr_device *device,
    struct pvr_render_state *rstate,
-   const struct pvr_renderpass_hwsetup_render *hw_render);
+   const struct pvr_renderpass_hwsetup_render *hw_render,
+   bool share);
 
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
@@ -1837,8 +1838,12 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
 
    if (cmd_buffer->state.current_sub_cmd->is_dynamic_render &&
        !cmd_buffer->state.current_sub_cmd->is_resume) {
+      /* Shared datasets need every submit of theirs on one queue. */
       result =
-         pvr_render_targets_dataset_init(cmd_buffer->device, rstate, hw_render);
+         pvr_render_targets_dataset_init(cmd_buffer->device,
+                                         rstate,
+                                         hw_render,
+                                         cmd_buffer->device->queue_count == 1);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd_buffer->vk, result);
          return result;
@@ -3512,40 +3517,81 @@ static inline VkResult pvr_render_targets_datasets_create(
    struct pvr_device *device,
    struct pvr_render_state *rstate,
    const struct pvr_renderpass_hwsetup_render *hw_render,
-   struct pvr_render_target *render_target)
+   struct pvr_render_target *render_target,
+   bool share)
 {
    const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;
    const uint32_t layers =
       PVR_HAS_FEATURE(dev_info, gs_rta_support) ? rstate->layers : 1;
+   const uint32_t samples = hw_render->sample_count;
+   uint32_t acquired = 0;
 
    pthread_mutex_lock(&render_target->mutex);
 
    u_foreach_bit (view_idx, hw_render->view_mask) {
       struct pvr_rt_dataset *rt_dataset;
-      VkResult result;
+      VkResult result = VK_SUCCESS;
 
       if (render_target->valid_mask & BITFIELD_BIT(view_idx))
          continue;
 
-      rt_dataset = pvr_rt_dataset_pool_get(device,
-                                           rstate->width,
-                                           rstate->height,
-                                           hw_render->sample_count,
-                                           layers);
-      result = rt_dataset ? VK_SUCCESS
-                          : pvr_arch_render_target_dataset_create(
-                               device,
-                               rstate->width,
-                               rstate->height,
-                               hw_render->sample_count,
-                               layers,
-                               &rt_dataset);
+      rt_dataset = share ? pvr_rt_dataset_pool_share(device,
+                                                     rstate->width,
+                                                     rstate->height,
+                                                     samples,
+                                                     layers,
+                                                     view_idx,
+                                                     false)
+                         : pvr_rt_dataset_pool_get(device,
+                                                   rstate->width,
+                                                   rstate->height,
+                                                   samples,
+                                                   layers);
+      if (!rt_dataset) {
+         result = pvr_arch_render_target_dataset_create(device,
+                                                        rstate->width,
+                                                        rstate->height,
+                                                        samples,
+                                                        layers,
+                                                        &rt_dataset);
+         /* Idle pooled datasets hold firmware heap a create may need. */
+         if (result != VK_SUCCESS && pvr_rt_dataset_pool_trim(device)) {
+            result = pvr_arch_render_target_dataset_create(device,
+                                                           rstate->width,
+                                                           rstate->height,
+                                                           samples,
+                                                           layers,
+                                                           &rt_dataset);
+         }
+
+         if (result == VK_SUCCESS && share) {
+            pvr_rt_dataset_pool_add(rt_dataset, view_idx);
+         } else if (result != VK_SUCCESS && share) {
+            /* Out of datasets: share a busy one rather than fail. */
+            rt_dataset = pvr_rt_dataset_pool_share(device,
+                                                   rstate->width,
+                                                   rstate->height,
+                                                   samples,
+                                                   layers,
+                                                   view_idx,
+                                                   true);
+            if (rt_dataset)
+               result = VK_SUCCESS;
+         }
+      }
+
       if (result != VK_SUCCESS) {
-         pvr_render_targets_datasets_destroy(render_target);
+         /* Only this call's views: older ones may be in use elsewhere. */
+         u_foreach_bit (idx, acquired) {
+            pvr_rt_dataset_pool_put(render_target->rt_dataset[idx]);
+            render_target->rt_dataset[idx] = NULL;
+         }
+         render_target->valid_mask &= ~acquired;
          pthread_mutex_unlock(&render_target->mutex);
          return result;
       }
 
+      acquired |= BITFIELD_BIT(view_idx);
       render_target->valid_mask |= BITFIELD_BIT(view_idx);
       render_target->rt_dataset[view_idx] = rt_dataset;
    }
@@ -3558,7 +3604,8 @@ static inline VkResult pvr_render_targets_datasets_create(
 static VkResult pvr_render_targets_dataset_init(
    struct pvr_device *device,
    struct pvr_render_state *rstate,
-   const struct pvr_renderpass_hwsetup_render *hw_render)
+   const struct pvr_renderpass_hwsetup_render *hw_render,
+   bool share)
 {
    struct pvr_render_target *render_target =
       pvr_get_render_target(hw_render, rstate);
@@ -3566,7 +3613,8 @@ static VkResult pvr_render_targets_dataset_init(
    return pvr_render_targets_datasets_create(device,
                                              rstate,
                                              hw_render,
-                                             render_target);
+                                             render_target,
+                                             share);
 }
 
 static VkResult
@@ -3581,7 +3629,8 @@ pvr_render_targets_init_for_render(struct pvr_device *device,
 
       result = pvr_render_targets_dataset_init(device,
                                                framebuffer->rstate,
-                                               hw_render);
+                                               hw_render,
+                                               false);
       if (result != VK_SUCCESS)
          return result;
    }
