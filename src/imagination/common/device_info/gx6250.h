@@ -39,7 +39,10 @@ static const struct pvr_device_features pvr_device_features_4_V_2_51 = {
    .has_compute = true,
    .has_compute_morton_capable = true,
    .has_compute_overlap = true,
-   .has_eight_output_registers = true,
+   /* Measured: a second 128-bit render target reads back the first one's
+    * data when pixel outputs 4-7 are used.
+    */
+   .has_eight_output_registers = false,
    .has_fbcdc_algorithm = true,
    .has_gs_rta_support = true,
    .has_isp_max_tiles_in_flight = true,
