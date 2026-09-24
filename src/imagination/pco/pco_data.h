@@ -122,6 +122,8 @@ typedef struct _pco_fs_data {
       bool sample_shading;
       bool sample_locations;
       bool alpha_to_coverage;
+      bool partial_sample_mask; /** The API sample mask may drop samples. */
+      bool multisampled; /** The pipeline may rasterize more than one sample. */
       bool olchk_skip;
    } uses;
 
