@@ -1282,6 +1282,21 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             params.coords = nir_pad_vector(&b, params.coords, 3);
             nir_def *z_slice = nir_channel(&b, tex_meta, PCO_IMAGE_META_Z_SLICE);
             params.coords = nir_vector_insert_imm(&b, params.coords, z_slice, 2);
+         } else if (load_op->clears_loads_state.rt_layered_mask &
+                    BITFIELD_BIT(rt_idx)) {
+            /* One PBE state serves every layer; so does this texture state. */
+            nir_def *base = usclib_tex_state_address(&b, tex_state);
+            nir_def *offset =
+               nir_imul(&b,
+                        nir_load_layer_id(&b),
+                        nir_channel(&b, tex_meta, PCO_IMAGE_META_LAYER_SIZE));
+            nir_def *addr = nir_uadd64_32(&b,
+                                          nir_channel(&b, base, 0),
+                                          nir_channel(&b, base, 1),
+                                          offset);
+            params.addr_lo = nir_channel(&b, addr, 0);
+            params.addr_hi = nir_channel(&b, addr, 1);
+            data.common.uses.usclib = true;
          }
 
          nir_intrinsic_instr *smp = pco_emit_nir_smp(&b, &params);
