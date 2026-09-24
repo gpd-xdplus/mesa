@@ -306,6 +306,7 @@ struct pvr_load_op_key {
    uint16_t rt_clear_mask;
    uint16_t rt_load_mask;
    uint16_t rt_2d_view_3d_mask;
+   uint16_t rt_layered_mask;
    uint16_t unresolved_msaa_mask;
    int32_t depth_clear_to_reg;
    uint32_t num_render_targets;
@@ -351,6 +352,7 @@ static bool pvr_load_op_key_init(const struct pvr_load_op *load_op,
    key->rt_clear_mask = load_op->clears_loads_state.rt_clear_mask;
    key->rt_load_mask = load_op->clears_loads_state.rt_load_mask;
    key->rt_2d_view_3d_mask = load_op->clears_loads_state.rt_2d_view_3d_mask;
+   key->rt_layered_mask = load_op->clears_loads_state.rt_layered_mask;
    key->unresolved_msaa_mask =
       load_op->clears_loads_state.unresolved_msaa_mask;
    key->depth_clear_to_reg = load_op->clears_loads_state.depth_clear_to_reg;
@@ -492,6 +494,10 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
              VK_IMAGE_VIEW_TYPE_2D &&
           image->vk.image_type == VK_IMAGE_TYPE_3D) {
          load_op->clears_loads_state.rt_2d_view_3d_mask |= BITFIELD_BIT(i);
+      } else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, gs_rta_support) &&
+                 rp_info->rstate && rp_info->rstate->layers > 1 &&
+                 rp_info->attachments[color_init->index]->vk.layer_count > 1) {
+         load_op->clears_loads_state.rt_layered_mask |= BITFIELD_BIT(i);
       }
 
       if (dr_info->hw_render.view_mask == 1 &&
