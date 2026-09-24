@@ -667,6 +667,65 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+/* Replaces *slot with a sync signalled once every non-NULL entry of syncs[]
+ * is; *slot may itself be one of them.
+ */
+static VkResult pvr_queue_merge_syncs(struct pvr_device *device,
+                                      struct vk_sync *const *syncs,
+                                      uint32_t sync_count,
+                                      struct vk_sync **slot)
+{
+   struct vk_sync_wait waits[3];
+   struct vk_sync_signal signal;
+   struct vk_sync *merged;
+   uint32_t wait_count = 0;
+   VkResult result;
+
+   assert(sync_count <= ARRAY_SIZE(waits));
+
+   for (uint32_t i = 0; i < sync_count; i++) {
+      if (!syncs[i])
+         continue;
+
+      waits[wait_count++] = (struct vk_sync_wait){
+         .sync = syncs[i],
+         .stage_mask = ~(VkPipelineStageFlags2)0,
+         .wait_value = 0,
+      };
+   }
+
+   if (!wait_count)
+      return VK_SUCCESS;
+
+   result = vk_sync_create(&device->vk,
+                           &device->pdevice->ws->syncobj_type,
+                           0U,
+                           0UL,
+                           &merged);
+   if (result != VK_SUCCESS)
+      return result;
+
+   signal = (struct vk_sync_signal){
+      .sync = merged,
+      .stage_mask = ~(VkPipelineStageFlags2)0,
+      .signal_value = 0,
+   };
+
+   result =
+      device->ws->ops->null_job_submit(device->ws, waits, wait_count, &signal);
+   if (result != VK_SUCCESS) {
+      vk_sync_destroy(&device->vk, merged);
+      return result;
+   }
+
+   if (*slot)
+      vk_sync_destroy(&device->vk, *slot);
+
+   *slot = merged;
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
                                    struct pvr_queue *queue,
@@ -956,12 +1015,18 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          const bool serialize_with_frag = sub_cmd->transfer.serialize_with_frag;
 
          if (serialize_with_frag) {
-            struct pvr_sub_cmd_event_barrier barrier = {
-               .wait_for_stage_mask = PVR_PIPELINE_STAGE_FRAG_BIT,
-               .wait_at_stage_mask = PVR_PIPELINE_STAGE_TRANSFER_BIT,
+            /* Render work: after the last render and what the next waits on. */
+            struct vk_sync *const pre[] = {
+               queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG],
+               queue->next_job_wait_sync[PVR_JOB_TYPE_FRAG],
+               queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER],
             };
 
-            result = pvr_process_event_cmd_barrier(device, queue, &barrier);
+            result = pvr_queue_merge_syncs(
+               device,
+               pre,
+               ARRAY_SIZE(pre),
+               &queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER]);
             if (result != VK_SUCCESS)
                break;
          }
@@ -978,6 +1043,20 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                break;
 
             result = pvr_process_event_cmd_barrier(device, queue, &barrier);
+            if (result != VK_SUCCESS)
+               break;
+
+            /* Fragment-stage waits must cover this transfer too. */
+            struct vk_sync *const post[] = {
+               queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG],
+               queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER],
+            };
+
+            result = pvr_queue_merge_syncs(
+               device,
+               post,
+               ARRAY_SIZE(post),
+               &queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG]);
          }
 
          break;
