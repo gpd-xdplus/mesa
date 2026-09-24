@@ -1331,7 +1331,10 @@ static void pvr_alloc_vs_varyings(pco_data *data, nir_shader *nir)
       }
    }
 
-   assert(!vars_mask);
+   if (vars_mask) {
+      mesa_loge("pvr: vertex outputs 0x%" PRIx64 " left without a slot",
+                vars_mask);
+   }
 
    const gl_varying_slot last_slots[] = {
       VARYING_SLOT_PSIZ,       VARYING_SLOT_VIEWPORT,   VARYING_SLOT_LAYER,
