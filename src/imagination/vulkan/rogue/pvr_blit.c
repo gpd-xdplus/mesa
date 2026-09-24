@@ -1260,13 +1260,19 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
       UNREACHABLE("");
    }
 
+   const enum pipe_format pformat = vk_format_to_pipe_format(
+      vk_format_get_plane_aspect_format(image->vk.format, aspect_mask));
+   const uint32_t block_height = util_format_get_blockheight(pformat);
    const uint32_t row_length = region->bufferRowLength
                                   ? region->bufferRowLength
                                   : region->imageExtent.width;
    const uint32_t height = region->imageExtent.height;
+   /* The PBE line stride and row count are in blocks. */
+   const uint32_t row_blocks =
+      DIV_ROUND_UP(row_length, util_format_get_blockwidth(pformat));
+   const uint32_t height_blocks = DIV_ROUND_UP(height, block_height);
 
-   if (!(row_length & 1U) || height == 1U || !(height & 1U) ||
-       vk_format_is_compressed(image->vk.format)) {
+   if (!(row_blocks & 1U) || height_blocks == 1U || !(height_blocks & 1U)) {
       return pvr_copy_image_to_buffer_region_format(cmd_buffer,
                                                     image,
                                                     buffer_dev_addr,
@@ -1278,11 +1284,13 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
 
    /* An odd line stride is written as two half-height surfaces at double
     * stride, which needs an even row count: the last row goes on its own.
+    * Rows are block rows for compressed formats.
     */
    const uint32_t image_height =
       region->bufferImageHeight ? region->bufferImageHeight : height;
    const VkDeviceSize row_size =
-      (VkDeviceSize)row_length * vk_format_get_blocksize(dst_format);
+      (VkDeviceSize)row_blocks * vk_format_get_blocksize(dst_format);
+   const uint32_t split = (height_blocks - 1U) * block_height;
    const uint32_t layer_count =
       vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
    VkDeviceSize offset = region->bufferOffset;
@@ -1299,9 +1307,10 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
          part.bufferImageHeight = 0;
 
          for (uint32_t i = 0; i < 2; i++) {
-            part.imageOffset.y = region->imageOffset.y + (i ? height - 1 : 0);
-            part.imageExtent.height = i ? 1 : height - 1;
-            part.bufferOffset = offset + (i ? (height - 1) * row_size : 0);
+            part.imageOffset.y = region->imageOffset.y + (i ? split : 0);
+            part.imageExtent.height = i ? height - split : split;
+            part.bufferOffset =
+               offset + (i ? (VkDeviceSize)(height_blocks - 1U) * row_size : 0);
 
             VkResult result =
                pvr_copy_image_to_buffer_region_format(cmd_buffer,
@@ -1315,7 +1324,8 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
                return result;
          }
 
-         offset += image_height * row_size;
+         offset += (VkDeviceSize)DIV_ROUND_UP(image_height, block_height) *
+                   row_size;
       }
    }
 
