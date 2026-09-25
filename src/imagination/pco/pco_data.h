@@ -126,6 +126,7 @@ typedef struct _pco_fs_data {
       bool multisampled; /** The pipeline may rasterize more than one sample. */
       bool alpha_to_one; /** The pipeline enables alpha to one. */
       bool olchk_skip;
+      bool visible_output; /** Whether the shader writes colour or memory. */
    } uses;
 
    struct {
