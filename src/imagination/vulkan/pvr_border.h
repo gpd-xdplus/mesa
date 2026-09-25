@@ -31,6 +31,7 @@
 #include "util/bitset.h"
 
 #include "pvr_csb.h"
+#include "pvr_limits.h"
 #include "pvr_macros.h"
 #include "util/simple_mtx.h"
 
@@ -44,6 +45,9 @@
    (PVR_BORDER_COLOR_TABLE_NR_ENTRIES -          \
     PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES)
 
+/* One slot per texture format, then one per compressed texture format. */
+#define PVR_BORDER_COLOR_TABLE_NR_SLOTS (2 * PVR_TEX_FORMAT_COUNT)
+
 /* Forward declaration from "pvr_common.h" */
 struct pvr_sampler;
 
@@ -53,21 +57,17 @@ struct pvr_bo;
 /* Forward declaration from "pvr_device.h" */
 struct pvr_device;
 
-struct pvr_border_color_key {
-   VkFormat format;
-   VkClearColorValue color;
-   bool is_int;
-};
-
 struct pvr_border_color_table {
-   BITSET_DECLARE(unused_entries, PVR_BORDER_COLOR_TABLE_NR_ENTRIES);
-
-   /* Custom entries are shared by samplers with the same colour: the index
-    * field is only 6 bits wide.
+   /* The index field is only 6 bits wide, so custom colours share an entry
+    * while the texture-format slots they fill differ or hold the same value.
     */
    simple_mtx_t mutex;
-   struct pvr_border_color_key keys[PVR_BORDER_COLOR_TABLE_NR_ENTRIES];
-   uint32_t refs[PVR_BORDER_COLOR_TABLE_NR_ENTRIES];
+   uint16_t slot_refs[PVR_BORDER_COLOR_TABLE_NR_ENTRIES]
+                     [PVR_BORDER_COLOR_TABLE_NR_SLOTS];
+
+   /* CPU copy of the custom slots: reading the table mapping is slow. */
+   uint8_t host_values[PVR_BORDER_COLOR_TABLE_NR_ENTRIES]
+                      [PVR_BORDER_COLOR_TABLE_NR_SLOTS][16];
 
    /* Contains an array of:
     * PVR_BORDER_COLOR_TABLE_NR_ENTRIES x struct pvr_border_color_table_entry
@@ -95,17 +95,10 @@ VkResult PVR_PER_ARCH(border_color_table_get_or_create_entry)(
 
 void PVR_PER_ARCH(border_color_table_release_entry)(
    struct pvr_border_color_table *table,
-   uint32_t index);
+   const struct pvr_sampler *sampler);
 #   define pvr_arch_border_color_table_release_entry \
       PVR_PER_ARCH(border_color_table_release_entry)
 
 #endif
-
-static inline bool pvr_border_color_table_is_index_valid(
-   const struct pvr_border_color_table *const table,
-   const uint32_t index)
-{
-   return !BITSET_TEST(table->unused_entries, index);
-}
 
 #endif /* PVR_BORDER_H */
