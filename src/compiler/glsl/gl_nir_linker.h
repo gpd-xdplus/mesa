@@ -82,6 +82,8 @@ bool gl_nir_link_uniforms(const struct gl_constants *consts,
                           struct gl_shader_program *prog,
                           bool fill_parameters);
 
+void gl_nir_save_referenced_uniforms(struct gl_shader_program *prog);
+
 bool gl_nir_link_varyings(const struct pipe_screen *screen,
                           const struct gl_constants *consts,
                           const struct gl_extensions *exts,
