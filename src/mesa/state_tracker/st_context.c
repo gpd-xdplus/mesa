@@ -83,6 +83,12 @@ st_invalidate_buffers(struct st_context *st)
                  ST_NEW_FS_STATE, ST_NEW_POLY_STIPPLE, ST_NEW_VIEWPORT);
    ST_SET_STATE3(st->ctx->NewDriverState, ST_NEW_RASTERIZER,
                  ST_NEW_SCISSOR, ST_NEW_WINDOW_RECTANGLES);
+   /* STATE_FB_ROTATION follows the framebuffer; the clear path consumes
+    * _NEW_BUFFERS before program constants are revalidated. */
+   if (st->prerotate)
+      ST_SET_STATE4(st->ctx->NewDriverState, ST_NEW_VS_CONSTANTS,
+                    ST_NEW_TES_CONSTANTS, ST_NEW_GS_CONSTANTS,
+                    ST_NEW_FS_CONSTANTS);
 }
 
 
@@ -571,6 +577,7 @@ st_create_context_priv(struct gl_context *ctx, struct pipe_context *pipe,
    ctx->Const.QueryCounterBits.Timestamp =
       screen->caps.query_timestamp_bits;
 
+   st->prerotate = debug_get_bool_option("MESA_PREROTATE", false);
    st->has_etc1 = screen->is_format_supported(screen, PIPE_FORMAT_ETC1_RGB8,
                                               PIPE_TEXTURE_2D, 0, 0,
                                               PIPE_BIND_SAMPLER_VIEW);

@@ -200,10 +200,24 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers)
 
    _mesa_update_draw_buffer_bounds(ctx, ctx->DrawBuffer);
 
-   const GLfloat x0 = (GLfloat) ctx->DrawBuffer->_Xmin / fb_width * 2.0f - 1.0f;
-   const GLfloat x1 = (GLfloat) ctx->DrawBuffer->_Xmax / fb_width * 2.0f - 1.0f;
-   const GLfloat y0 = (GLfloat) ctx->DrawBuffer->_Ymin / fb_height * 2.0f - 1.0f;
-   const GLfloat y1 = (GLfloat) ctx->DrawBuffer->_Ymax / fb_height * 2.0f - 1.0f;
+   GLfloat x0 = (GLfloat) ctx->DrawBuffer->_Xmin / fb_width * 2.0f - 1.0f;
+   GLfloat x1 = (GLfloat) ctx->DrawBuffer->_Xmax / fb_width * 2.0f - 1.0f;
+   GLfloat y0 = (GLfloat) ctx->DrawBuffer->_Ymin / fb_height * 2.0f - 1.0f;
+   GLfloat y1 = (GLfloat) ctx->DrawBuffer->_Ymax / fb_height * 2.0f - 1.0f;
+
+   /* A pre-rotated window: place the quad in the rotated buffer directly. */
+   const bool rotated = _mesa_fb_rotated(fb);
+   if (rotated) {
+      int rx, ry, rw, rh;
+      _mesa_fb_rotate_rect(fb, fb->_Xmin, fb->_Ymin, fb->_Xmax - fb->_Xmin,
+                           fb->_Ymax - fb->_Ymin, &rx, &ry, &rw, &rh);
+      x0 = (GLfloat) rx / fb_height * 2.0f - 1.0f;
+      x1 = (GLfloat) (rx + rw) / fb_height * 2.0f - 1.0f;
+      /* Inverted viewport as for any window, which keeps the quad front
+       * facing (the clear's stencil state is front only). */
+      y0 = 1.0f - (GLfloat) (ry + rh) / fb_width * 2.0f;
+      y1 = 1.0f - (GLfloat) ry / fb_width * 2.0f;
+   }
    unsigned num_layers = st->state.fb_num_layers;
 
    /*
@@ -282,8 +296,11 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers)
    cso_set_rasterizer(cso, &st->clear.raster);
 
    /* viewport state: viewport matching window dims */
-   cso_set_viewport_dims(st->cso_context, fb_width, fb_height,
-                         _mesa_fb_orientation(fb) == Y_0_TOP);
+   if (rotated)
+      cso_set_viewport_dims(st->cso_context, fb_height, fb_width, true);
+   else
+      cso_set_viewport_dims(st->cso_context, fb_width, fb_height,
+                            _mesa_fb_orientation(fb) == Y_0_TOP);
 
    /* Set constant buffer */
    struct pipe_resource *releasebuf = NULL;
@@ -498,7 +515,25 @@ st_Clear(struct gl_context *ctx, GLbitfield mask)
       /* Now invert Y if needed.
        * Gallium drivers use the convention Y=0=top for surfaces.
        */
-      if (st->state.fb_orientation == Y_0_TOP) {
+      if (_mesa_fb_rotated(ctx->DrawBuffer)) {
+         if (!have_scissor_buffers)
+            goto rotated_done;
+         /* Clamp in window space, then rotate onto the rotated buffer. */
+         const struct gl_framebuffer *fb = ctx->DrawBuffer;
+         const int maxx = MIN2((int)scissor_state.maxx, (int)fb->Width);
+         const int maxy = MIN2((int)scissor_state.maxy, (int)fb->Height);
+         if ((int)scissor_state.minx >= maxx || (int)scissor_state.miny >= maxy)
+            return;
+         int rx, ry, rw, rh;
+         _mesa_fb_rotate_rect(fb, scissor_state.minx, scissor_state.miny,
+                              maxx - scissor_state.minx,
+                              maxy - scissor_state.miny, &rx, &ry, &rw, &rh);
+         scissor_state.minx = rx;
+         scissor_state.miny = ry;
+         scissor_state.maxx = rx + rw;
+         scissor_state.maxy = ry + rh;
+      rotated_done:;
+      } else if (st->state.fb_orientation == Y_0_TOP) {
          const struct gl_framebuffer *fb = ctx->DrawBuffer;
          /* use intermediate variables to avoid uint underflow */
          GLint miny, maxy;
@@ -507,7 +542,7 @@ st_Clear(struct gl_context *ctx, GLbitfield mask)
          scissor_state.miny = MAX2(miny, 0);
          scissor_state.maxy = MAX2(maxy, 0);
       }
-      if (have_scissor_buffers) {
+      if (have_scissor_buffers && !_mesa_fb_rotated(ctx->DrawBuffer)) {
          const struct gl_framebuffer *fb = ctx->DrawBuffer;
          scissor_state.maxx = MIN2(scissor_state.maxx, fb->Width);
          scissor_state.maxy = MIN2(scissor_state.maxy, fb->Height);

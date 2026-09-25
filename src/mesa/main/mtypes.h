@@ -2603,6 +2603,14 @@ struct gl_renderbuffer
 
    struct pipe_transfer *transfer; /**< only used when mapping the resource */
 
+   /** Window pre-rotation (0, 90, 270): the texture is stored transposed. */
+   uint16_t Rotation;
+   /** Mapping a rotated renderbuffer: logical-order staging copy. */
+   GLubyte *rot_staging;
+   GLubyte *rot_map;
+   GLbitfield rot_mode;
+   GLuint rot_w, rot_h;
+
    /**
     * The mapping of a resource with a byte-swapped format, and the
     * host-endian copy of it that is handed out instead.
@@ -2791,6 +2799,12 @@ struct gl_framebuffer
 
    /* GL_MESA_framebuffer_flip_y */
    bool FlipY;
+
+   /**
+    * Window framebuffer pre-rotation, clockwise: 0, 90 or 270. Attachments
+    * are allocated rotated (physical size); Width and Height stay logical.
+    */
+   uint16_t Rotation;
 
    /** Delete this framebuffer */
    void (*Delete)(struct gl_framebuffer *fb);

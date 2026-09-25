@@ -86,7 +86,21 @@ st_update_scissor( struct st_context *st )
       /* Now invert Y if needed.
        * Gallium drivers use the convention Y=0=top for surfaces.
        */
-      if (st->state.fb_orientation == Y_0_TOP) {
+      if (_mesa_fb_rotated(fb)) {
+         /* Pre-rotated window: 90 maps (x, y) to (y, x), 270 to (H-y, W-x). */
+         struct pipe_scissor_state s = scissor[i];
+         if (fb->Rotation == 270) {
+            scissor[i].minx = fb->Height - s.maxy;
+            scissor[i].maxx = fb->Height - s.miny;
+            scissor[i].miny = fb->Width - s.maxx;
+            scissor[i].maxy = fb->Width - s.minx;
+         } else {
+            scissor[i].minx = s.miny;
+            scissor[i].maxx = s.maxy;
+            scissor[i].miny = s.minx;
+            scissor[i].maxy = s.maxx;
+         }
+      } else if (st->state.fb_orientation == Y_0_TOP) {
          miny = fb->Height - scissor[i].maxy;
          maxy = fb->Height - scissor[i].miny;
          scissor[i].miny = miny;

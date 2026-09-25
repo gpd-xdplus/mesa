@@ -123,6 +123,7 @@ st_update_framebuffer_state( struct st_context *st )
    st_invalidate_readpix_cache(st);
 
    st->state.fb_orientation = _mesa_fb_orientation(fb);
+   st->state.fb_rotation = _mesa_fb_rotation(fb);
 
    /**
     * Quantize the derived default number of samples:
@@ -137,6 +138,11 @@ st_update_framebuffer_state( struct st_context *st )
 
    framebuffer.width  = _mesa_geometric_width(fb);
    framebuffer.height = _mesa_geometric_height(fb);
+   /* A rotated window framebuffer is allocated transposed. */
+   if (_mesa_fb_rotated(fb)) {
+      framebuffer.width = _mesa_geometric_height(fb);
+      framebuffer.height = _mesa_geometric_width(fb);
+   }
    framebuffer.samples = _mesa_geometric_samples(fb);
    framebuffer.layers = _mesa_geometric_layers(fb);
    framebuffer.resolve = fb->resolve;

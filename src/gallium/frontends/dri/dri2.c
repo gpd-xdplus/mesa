@@ -90,6 +90,20 @@ dri_invalidate_drawable(struct dri_drawable *drawable)
    p_atomic_inc(&drawable->base.stamp);
 }
 
+/**
+ * Sets the clockwise rotation (0, 90 or 270) rendering into this drawable's
+ * buffers is pre-rotated by; the buffers are then allocated rotated.
+ */
+void
+dri_set_drawable_rotation(struct dri_drawable *drawable, unsigned rotation)
+{
+   if (drawable->base.rotation == rotation)
+      return;
+
+   drawable->base.rotation = rotation;
+   dri_invalidate_drawable(drawable);
+}
+
 bool
 dri_image_drawable_get_buffers(struct dri_drawable *drawable,
                                struct __DRIimageList *images,
@@ -1666,6 +1680,11 @@ void
 dri_set_damage_region(struct dri_drawable *drawable, unsigned int nrects, int *rects)
 {
    struct pipe_box *boxes = NULL;
+
+   /* Damage is given in unrotated coordinates: fall back to the whole
+    * buffer on a pre-rotated drawable. */
+   if (drawable->base.rotation)
+      nrects = 0;
 
    if (nrects) {
       boxes = CALLOC(nrects, sizeof(*boxes));

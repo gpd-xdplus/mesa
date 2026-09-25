@@ -54,6 +54,7 @@
 #include "main/teximage.h"
 #include "main/texobj.h"
 #include "main/texstore.h"
+#include "main/readpix.h"
 
 #include "state_tracker/st_debug.h"
 #include "state_tracker/st_context.h"
@@ -3041,6 +3042,21 @@ st_CopyTexSubImage(struct gl_context *ctx, GLuint dims,
 
    st_flush_bitmap_cache(st);
    st_invalidate_readpix_cache(st);
+
+   /* A pre-rotated window: read through the transposing map, then upload. */
+   if (rb && rb->Rotation) {
+      GLfloat *buf = malloc((size_t)width * height * 4 * sizeof(GLfloat));
+      if (!buf) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyTexSubImage()");
+         return;
+      }
+      _mesa_readpixels(ctx, srcX, srcY, width, height, GL_RGBA, GL_FLOAT,
+                       &ctx->DefaultPacking, buf);
+      st_TexSubImage(ctx, 2, texImage, destX, destY, slice, width, height, 1,
+                     GL_RGBA, GL_FLOAT, buf, &ctx->DefaultPacking);
+      free(buf);
+      return;
+   }
 
    assert(!_mesa_is_format_etc2(texImage->TexFormat) &&
           !_mesa_is_format_astc_2d(texImage->TexFormat) &&

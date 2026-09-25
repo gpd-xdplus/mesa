@@ -108,4 +108,17 @@ ANativeWindow_setSharedBufferMode(ANativeWindow *window,
 {
    return 0;
 }
+
+int
+ANativeWindow_setBuffersDimensions(ANativeWindow *window, uint32_t w,
+                                   uint32_t h)
+{
+   return 0;
+}
+
+int32_t
+ANativeWindow_setBuffersTransform(ANativeWindow *window, int32_t transform)
+{
+   return 0;
+}
 }

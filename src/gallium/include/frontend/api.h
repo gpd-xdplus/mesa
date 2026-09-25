@@ -246,6 +246,13 @@ struct pipe_frontend_drawable
    int32_t stamp;
 
    /**
+    * Clockwise rotation (0, 90 or 270) applied to rendering into the window
+    * buffers, which are allocated at the rotated size, so the compositor
+    * need not rotate them. Changes are signalled through the stamp.
+    */
+   unsigned rotation;
+
+   /**
     * Identifier that uniquely identifies the framebuffer interface object.
     */
    uint32_t ID;

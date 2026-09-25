@@ -733,10 +733,28 @@ fetch_state(struct gl_context *ctx, const gl_state_index16 state[],
       value[3] = 0.0F;
       return;
 
+   case STATE_FB_ROTATION:
+      /* Pre-rotated window: xy' = (a*x + b*y + tx, b*x + a*y + ty) maps
+       * rendering to the rotated buffer and back for gl_FragCoord. */
+      if (ctx->DrawBuffer->Rotation == 90 || ctx->DrawBuffer->Rotation == 270) {
+         const bool r270 = ctx->DrawBuffer->Rotation == 270;
+         value[0] = 0.0F;
+         value[1] = r270 ? -1.0F : 1.0F;
+         value[2] = r270 ? (GLfloat)ctx->DrawBuffer->Width : 0.0F;
+         value[3] = r270 ? (GLfloat)ctx->DrawBuffer->Height : 0.0F;
+      } else {
+         value[0] = 1.0F;
+         value[1] = 0.0F;
+         value[2] = 0.0F;
+         value[3] = 0.0F;
+      }
+      return;
+
    case STATE_FB_WPOS_Y_TRANSFORM:
       /* A driver may negate this conditional by using ZW swizzle
-       * instead of XY (based on e.g. some other state). */
-      if (!ctx->DrawBuffer->FlipY) {
+       * instead of XY (based on e.g. some other state).
+       * A rotated window is handled by STATE_FB_ROTATION instead. */
+      if (!ctx->DrawBuffer->FlipY || ctx->DrawBuffer->Rotation) {
          /* Identity (XY) followed by flipping Y upside down (ZW). */
          value[0] = 1.0F;
          value[1] = 0.0F;
@@ -892,6 +910,7 @@ _mesa_program_state_flags(const gl_state_index16 state[STATE_LENGTH])
    case STATE_NUM_SAMPLES:
    case STATE_FB_SIZE:
    case STATE_FB_WPOS_Y_TRANSFORM:
+   case STATE_FB_ROTATION:
       return _NEW_BUFFERS;
 
    case STATE_FB_PNTC_Y_TRANSFORM:
@@ -1204,6 +1223,9 @@ append_token(char *dst, gl_state_index k)
    case STATE_FB_PNTC_Y_TRANSFORM:
       append(dst, "PntcYTransform");
       break;
+   case STATE_FB_ROTATION:
+      append(dst, "FbRotation");
+      break;
    case STATE_ADVANCED_BLENDING_MODE:
       append(dst, "AdvancedBlendingMode");
       break;
@@ -1359,6 +1381,7 @@ _mesa_program_state_string(const gl_state_index16 state[STATE_LENGTH])
    case STATE_FB_SIZE:
    case STATE_FB_WPOS_Y_TRANSFORM:
    case STATE_FB_PNTC_Y_TRANSFORM:
+   case STATE_FB_ROTATION:
    case STATE_TCS_PATCH_VERTICES_IN:
    case STATE_TES_PATCH_VERTICES_IN:
    case STATE_ADVANCED_BLENDING_MODE:

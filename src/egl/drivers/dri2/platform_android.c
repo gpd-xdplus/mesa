@@ -468,6 +468,51 @@ droid_swap_interval(struct _egl_display *disp, struct _egl_surface *surf, EGLint
    return EGL_TRUE;
 }
 
+/* Pre-rotates rendering by the consumer's transform hint, so the composer
+ * can scan the buffer out unrotated (MESA_PREROTATE; 90 and 270 only).
+ */
+static void
+droid_update_rotation(struct dri2_egl_surface *dri2_surf)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("MESA_PREROTATE", false);
+   if (!enabled)
+      return;
+
+   int hint = 0;
+   if (ANativeWindow_query(dri2_surf->window,
+                           ANATIVEWINDOW_QUERY_TRANSFORM_HINT,
+                           &hint))
+      hint = 0;
+
+   const unsigned rotation = hint == HAL_TRANSFORM_ROT_90    ? 90
+                             : hint == HAL_TRANSFORM_ROT_270 ? 270
+                                                             : 0;
+   if (rotation == dri2_surf->rotation)
+      return;
+
+   if (rotation) {
+      /* The default size reads back the user dimensions once set. */
+      int w = 0, h = 0;
+      ANativeWindow_setBuffersDimensions(dri2_surf->window, 0, 0);
+      ANativeWindow_query(dri2_surf->window, ANATIVEWINDOW_QUERY_DEFAULT_WIDTH,
+                          &w);
+      ANativeWindow_query(dri2_surf->window,
+                          ANATIVEWINDOW_QUERY_DEFAULT_HEIGHT, &h);
+      /* The buffer carries the inverse of the hint. */
+      ANativeWindow_setBuffersDimensions(dri2_surf->window, h, w);
+      ANativeWindow_setBuffersTransform(dri2_surf->window,
+                                        hint ^ HAL_TRANSFORM_ROT_180);
+   } else {
+      ANativeWindow_setBuffersDimensions(dri2_surf->window, 0, 0);
+      ANativeWindow_setBuffersTransform(dri2_surf->window, 0);
+   }
+
+   dri2_surf->rotation = rotation;
+   dri_set_drawable_rotation(dri2_surf->dri_drawable, rotation);
+}
+
 static int
 update_buffers(struct dri2_egl_surface *dri2_surf)
 {
@@ -477,6 +522,9 @@ update_buffers(struct dri2_egl_surface *dri2_surf)
    if (dri2_surf->base.Type != EGL_WINDOW_BIT)
       return 0;
 
+   if (!dri2_surf->buffer)
+      droid_update_rotation(dri2_surf);
+
    /* try to dequeue the next back buffer */
    if (!dri2_surf->buffer && !droid_window_dequeue_buffer(dri2_surf)) {
       _eglLog(_EGL_WARNING, "Could not dequeue buffer from native window");
@@ -484,11 +532,14 @@ update_buffers(struct dri2_egl_surface *dri2_surf)
       return -1;
    }
 
-   /* free outdated buffers and update the surface size */
-   if (dri2_surf->base.Width != dri2_surf->buffer->width ||
-       dri2_surf->base.Height != dri2_surf->buffer->height) {
-      dri2_surf->base.Width = dri2_surf->buffer->width;
-      dri2_surf->base.Height = dri2_surf->buffer->height;
+   /* free outdated buffers and update the surface size; a rotated buffer
+    * is transposed, the surface keeps its logical size */
+   const bool rotated = dri2_surf->rotation == 90 || dri2_surf->rotation == 270;
+   const int width = rotated ? dri2_surf->buffer->height : dri2_surf->buffer->width;
+   const int height = rotated ? dri2_surf->buffer->width : dri2_surf->buffer->height;
+   if (dri2_surf->base.Width != width || dri2_surf->base.Height != height) {
+      dri2_surf->base.Width = width;
+      dri2_surf->base.Height = height;
    }
 
    return 0;
@@ -724,6 +775,11 @@ droid_query_surface(struct _egl_display *disp, struct _egl_surface *surf, EGLint
    switch (attribute) {
    case EGL_WIDTH:
       if (dri2_surf->base.Type == EGL_WINDOW_BIT && dri2_surf->window) {
+         /* A pre-rotated window's buffers are transposed; report its size. */
+         if (dri2_surf->rotation) {
+            *value = dri2_surf->base.Width;
+            return EGL_TRUE;
+         }
          ANativeWindow_query(dri2_surf->window,
                              ANATIVEWINDOW_QUERY_DEFAULT_WIDTH, value);
          return EGL_TRUE;
@@ -731,6 +787,10 @@ droid_query_surface(struct _egl_display *disp, struct _egl_surface *surf, EGLint
       break;
    case EGL_HEIGHT:
       if (dri2_surf->base.Type == EGL_WINDOW_BIT && dri2_surf->window) {
+         if (dri2_surf->rotation) {
+            *value = dri2_surf->base.Height;
+            return EGL_TRUE;
+         }
          ANativeWindow_query(dri2_surf->window,
                              ANATIVEWINDOW_QUERY_DEFAULT_HEIGHT, value);
          return EGL_TRUE;

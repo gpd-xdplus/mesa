@@ -339,6 +339,7 @@ files_libmesa = files(
   'state_tracker/st_nir_lower_fog.c',
   'state_tracker/st_nir_lower_point_size_mov.c',
   'state_tracker/st_nir_lower_position_invariant.c',
+  'state_tracker/st_nir_lower_prerotate.c',
   'state_tracker/st_nir_lower_tex_src_plane.c',
   'state_tracker/st_pbo.c',
   'state_tracker/st_pbo_compute.c',

@@ -61,8 +61,22 @@ st_update_viewport( struct st_context *st )
       _mesa_get_viewport_xform(ctx, i, scale, translate);
 
       /* _NEW_BUFFERS */
-      /* Drawing to a window where the coordinate system is upside down. */
-      if (st->state.fb_orientation == Y_0_TOP) {
+      /* A pre-rotated window: the last vertex stage swaps x and y (negated
+       * for 270), so each axis takes the other's transform; 90 maps GL
+       * window (x, y) to (y, x), 270 to (H - y, W - x).
+       */
+      if (st->state.fb_rotation == 90 || st->state.fb_rotation == 270) {
+         const float sx = scale[0], tx = translate[0];
+         scale[0] = scale[1];
+         translate[0] = translate[1];
+         scale[1] = sx;
+         translate[1] = tx;
+         if (st->state.fb_rotation == 270) {
+            translate[0] = st->state.fb_width - translate[0];
+            translate[1] = st->state.fb_height - translate[1];
+         }
+      } else if (st->state.fb_orientation == Y_0_TOP) {
+         /* Drawing to a window where the coordinate system is upside down. */
          scale[1] *= -1;
          translate[1] = st->state.fb_height - translate[1];
       }
