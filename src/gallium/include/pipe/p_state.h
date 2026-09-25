@@ -952,6 +952,10 @@ struct pipe_blit_info
    bool render_condition_enable; /**< whether the blit should honor the
                                  current render condition */
    bool alpha_blend; /* dst.rgb = src.rgb * src.a + dst.rgb * (1 - src.a) */
+
+   /* dst x follows src y and dst y follows src x (dst.box.width spans
+    * src.box.height): a blit into or out of a pre-rotated window. */
+   bool transpose;
 };
 
 /**

@@ -403,6 +403,102 @@ blit_info_from_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *srcR
    }
 }
 
+/**
+ * Maps a point in GL window coordinates of a framebuffer to its render target
+ * (Y = 0 at the top for window systems), following window pre-rotation.
+ */
+static void
+blit_map_point(const struct gl_framebuffer *fb, int x, int y, int *px, int *py)
+{
+   if (fb->Rotation == 270) {
+      *px = (int)fb->Height - y;
+      *py = (int)fb->Width - x;
+   } else if (fb->Rotation == 90) {
+      *px = y;
+      *py = x;
+   } else if (_mesa_fb_orientation(fb) == Y_0_TOP) {
+      *px = x;
+      *py = (int)fb->Height - y;
+   } else {
+      *px = x;
+      *py = y;
+   }
+}
+
+/**
+ * Blit boxes when either framebuffer is a pre-rotated window. A rotated side
+ * swaps the GL axes on its render target, so the blit transposes when only
+ * one side is rotated.
+ */
+static void
+blit_boxes_rotated(const struct gl_framebuffer *readFB,
+                   const struct gl_framebuffer *drawFB,
+                   int srcX0, int srcY0, int srcX1, int srcY1,
+                   int dstX0, int dstY0, int dstX1, int dstY1,
+                   int clipX0, int clipY0, int clipX1, int clipY1,
+                   struct pipe_blit_info *blit)
+{
+   int s0x, s0y, s1x, s1y, d0x, d0y, d1x, d1y;
+
+   blit_map_point(readFB, srcX0, srcY0, &s0x, &s0y);
+   blit_map_point(readFB, srcX1, srcY1, &s1x, &s1y);
+   blit_map_point(drawFB, dstX0, dstY0, &d0x, &d0y);
+   blit_map_point(drawFB, dstX1, dstY1, &d1x, &d1y);
+
+   blit->transpose = _mesa_fb_rotated(readFB) != _mesa_fb_rotated(drawFB);
+
+   /* The src coordinates each dst axis walks along. */
+   const int ax0 = blit->transpose ? s0y : s0x, ax1 = blit->transpose ? s1y : s1x;
+   const int ay0 = blit->transpose ? s0x : s0y, ay1 = blit->transpose ? s1x : s1y;
+   int sx, sw, sy, sh;
+
+   /* Destination dimensions have to be positive. */
+   if (d0x < d1x) {
+      blit->dst.box.x = d0x;
+      blit->dst.box.width = d1x - d0x;
+      sx = ax0;
+      sw = ax1 - ax0;
+   } else {
+      blit->dst.box.x = d1x;
+      blit->dst.box.width = d0x - d1x;
+      sx = ax1;
+      sw = ax0 - ax1;
+   }
+   if (d0y < d1y) {
+      blit->dst.box.y = d0y;
+      blit->dst.box.height = d1y - d0y;
+      sy = ay0;
+      sh = ay1 - ay0;
+   } else {
+      blit->dst.box.y = d1y;
+      blit->dst.box.height = d0y - d1y;
+      sy = ay1;
+      sh = ay0 - ay1;
+   }
+
+   if (blit->transpose) {
+      blit->src.box.y = sx;
+      blit->src.box.height = sw;
+      blit->src.box.x = sy;
+      blit->src.box.width = sh;
+   } else {
+      blit->src.box.x = sx;
+      blit->src.box.width = sw;
+      blit->src.box.y = sy;
+      blit->src.box.height = sh;
+   }
+
+   if (blit->scissor_enable) {
+      int c0x, c0y, c1x, c1y;
+      blit_map_point(drawFB, clipX0, clipY0, &c0x, &c0y);
+      blit_map_point(drawFB, clipX1, clipY1, &c1x, &c1y);
+      blit->scissor.minx = MIN2(c0x, c1x);
+      blit->scissor.miny = MIN2(c0y, c1y);
+      blit->scissor.maxx = MAX2(c0x, c1x);
+      blit->scissor.maxy = MAX2(c0y, c1y);
+   }
+}
+
 static void
 do_blit_framebuffer(struct gl_context *ctx,
                     struct gl_framebuffer *readFB,
@@ -456,71 +552,77 @@ do_blit_framebuffer(struct gl_context *ctx,
       (dstX1 != clip.dstX1) ||
       (dstY1 != clip.dstY1);
 
-   if (_mesa_fb_orientation(drawFB) == Y_0_TOP) {
-      /* invert Y for dest */
-      dstY0 = drawFB->Height - dstY0;
-      dstY1 = drawFB->Height - dstY1;
-      /* invert Y for clip */
-      clip.dstY0 = drawFB->Height - clip.dstY0;
-      clip.dstY1 = drawFB->Height - clip.dstY1;
-   }
-   if (blit.scissor_enable) {
-      blit.scissor.minx = MIN2(clip.dstX0, clip.dstX1);
-      blit.scissor.miny = MIN2(clip.dstY0, clip.dstY1);
-      blit.scissor.maxx = MAX2(clip.dstX0, clip.dstX1);
-      blit.scissor.maxy = MAX2(clip.dstY0, clip.dstY1);
-#if 0
-      debug_printf("scissor = (%i,%i)-(%i,%i)\n",
-                   blit.scissor.minx,blit.scissor.miny,
-                   blit.scissor.maxx,blit.scissor.maxy);
-#endif
-   }
-
-   if (_mesa_fb_orientation(readFB) == Y_0_TOP) {
-      /* invert Y for src */
-      srcY0 = readFB->Height - srcY0;
-      srcY1 = readFB->Height - srcY1;
-   }
-
-   if (srcY0 > srcY1 && dstY0 > dstY1) {
-      /* Both src and dst are upside down.  Swap Y to make it
-       * right-side up to increase odds of using a fast path.
-       * Recall that all Gallium raster coords have Y=0=top.
-       */
-      GLint tmp;
-      tmp = srcY0;
-      srcY0 = srcY1;
-      srcY1 = tmp;
-      tmp = dstY0;
-      dstY0 = dstY1;
-      dstY1 = tmp;
-   }
-
    blit.src.box.depth = 1;
    blit.dst.box.depth = 1;
 
-   /* Destination dimensions have to be positive: */
-   if (dstX0 < dstX1) {
-      blit.dst.box.x = dstX0;
-      blit.src.box.x = srcX0;
-      blit.dst.box.width = dstX1 - dstX0;
-      blit.src.box.width = srcX1 - srcX0;
+   if (_mesa_fb_rotated(readFB) || _mesa_fb_rotated(drawFB)) {
+      blit_boxes_rotated(readFB, drawFB, srcX0, srcY0, srcX1, srcY1,
+                         dstX0, dstY0, dstX1, dstY1, clip.dstX0, clip.dstY0,
+                         clip.dstX1, clip.dstY1, &blit);
    } else {
-      blit.dst.box.x = dstX1;
-      blit.src.box.x = srcX1;
-      blit.dst.box.width = dstX0 - dstX1;
-      blit.src.box.width = srcX0 - srcX1;
-   }
-   if (dstY0 < dstY1) {
-      blit.dst.box.y = dstY0;
-      blit.src.box.y = srcY0;
-      blit.dst.box.height = dstY1 - dstY0;
-      blit.src.box.height = srcY1 - srcY0;
-   } else {
-      blit.dst.box.y = dstY1;
-      blit.src.box.y = srcY1;
-      blit.dst.box.height = dstY0 - dstY1;
-      blit.src.box.height = srcY0 - srcY1;
+      if (_mesa_fb_orientation(drawFB) == Y_0_TOP) {
+         /* invert Y for dest */
+         dstY0 = drawFB->Height - dstY0;
+         dstY1 = drawFB->Height - dstY1;
+         /* invert Y for clip */
+         clip.dstY0 = drawFB->Height - clip.dstY0;
+         clip.dstY1 = drawFB->Height - clip.dstY1;
+      }
+      if (blit.scissor_enable) {
+         blit.scissor.minx = MIN2(clip.dstX0, clip.dstX1);
+         blit.scissor.miny = MIN2(clip.dstY0, clip.dstY1);
+         blit.scissor.maxx = MAX2(clip.dstX0, clip.dstX1);
+         blit.scissor.maxy = MAX2(clip.dstY0, clip.dstY1);
+#if 0
+         debug_printf("scissor = (%i,%i)-(%i,%i)\n",
+                      blit.scissor.minx,blit.scissor.miny,
+                      blit.scissor.maxx,blit.scissor.maxy);
+#endif
+      }
+
+      if (_mesa_fb_orientation(readFB) == Y_0_TOP) {
+         /* invert Y for src */
+         srcY0 = readFB->Height - srcY0;
+         srcY1 = readFB->Height - srcY1;
+      }
+
+      if (srcY0 > srcY1 && dstY0 > dstY1) {
+         /* Both src and dst are upside down.  Swap Y to make it
+          * right-side up to increase odds of using a fast path.
+          * Recall that all Gallium raster coords have Y=0=top.
+          */
+         GLint tmp;
+         tmp = srcY0;
+         srcY0 = srcY1;
+         srcY1 = tmp;
+         tmp = dstY0;
+         dstY0 = dstY1;
+         dstY1 = tmp;
+      }
+
+      /* Destination dimensions have to be positive: */
+      if (dstX0 < dstX1) {
+         blit.dst.box.x = dstX0;
+         blit.src.box.x = srcX0;
+         blit.dst.box.width = dstX1 - dstX0;
+         blit.src.box.width = srcX1 - srcX0;
+      } else {
+         blit.dst.box.x = dstX1;
+         blit.src.box.x = srcX1;
+         blit.dst.box.width = dstX0 - dstX1;
+         blit.src.box.width = srcX0 - srcX1;
+      }
+      if (dstY0 < dstY1) {
+         blit.dst.box.y = dstY0;
+         blit.src.box.y = srcY0;
+         blit.dst.box.height = dstY1 - dstY0;
+         blit.src.box.height = srcY1 - srcY0;
+      } else {
+         blit.dst.box.y = dstY1;
+         blit.src.box.y = srcY1;
+         blit.dst.box.height = dstY0 - dstY1;
+         blit.src.box.height = srcY0 - srcY1;
+      }
    }
 
    if (drawFB != ctx->WinSysDrawBuffer)

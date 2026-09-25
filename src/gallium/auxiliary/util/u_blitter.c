@@ -68,6 +68,8 @@ struct blitter_context_priv
 {
    struct blitter_context base;
 
+   bool transpose; /**< the current blit transposes (pipe_blit_info) */
+
    float vertices[4][2][4];   /**< {pos, color} or {pos, texcoord} */
 
    bool single_triangle_active;
@@ -1855,6 +1857,23 @@ blitter_draw_tex(struct blitter_context_priv *ctx,
       /* Cubemaps don't use draw_rectangle. */
       blitter_draw(ctx, ctx->velem_state, get_vs,
                    dst_x1, dst_y1, dst_x2, dst_y2, 0, 1);
+   } else if (ctx->transpose) {
+      /* Walking along dst x walks along src y: swap the texcoords of the
+       * (x2, y1) and (x1, y2) corners.
+       */
+      static const unsigned corner[4] = { 0, 3, 2, 1 };
+      float tc[4][2];
+
+      set_texcoords_in_vertices(&coord, &tc[0][0], 2);
+      for (unsigned i = 0; i < 4; i++) {
+         ctx->vertices[i][1][0] = tc[corner[i]][0];
+         ctx->vertices[i][1][1] = tc[corner[i]][1];
+         ctx->vertices[i][1][2] = coord.texcoord.z;
+         ctx->vertices[i][1][3] = coord.texcoord.w;
+      }
+
+      blitter_draw(ctx, ctx->velem_state, get_vs,
+                   dst_x1, dst_y1, dst_x2, dst_y2, 0, 1);
    } else {
       ctx->base.draw_rectangle(&ctx->base, ctx->velem_state, get_vs,
                                dst_x1, dst_y1, dst_x2, dst_y2,
@@ -2326,12 +2345,14 @@ util_blitter_blit(struct blitter_context *blitter,
    src_view = pipe->create_sampler_view(pipe, src, &src_templ);
 
    /* Copy. */
+   ctx->transpose = info->transpose;
    util_blitter_blit_generic(blitter, &dst_templ, &info->dst.box,
                              src_view, &info->src.box, src->width0, src->height0,
                              info->mask, info->filter,
                              info->scissor_enable ? &info->scissor : NULL,
                              info->alpha_blend, info->sample0_only,
                              info->dst_sample, fs_override);
+   ctx->transpose = false;
 
    pipe_sampler_view_reference(&src_view, NULL);
 }
