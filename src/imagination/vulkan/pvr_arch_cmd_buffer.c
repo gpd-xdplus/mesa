@@ -13004,7 +13004,7 @@ void PVR_PER_ARCH(CmdSetEvent2)(VkCommandBuffer commandBuffer,
       .type = PVR_EVENT_TYPE_SET,
       .set_reset = {
          .event = event,
-         .wait_for_stage_mask = pvr_stage_mask_dst(stage_mask),
+         .wait_for_stage_mask = pvr_stage_mask_src(stage_mask),
       },
    };
 
