@@ -353,6 +353,12 @@ OM_OFFSET_SD = op_mod_enum('offset_sd', [
 
 OM_IDF = op_mod('idf', BaseType.bool)
 
+# f16sop: packed selects, modifiers and configuration (see pco_isa.py).
+OM_SOP_SEL0 = op_mod('sop_sel0', BaseType.uint)
+OM_SOP_SEL1 = op_mod('sop_sel1', BaseType.uint)
+OM_SOP_MODS = op_mod('sop_mods', BaseType.uint)
+OM_SOP_CFG = op_mod('sop_cfg', BaseType.uint)
+
 # Ops.
 
 OM_ALU = [OM_OLCHK, OM_EXEC_CND, OM_END, OM_ATOM, OM_RPT]
@@ -386,6 +392,7 @@ O_ADD64_32 = hw_op('add64_32', OM_ALU + [OM_S], 2, 4, [], [[RM_ABS, RM_NEG], [],
 O_IMADD64 = hw_op('imadd64', OM_ALU + [OM_S], 2, 5, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_IMADD32 = hw_op('imadd32', OM_ALU + [OM_S], 1, 4, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_UNPCK = hw_op('unpck', OM_ALU + [OM_PCK_FMT, OM_ROUNDZERO, OM_SCALE], 1, 1, [], [[RM_ELEM]])
+O_SOP = hw_op('sop', OM_ALU_RPT1 + [OM_SOP_SEL0, OM_SOP_SEL1, OM_SOP_MODS, OM_SOP_CFG], 1, 6)
 
 O_TST = hw_direct_op('tst', [OM_TST_OP_MAIN, OM_PHASE2END, OM_TST_TYPE_MAIN], 2, 2, [], [[RM_ELEM], [RM_ELEM]])
 O_MOVC = hw_direct_op('movc', [OM_PHASE2END], 2, 5, [[RM_ELEM]])

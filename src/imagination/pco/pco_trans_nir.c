@@ -3092,6 +3092,28 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       instr = lower_isp_feedback(tctx, intr, src[0], src[1]);
       break;
 
+   case nir_intrinsic_sop_pco: {
+      /* Bits 12..17 of the config mark the source slots in use. */
+      unsigned cfg = nir_intrinsic_sop_cfg_pco(intr);
+      pco_ref s[6];
+      for (unsigned u = 0; u < ARRAY_SIZE(s); ++u)
+         s[u] = cfg & BITFIELD_BIT(12 + u) ? src[u] : pco_ref_null();
+
+      instr = pco_sop(&tctx->b,
+                      dest,
+                      s[0],
+                      s[1],
+                      s[2],
+                      s[3],
+                      s[4],
+                      s[5],
+                      .sop_sel0 = nir_intrinsic_sop_sel0_pco(intr),
+                      .sop_sel1 = nir_intrinsic_sop_sel1_pco(intr),
+                      .sop_mods = nir_intrinsic_sop_mods_pco(intr),
+                      .sop_cfg = cfg & BITFIELD_MASK(12));
+      break;
+   }
+
    case nir_intrinsic_alpha_to_coverage:
       assert(tctx->stage == MESA_SHADER_FRAGMENT);
       instr = pco_pck(&tctx->b,

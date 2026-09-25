@@ -127,6 +127,9 @@ F_UINT7 = field_type('uint7', BaseType.uint, 7)
 F_UINT8 = field_type('uint8', BaseType.uint, 8)
 F_UINT11 = field_type('uint11', BaseType.uint, 11)
 F_UINT16 = field_type('uint16', BaseType.uint, 16)
+F_UINT12 = field_type('uint12', BaseType.uint, 12)
+F_UINT20 = field_type('uint20', BaseType.uint, 20)
+F_UINT24 = field_type('uint24', BaseType.uint, 24)
 F_UINT32 = field_type('uint32', BaseType.uint, 32)
 
 ## [1..4] -> [0..3]
@@ -1198,6 +1201,37 @@ pieces=[
    ('tst_elem', (1, '3:2')),
    ('rsvd1_tst', (1, '1')),
    ('tst_op_3', (1, '0')),
+
+   # f16sop (ext/u8 11-byte form)
+   ('sop_e', (1, '3:0')),
+   ('sop_f', (1, '7:4')),
+   ('sop_g', (2, '3:0')),
+   ('sop_h', (2, '7:4')),
+   ('sop_om', (3, '3:0')),
+   ('sop_jsel', (3, '5:4')),
+   ('sop_ksel', (3, '7:6')),
+   ('sop_jop', (4, '2:0')),
+   ('sop_kop', (4, '5:3')),
+   ('sop_fmt', (4, '7:6')),
+   ('sop_clamp_af', (5, '5:0')),
+   ('sop_ext', (5, '6')),
+   ('sop_long', (5, '7')),
+   ('sop_a', (6, '3:0')),
+   ('sop_b', (6, '7:4')),
+   ('sop_c', (7, '3:0')),
+   ('sop_d', (7, '7:4')),
+   ('sop_neg', (8, '3:0')),
+   ('sop_s0x', (8, '5:4')),
+   ('sop_clamp_gh', (8, '7:6')),
+   ('sop_abs', (9, '7:0')),
+   ('sop_a4', (10, '0')),
+   ('sop_b4', (10, '1')),
+   ('sop_c4', (10, '2')),
+   ('sop_d4', (10, '3')),
+   ('sop_e4', (10, '4')),
+   ('sop_f4', (10, '5')),
+   ('sop_g4', (10, '6')),
+   ('sop_h4', (10, '7')),
 ],
 fields=[
    ('main_op', (F_MAIN_OP, ['main_op'])),
@@ -1301,6 +1335,18 @@ fields=[
    ('tst_elem', (F_UINT2, ['tst_elem'])),
    ('rsvd1_tst', (F_UINT1, ['rsvd1_tst'], 0)),
    ('tst_op_4bit', (F_TST_OP, ['tst_op_3', 'tst_op_2_0'])),
+
+   # f16sop: each select is 5 bits (high bit in byte 10); packed as
+   # sel0 = a | e << 5 | b << 10 | f << 15, sel1 = c | g << 5 | d << 10 | h << 15.
+   ('sop_sel0', (F_UINT20, ['sop_f4', 'sop_f', 'sop_b4', 'sop_b', 'sop_e4', 'sop_e', 'sop_a4', 'sop_a'])),
+   ('sop_sel1', (F_UINT20, ['sop_h4', 'sop_h', 'sop_d4', 'sop_d', 'sop_g4', 'sop_g', 'sop_c4', 'sop_c'])),
+   # oneminus e..h | clamp a..f << 4 | neg a..d << 10 | clamp g,h << 14 | abs << 16
+   ('sop_mods', (F_UINT24, ['sop_abs', 'sop_clamp_gh', 'sop_neg', 'sop_clamp_af', 'sop_om'])),
+   # jop | kop << 3 | fmt << 6 | jsel << 8 | ksel << 10
+   ('sop_cfg', (F_UINT12, ['sop_ksel', 'sop_jsel', 'sop_fmt', 'sop_kop', 'sop_jop'])),
+   ('sop_s0x', (F_UINT2, ['sop_s0x'], 0)),
+   ('sop_ext', (F_BOOL, ['sop_ext'])),
+   ('sop_long', (F_BOOL, ['sop_long'])),
 ])
 
 I_FADD = bit_struct(
@@ -1380,8 +1426,23 @@ field_mappings=[
    ('s0abs', 's0abs_sngl'),
 ])
 
-# F16SOP
-# TODO
+# F16SOP, extended/U8 11-byte form.
+I_F16SOP = bit_struct(
+name='f16sop',
+bit_set=I_MAIN,
+field_mappings=[
+   ('main_op', 'main_op', 'sngl'),
+   ('ext0', 'ext0', 1),
+   ('sngl_op', 'sngl_op', 'f16sop'),
+
+   ('sel0', 'sop_sel0'),
+   ('sel1', 'sop_sel1'),
+   ('mods', 'sop_mods'),
+   ('cfg', 'sop_cfg'),
+   ('s0x', 'sop_s0x'),
+   ('ext', 'sop_ext', 1),
+   ('long', 'sop_long', 1),
+])
 
 # GCMP
 I_GCMP = bit_struct(
