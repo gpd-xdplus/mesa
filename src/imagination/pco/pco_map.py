@@ -1150,6 +1150,18 @@ encode_map(O_UNPCK,
    op_ref_maps=[('0', ['ft0'], ['s0'])]
 )
 
+encode_map(O_SOP,
+   encodings=[
+      (I_F16SOP, [
+         ('sel0', OM_SOP_SEL0),
+         ('sel1', OM_SOP_SEL1),
+         ('mods', OM_SOP_MODS),
+         ('cfg', OM_SOP_CFG)
+      ])
+   ],
+   op_ref_maps=[('0', ['w0'], ['s0', 's1', 's2', 's3', 's4', 's5'])]
+)
+
 encode_map(O_TST,
    encodings=[
       (I_TST_EXT, [
@@ -2231,6 +2243,30 @@ group_map(O_UNPCK,
    srcs=[('s[0]', ('0', SRC(0)), 's0')],
    iss=[('is[4]', 'ft0')],
    dests=[('w[0]', ('0', DEST(0)), 'ft0')]
+)
+
+# F16SOP selects its operands from S0..S5 itself and writes W0: no ISS.
+group_map(O_SOP,
+   hdr=(I_IGRP_HDR_MAIN, [
+      ('oporg', 'p0'),
+      ('olchk', OM_OLCHK),
+      ('w1p', False),
+      ('w0p', True),
+      ('cc', OM_EXEC_CND),
+      ('end', OM_END),
+      ('atom', OM_ATOM),
+      ('rpt', 1)
+   ]),
+   enc_ops=[('0', O_SOP)],
+   srcs=[
+      ('s[0]', ('0', SRC(0)), 's0'),
+      ('s[1]', ('0', SRC(1)), 's1'),
+      ('s[2]', ('0', SRC(2)), 's2'),
+      ('s[3]', ('0', SRC(3)), 's3'),
+      ('s[4]', ('0', SRC(4)), 's4'),
+      ('s[5]', ('0', SRC(5)), 's5')
+   ],
+   dests=[('w[0]', ('0', DEST(0)), 'w0')]
 )
 
 group_map(O_MOVWM,

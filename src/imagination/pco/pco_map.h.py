@@ -204,6 +204,12 @@ enum pco_src_variant pco_igrp_src_variant(const pco_igrp *igrp,
 static inline
 enum pco_iss_variant pco_igrp_iss_variant(const pco_igrp *igrp)
 {
+   /* F16SOP picks its own operands; its group carries no ISS. */
+   if (igrp->hdr.alutype == PCO_ALUTYPE_MAIN &&
+       igrp->instrs[PCO_OP_PHASE_0] &&
+       igrp->instrs[PCO_OP_PHASE_0]->op == PCO_OP_SOP)
+      return PCO_ISS_NONE;
+
    if (igrp->hdr.alutype == PCO_ALUTYPE_MAIN)
       return PCO_ISS_ISS;
 

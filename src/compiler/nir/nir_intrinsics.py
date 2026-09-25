@@ -3385,6 +3385,16 @@ intrinsic("flush_tile_buffer_pco", src_comp=[1, 1], indices=[BASE, RANGE])
 
 intrinsic("dummy_load_store_pco", indices=[BASE])
 
+# sop_pco(s0, s1, s2, s3, s4, s5): one F16SOP (sum of products), the six
+# hardware source slots in order; config packed into the four indices.
+index("unsigned", "sop_sel0_pco")
+index("unsigned", "sop_sel1_pco")
+index("unsigned", "sop_mods_pco")
+index("unsigned", "sop_cfg_pco")
+intrinsic("sop_pco", src_comp=[1, 1, 1, 1, 1, 1], dest_comp=1,
+          indices=[SOP_SEL0_PCO, SOP_SEL1_PCO, SOP_MODS_PCO, SOP_CFG_PCO],
+          flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+
 index("bool", "scale")
 index("bool", "roundzero")
 intrinsic("pack_pco", src_comp=[0], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER], indices=[FORMAT], bit_sizes=[32])
