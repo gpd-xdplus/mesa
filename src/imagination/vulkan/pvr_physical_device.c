@@ -488,7 +488,7 @@ static void pvr_physical_device_get_supported_features(
       .extendedDynamicState3RasterizationSamples = true,
       .extendedDynamicState3SampleMask = false,
       .extendedDynamicState3AlphaToCoverageEnable = false,
-      .extendedDynamicState3AlphaToOneEnable = true,
+      .extendedDynamicState3AlphaToOneEnable = false,
       .extendedDynamicState3LogicOpEnable = false,
       .extendedDynamicState3ColorBlendEnable = false,
       .extendedDynamicState3ColorBlendEquation = false,

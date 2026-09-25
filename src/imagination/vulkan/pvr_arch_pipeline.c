@@ -2201,7 +2201,9 @@ pvr_preprocess_shader_data(pco_data *data,
       data->fs.uses.alpha_to_coverage = false;
       data->fs.uses.partial_sample_mask = false;
       data->fs.uses.multisampled = false;
+      data->fs.uses.alpha_to_one = false;
       if (state->ms) {
+         data->fs.uses.alpha_to_one = state->ms->alpha_to_one_enable;
          data->fs.uses.multisampled =
             BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
             state->ms->rasterization_samples > VK_SAMPLE_COUNT_1_BIT;
@@ -3300,6 +3302,7 @@ static void pvr_graphics_pipeline_key(const struct pvr_device *device,
       PVR_HASH(&ctx, state->ms->sample_shading_enable);
       PVR_HASH(&ctx, state->ms->sample_mask);
       PVR_HASH(&ctx, state->ms->rasterization_samples);
+      PVR_HASH(&ctx, state->ms->alpha_to_one_enable);
    }
 
    if (state->cb) {

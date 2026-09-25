@@ -456,6 +456,13 @@ static pco_ref fs_is_single_sampled_meta(trans_ctx *tctx)
    return is_single_sampled;
 }
 
+/* The pipeline cannot rasterize more than one sample. */
+static bool fs_known_single_sampled(const trans_ctx *tctx)
+{
+   return !tctx->shader->is_internal &&
+          !tctx->shader->data.fs.uses.multisampled;
+}
+
 /* TODO: revisit */
 static pco_ref fs_is_single_sampled(trans_ctx *tctx)
 {
@@ -547,6 +554,9 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
                             pco_ref_hwreg(PCO_SR_Y_S, PCO_REG_CLASS_SPEC) };
          pco_ref xy_p[] = { pco_ref_hwreg(PCO_SR_X_P, PCO_REG_CLASS_SPEC),
                             pco_ref_hwreg(PCO_SR_Y_P, PCO_REG_CLASS_SPEC) };
+
+         if (fs_known_single_sampled(tctx))
+            return pco_mov(&tctx->b, dest, xy_p[component]);
 
          return pco_csel(&tctx->b,
                          dest,
@@ -766,14 +776,17 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
               pco_ref_null(),
               .savmsk_mode = PCO_SAVMSK_MODE_ICM);
 
-   pco_ref cov_mask = pco_ref_new_ssa32(tctx->func);
-   pco_csel(&tctx->b,
-            cov_mask,
-            fs_is_single_sampled(tctx),
-            cov_mask_ss,
-            cov_mask_ms,
-            .tst_op_main = PCO_TST_OP_MAIN_GZERO,
-            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   pco_ref cov_mask = cov_mask_ss;
+   if (!fs_known_single_sampled(tctx)) {
+      cov_mask = pco_ref_new_ssa32(tctx->func);
+      pco_csel(&tctx->b,
+               cov_mask,
+               fs_is_single_sampled(tctx),
+               cov_mask_ss,
+               cov_mask_ms,
+               .tst_op_main = PCO_TST_OP_MAIN_GZERO,
+               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   }
 
    return pco_st_tiled(&tctx->b,
                        data_comp,
