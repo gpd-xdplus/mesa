@@ -1178,7 +1178,7 @@ nir_build_program_resource_list(const struct gl_constants *consts,
 
       GLenum interface = uniform->is_shader_storage ? GL_BUFFER_VARIABLE : GL_UNIFORM;
       if (!link_util_add_program_resource(prog, resource_set, interface, uniform,
-                                          uniform->active_shader_mask)) {
+                                          uniform->referenced_by_mask)) {
          return;
       }
    }
@@ -1702,6 +1702,9 @@ gl_nir_lower_optimize_varyings(const struct gl_constants *consts,
    }
 
    nir_opt_varyings_progress progress[MESA_SHADER_MESH_STAGES] = {0};
+
+   if (!spirv && num_shaders > 1)
+      gl_nir_save_referenced_uniforms(prog);
 
    nir_opt_varyings_bulk(shaders, num_shaders, spirv, max_uniform_comps,
                          max_ubos, optimize_varyings_opts, NULL, progress);

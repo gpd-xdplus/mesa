@@ -296,6 +296,12 @@ struct gl_linked_shader
     * stores information that is also needed during linking.
     */
    struct gl_shader_spirv_data *spirv_data;
+
+   /**
+    * Uniforms this stage referenced before nir_opt_varyings moved uniform
+    * loads between stages. Only set during linking.
+    */
+   struct hash_table *referenced_uniforms;
 };
 
 
@@ -835,6 +841,12 @@ struct gl_uniform_storage {
     * Mask of shader stages (1 << MESA_SHADER_xxx) where this uniform is used.
     */
    unsigned active_shader_mask;
+
+   /**
+    * Stages reported by GL_REFERENCED_BY_*: the ones whose shader referenced
+    * the uniform, even where varying optimizations moved the loads elsewhere.
+    */
+   unsigned referenced_by_mask;
 
    /**
     * Storage used by the driver for the uniform

@@ -667,11 +667,71 @@ add_var_use_shader(nir_shader *shader, struct hash_table *live)
    ralloc_free(derefs);
 }
 
+/**
+ * Record each stage's uniform references before nir_opt_varyings, which can
+ * move uniform loads into another stage.
+ */
+void
+gl_nir_save_referenced_uniforms(struct gl_shader_program *prog)
+{
+   for (unsigned stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
+      struct gl_linked_shader *sh = prog->_LinkedShaders[stage];
+      if (!sh)
+         continue;
+
+      sh->referenced_uniforms =
+         _mesa_hash_table_create(sh, _mesa_hash_string,
+                                 _mesa_key_string_equal);
+      add_var_use_shader(sh->Program->nir, sh->referenced_uniforms);
+
+      /* Keys are variable names; the variables may be removed before use. */
+      hash_table_foreach(sh->referenced_uniforms, entry)
+         entry->key = ralloc_strdup(sh->referenced_uniforms, entry->key);
+   }
+}
+
+/**
+ * Stages to report for GL_REFERENCED_BY_*: those that referenced the variable
+ * (or the given element of a block array) before nir_opt_varyings. Returns
+ * fallback when those references were not recorded.
+ */
+static unsigned
+referenced_by_stages(struct gl_shader_program *prog, const char *name,
+                     int array_index, unsigned fallback)
+{
+   unsigned mask = 0;
+
+   for (unsigned stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
+      struct gl_linked_shader *sh = prog->_LinkedShaders[stage];
+      if (!sh)
+         continue;
+      if (!sh->referenced_uniforms)
+         return fallback;
+
+      struct hash_entry *entry =
+         _mesa_hash_table_search(sh->referenced_uniforms, name);
+      if (!entry)
+         continue;
+
+      if (array_index >= 0) {
+         struct uniform_array_info *ainfo =
+            (struct uniform_array_info *) entry->data;
+         if (!BITSET_TEST(ainfo->indices, array_index))
+            continue;
+      }
+
+      mask |= 1u << stage;
+   }
+
+   return mask;
+}
+
 static void
 mark_stage_as_active(struct gl_uniform_storage *uniform,
                      unsigned stage)
 {
    uniform->active_shader_mask |= 1 << stage;
+   uniform->referenced_by_mask |= 1 << stage;
 }
 
 /* Used to build a tree representing the glsl_type so that we can have a place
@@ -1081,6 +1141,9 @@ find_and_update_named_uniform_storage(const struct gl_constants *consts,
              glsl_get_base_type(type_no_array) == GLSL_TYPE_SUBROUTINE ||
              prog->data->spirv)
             uniform->active_shader_mask |= 1 << stage;
+         uniform->referenced_by_mask |=
+            referenced_by_stages(prog, state->current_var->name, -1,
+                                 uniform->active_shader_mask);
 
          if (!state->var_is_in_block)
             add_parameter(uniform, consts, prog, type, state);
@@ -1466,6 +1529,9 @@ nir_link_uniform(const struct gl_constants *consts,
           glsl_get_base_type(type_no_array) == GLSL_TYPE_SUBROUTINE ||
           prog->data->spirv)
          uniform->active_shader_mask |= 1 << stage;
+      uniform->referenced_by_mask |=
+         referenced_by_stages(prog, state->current_var->name, -1,
+                              uniform->active_shader_mask);
 
       if (location >= 0) {
          /* Uniform has an explicit location */
@@ -1835,12 +1901,17 @@ gl_nir_link_uniforms(const struct gl_constants *consts,
                      struct hash_entry *entry =
                         _mesa_hash_table_search(state.referenced_uniforms[shader_type],
                                                 var->name);
+                     unsigned stageref = 0;
                      if (entry) {
                         struct uniform_array_info *ainfo =
                            (struct uniform_array_info *) entry->data;
                         if (BITSET_TEST(ainfo->indices, blocks[i].linearized_array_index))
-                           blocks[i].stageref |= 1U << shader_type;
+                           stageref = 1U << shader_type;
                      }
+                     blocks[i].stageref |=
+                        referenced_by_stages(prog, var->name,
+                                             blocks[i].linearized_array_index,
+                                             stageref);
                   }
                }
             } else {
@@ -1858,8 +1929,9 @@ gl_nir_link_uniforms(const struct gl_constants *consts,
                         struct hash_entry *entry =
                            _mesa_hash_table_search(state.referenced_uniforms[shader_type],
                                                    var->name);
-                        if (entry)
-                           blocks[i].stageref |= 1U << shader_type;
+                        blocks[i].stageref |=
+                           referenced_by_stages(prog, var->name, -1,
+                                                entry ? 1U << shader_type : 0);
                      }
 
                      break;
@@ -1936,8 +2008,9 @@ gl_nir_link_uniforms(const struct gl_constants *consts,
 
                         struct hash_entry *entry =
                            _mesa_hash_table_search(state.referenced_uniforms[shader_type], var->name);
-                        if (entry)
-                           blocks[i].stageref |= 1U << shader_type;
+                        blocks[i].stageref |=
+                           referenced_by_stages(prog, var->name, -1,
+                                                entry ? 1U << shader_type : 0);
 
                         break;
                      }
@@ -2038,6 +2111,14 @@ gl_nir_link_uniforms(const struct gl_constants *consts,
    gl_nir_set_uniform_initializers(consts, prog);
 
    _mesa_hash_table_destroy(state.uniform_hash, hash_free_uniform_name);
+
+   for (unsigned stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
+      struct gl_linked_shader *sh = prog->_LinkedShaders[stage];
+      if (sh) {
+         _mesa_hash_table_destroy(sh->referenced_uniforms, NULL);
+         sh->referenced_uniforms = NULL;
+      }
+   }
 
    return true;
 }
