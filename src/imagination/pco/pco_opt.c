@@ -837,3 +837,111 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
 
    return progress;
 }
+
+/**
+ * \brief Whether a move reads a value that cannot change within the shader.
+ *
+ * \param[in] instr Instruction.
+ * \return True if the move's source is an immediate or an invariant register.
+ */
+static bool is_invariant_move(const pco_instr *instr)
+{
+   if (instr->op != PCO_OP_MOVI32 && instr->op != PCO_OP_MOVS1 &&
+       instr->op != PCO_OP_MBYP)
+      return false;
+
+   if (!pco_ref_is_ssa(instr->dest[0]) || !pco_ref_is_scalar(instr->dest[0]))
+      return false;
+
+   if (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr))
+      return false;
+
+   if (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1)
+      return false;
+
+   const pco_ref src = instr->src[0];
+   if (instr->op == PCO_OP_MOVI32)
+      return pco_ref_is_imm(src);
+
+   if (!pco_ref_is_reg(src) || pco_ref_has_mods_set(src))
+      return false;
+
+   switch (pco_ref_get_reg_class(src)) {
+   case PCO_REG_CLASS_SHARED:
+   case PCO_REG_CLASS_COEFF:
+      return true;
+
+   case PCO_REG_CLASS_SPEC:
+      return src.val == PCO_SR_X_P || src.val == PCO_SR_Y_P ||
+             src.val == PCO_SR_TILE_X_P || src.val == PCO_SR_TILE_Y_P;
+
+   default:
+      return false;
+   }
+}
+
+/**
+ * \brief Merges identical moves of immediates and invariant registers within
+ * a block; constants and legalization copies are otherwise made per use.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if any moves were merged.
+ */
+bool pco_opt_cse_moves(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_ref *repl = rzalloc_array_size(NULL, sizeof(*repl), func->next_ssa);
+      bool *has_repl = rzalloc_array_size(NULL, sizeof(*has_repl), func->next_ssa);
+      struct util_dynarray seen = UTIL_DYNARRAY_INIT;
+
+      pco_foreach_block_in_func (block, func) {
+         util_dynarray_clear(&seen);
+
+         pco_foreach_instr_in_block_safe (instr, block) {
+            if (!is_invariant_move(instr))
+               continue;
+
+            pco_instr *first = NULL;
+            util_dynarray_foreach (&seen, pco_instr *, s) {
+               if ((*s)->op == instr->op &&
+                   pco_instr_get_exec_cnd(*s) == pco_instr_get_exec_cnd(instr) &&
+                   pco_refs_are_equal((*s)->src[0], instr->src[0], true)) {
+                  first = *s;
+                  break;
+               }
+            }
+
+            if (!first) {
+               util_dynarray_append(&seen, instr);
+               continue;
+            }
+
+            repl[instr->dest[0].val] = first->dest[0];
+            has_repl[instr->dest[0].val] = true;
+            pco_instr_delete(instr);
+            progress = true;
+         }
+      }
+
+      if (progress) {
+         pco_foreach_instr_in_func (instr, func) {
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               if (!has_repl[psrc->val])
+                  continue;
+
+               pco_ref r = repl[psrc->val];
+               pco_ref_xfer_mods(&r, psrc, true);
+               *psrc = r;
+            }
+         }
+      }
+
+      util_dynarray_fini(&seen);
+      ralloc_free(has_repl);
+      ralloc_free(repl);
+   }
+
+   return progress;
+}
