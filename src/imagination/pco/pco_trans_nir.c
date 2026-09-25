@@ -1341,19 +1341,18 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
           offset + chans <= ubo->offset + ubo->count) {
          unsigned sh_start = ubo->start + offset - ubo->offset;
 
-         if (chans <= 4) {
-            pco_ref src =
-               pco_ref_hwreg_vec(sh_start, PCO_REG_CLASS_SHARED, chans);
-            return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
-         }
+         /* Scalar movs forward-propagate: users read the shared registers. */
+         if (chans == 1)
+            return pco_mov(&tctx->b,
+                           dest,
+                           pco_ref_hwreg(sh_start, PCO_REG_CLASS_SHARED));
 
-         /* The repeat count stops at 4; wider loads are copied per channel. */
          pco_ref comps[NIR_MAX_VEC_COMPONENTS];
          for (unsigned c = 0; c < chans; ++c) {
             comps[c] = pco_ref_new_ssa32(tctx->func);
-            pco_mbyp(&tctx->b,
-                     comps[c],
-                     pco_ref_hwreg(sh_start + c, PCO_REG_CLASS_SHARED));
+            pco_mov(&tctx->b,
+                    comps[c],
+                    pco_ref_hwreg(sh_start + c, PCO_REG_CLASS_SHARED));
          }
 
          return pco_vec(&tctx->b, dest, chans, comps);
