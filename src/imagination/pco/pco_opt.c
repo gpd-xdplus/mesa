@@ -906,7 +906,8 @@ bool pco_opt_cse_moves(pco_shader *shader)
             pco_instr *first = NULL;
             util_dynarray_foreach (&seen, pco_instr *, s) {
                if ((*s)->op == instr->op &&
-                   pco_instr_get_exec_cnd(*s) == pco_instr_get_exec_cnd(instr) &&
+                   (!pco_instr_has_exec_cnd(instr) ||
+                    pco_instr_get_exec_cnd(*s) == pco_instr_get_exec_cnd(instr)) &&
                    pco_refs_are_equal((*s)->src[0], instr->src[0], true)) {
                   first = *s;
                   break;
@@ -941,6 +942,181 @@ bool pco_opt_cse_moves(pco_shader *shader)
       util_dynarray_fini(&seen);
       ralloc_free(has_repl);
       ralloc_free(repl);
+   }
+
+   return progress;
+}
+
+static bool is_plain_copy(const pco_instr *instr)
+{
+   if (instr->op != PCO_OP_MBYP && instr->op != PCO_OP_MOV)
+      return false;
+
+   if (pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX)
+      return false;
+
+   if (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr))
+      return false;
+
+   if (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1)
+      return false;
+
+   return pco_ref_get_chans(instr->dest[0]) == 1 &&
+          !pco_ref_has_mods_set(instr->src[0]);
+}
+
+static bool instr_touches_vreg(pco_instr *instr, unsigned vreg)
+{
+   pco_foreach_instr_dest_vreg (pdest, instr) {
+      if (pdest->val == vreg)
+         return true;
+   }
+
+   pco_foreach_instr_src_vreg (psrc, instr) {
+      if (psrc->val == vreg)
+         return true;
+   }
+
+   return false;
+}
+
+static bool instr_writes_vreg(pco_instr *instr, unsigned vreg)
+{
+   pco_foreach_instr_dest_vreg (pdest, instr) {
+      if (pdest->val == vreg)
+         return true;
+   }
+
+   return false;
+}
+
+static unsigned count_ssa_uses(pco_func *func, unsigned val)
+{
+   unsigned uses = 0;
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val == val)
+            ++uses;
+      }
+   }
+
+   return uses;
+}
+
+#define block_instr_next(instr) list_entry((instr)->link.next, pco_instr, link)
+#define block_instr_prev(instr) list_entry((instr)->link.prev, pco_instr, link)
+#define block_instr_end(instr, block) (&(instr)->link == &(block)->instrs)
+
+/**
+ * \brief Folds copies between SSA values and vregs within a block.
+ *
+ * Loop-carried values live in vregs, and each read or write of one went
+ * through a copy. A result copied into a vreg is written there directly, and
+ * a copy out of a vreg is replaced by the vreg, when nothing else reads or
+ * writes that vreg in between.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if any copies were folded.
+ */
+bool pco_opt_vreg_copies(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         pco_foreach_instr_in_block_safe (copy, block) {
+            if (!is_plain_copy(copy))
+               continue;
+
+            pco_ref dest = copy->dest[0];
+            pco_ref src = copy->src[0];
+
+            /* SSA result copied into a vreg: write the vreg directly. */
+            if (pco_ref_is_vreg(dest) && pco_ref_is_ssa(src) &&
+                pco_ref_get_chans(src) == 1 &&
+                count_ssa_uses(func, src.val) == 1) {
+               pco_instr *def = NULL;
+               bool clobbered = false;
+               for (pco_instr *it = block_instr_prev(copy);
+                    !block_instr_end(it, block);
+                    it = block_instr_prev(it)) {
+                  bool found = false;
+                  pco_foreach_instr_dest_ssa (pdest, it) {
+                     if (pdest->val == src.val)
+                        found = true;
+                  }
+
+                  if (found) {
+                     def = it;
+                     break;
+                  }
+
+                  if (instr_touches_vreg(it, dest.val)) {
+                     clobbered = true;
+                     break;
+                  }
+               }
+
+               /* Pseudo ops such as comp and vec must keep SSA destinations. */
+               if (!def || clobbered || def->num_dests != 1 ||
+                   pco_op_info[def->op].type == PCO_OP_TYPE_PSEUDO ||
+                   (pco_instr_has_exec_cnd(def) &&
+                    pco_instr_get_exec_cnd(def) != PCO_EXEC_CND_E1_ZX) ||
+                   (pco_instr_has_rpt(def) && pco_instr_get_rpt(def) > 1))
+                  continue;
+
+               /* The def must not also read the vreg it would now write
+                * before its other operands are read: harmless, sources are
+                * read before the destination is written.
+                */
+               pco_ref new_dest = dest;
+               pco_ref_xfer_mods(&new_dest, &def->dest[0], false);
+               def->dest[0] = new_dest;
+               pco_instr_delete(copy);
+               progress = true;
+               continue;
+            }
+
+            /* Copy out of a vreg: read the vreg directly. */
+            if (pco_ref_is_ssa(dest) && pco_ref_is_vreg(src)) {
+               bool ok = true;
+               unsigned remaining = count_ssa_uses(func, dest.val);
+               for (pco_instr *it = block_instr_next(copy);
+                    remaining && !block_instr_end(it, block);
+                    it = block_instr_next(it)) {
+                  pco_foreach_instr_src_ssa (psrc, it) {
+                     if (psrc->val == dest.val)
+                        --remaining;
+                  }
+
+                  /* The last use may write the vreg itself. */
+                  if (remaining && instr_writes_vreg(it, src.val)) {
+                     ok = false;
+                     break;
+                  }
+               }
+
+               if (!ok || remaining)
+                  continue;
+
+               for (pco_instr *it = block_instr_next(copy);
+                    !block_instr_end(it, block);
+                    it = block_instr_next(it)) {
+                  pco_foreach_instr_src_ssa (psrc, it) {
+                     if (psrc->val != dest.val)
+                        continue;
+
+                     pco_ref r = src;
+                     pco_ref_xfer_mods(&r, psrc, true);
+                     *psrc = r;
+                  }
+               }
+
+               pco_instr_delete(copy);
+               progress = true;
+            }
+         }
+      }
    }
 
    return progress;
