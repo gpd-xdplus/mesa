@@ -149,6 +149,14 @@ replace_xy(nir_builder *b, nir_intrinsic_instr *intr, nir_def *xy)
 }
 
 static bool
+is_sample_pos(nir_intrinsic_instr *intr)
+{
+   return is_sysval_deref(intr, SYSTEM_VALUE_SAMPLE_POS) ||
+          intr->intrinsic == nir_intrinsic_load_sample_pos ||
+          intr->intrinsic == nir_intrinsic_load_sample_pos_or_center;
+}
+
+static bool
 is_derivative(nir_intrinsic_instr *intr)
 {
    switch (intr->intrinsic) {
@@ -193,7 +201,8 @@ lower_fs(nir_shader *nir, struct gl_program *prog)
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (((is_frag_coord(intr) || is_point_coord(intr)) &&
               load_component(intr) < 2) ||
-             is_derivative(intr))
+             is_derivative(intr) || is_sample_pos(intr) ||
+             intr->intrinsic == nir_intrinsic_load_barycentric_at_offset)
             util_dynarray_append(&todo, intr);
       }
    }
@@ -236,6 +245,27 @@ lower_fs(nir_shader *nir, struct gl_program *prog)
          nir_def *nt = nir_ffma(&b, a, t, nir_ffma(&b, bp, nir_fsub(&b, one, s),
                                 nir_fmul(&b, bn, s)));
          replace_xy(&b, intr, nir_vec2(&b, ns, nt));
+         continue;
+      }
+
+      if (intr->intrinsic == nir_intrinsic_load_barycentric_at_offset) {
+         /* The offset is in window pixels: map it onto the buffer. */
+         b.cursor = nir_before_instr(&intr->instr);
+         nir_def *off = intr->src[0].ssa;
+         nir_def *xy = rotate_xy(&b, rot, nir_channel(&b, off, 0),
+                                 nir_channel(&b, off, 1), false);
+         nir_src_rewrite(&intr->src[0], xy);
+         continue;
+      }
+
+      if (is_sample_pos(intr)) {
+         /* A position inside the pixel: rotate it about the centre. */
+         b.cursor = nir_after_instr(&intr->instr);
+         nir_def *half = nir_imm_floatN_t(&b, 0.5, def->bit_size);
+         nir_def *p = nir_fsub(&b, nir_trim_vector(&b, def, 2), half);
+         nir_def *xy = rotate_xy(&b, rot, nir_channel(&b, p, 0),
+                                 nir_channel(&b, p, 1), false);
+         nir_def_rewrite_uses_after(def, nir_fadd(&b, xy, half));
          continue;
       }
 
