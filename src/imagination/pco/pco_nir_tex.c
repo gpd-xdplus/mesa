@@ -427,6 +427,75 @@ lower_tex_gather(nir_builder *b, nir_tex_instr *tex, nir_def *raw_data)
    return nir_swizzle(b, raw_data, swiz, ARRAY_SIZE(swiz));
 }
 
+/**
+ * \brief Moves a 2D gather footprint on a MIRRORED_REPEAT axis into period 0.
+ *
+ * On a non-power-of-two size the TPU mirrors the normalized coordinate, so a
+ * gather in an odd period returns its texel pair reversed and applies texel
+ * offsets after the mirror. Fold the offset into the coordinate, point it at
+ * the same pair in period 0, and return per axis whether to swap it back.
+ */
+static void lower_tex_gather_mirror(nir_builder *b,
+                                    pco_smp_params *params,
+                                    nir_def *mirror_uv,
+                                    nir_def *size,
+                                    nir_def *swap[2])
+{
+   nir_def *coords[2];
+   nir_def *offsets[2];
+
+   for (unsigned c = 0; c < 2; ++c) {
+      nir_def *coord = nir_channel(b, params->coords, c);
+      nir_def *offset = params->offset ? nir_channel(b, params->offset, c)
+                                       : nir_imm_int(b, 0);
+      nir_def *n = nir_u2f32(b, nir_channel(b, size, c));
+      nir_def *two_n = nir_fmul_imm(b, n, 2.0f);
+      nir_def *is_mirror = nir_i2b(b, nir_iand_imm(b, mirror_uv, 1 << c));
+
+      /* First footprint texel, unwrapped, then reduced mod 2n. */
+      nir_def *first = nir_ffma(b, coord, n, nir_i2f32(b, offset));
+      first = nir_ffloor(b, nir_fadd_imm(b, first, -0.5f));
+      nir_def *period =
+         nir_ffloor(b, nir_fdiv(b, nir_fadd_imm(b, first, 0.5f), two_n));
+      nir_def *m = nir_fsub(b, first, nir_fmul(b, period, two_n));
+      nir_def *odd = nir_fge(b, m, n);
+
+      /* Centre of the pair in period 0; an edge pair stays inside the edge. */
+      nir_def *centre = nir_bcsel(b,
+                                  odd,
+                                  nir_fsub(b, nir_fadd_imm(b, two_n, -1.0f), m),
+                                  nir_fadd_imm(b, m, 1.0f));
+      centre = nir_fclamp(b,
+                          centre,
+                          nir_imm_float(b, 0.25f),
+                          nir_fadd_imm(b, n, -0.25f));
+
+      coords[c] = nir_bcsel(b, is_mirror, nir_fdiv(b, centre, n), coord);
+      offsets[c] = nir_bcsel(b, is_mirror, nir_imm_int(b, 0), offset);
+      swap[c] = nir_iand(b, is_mirror, odd);
+   }
+
+   params->coords = nir_vec(b, coords, 2);
+   if (params->offset)
+      params->offset = nir_vec(b, offsets, 2);
+}
+
+static nir_def *
+swap_tex_gather_pairs(nir_builder *b, nir_def *result, nir_def *swap[2])
+{
+   /* Result is (i0j1, i1j1, i1j0, i0j0): swap i0/i1, then j0/j1. */
+   static const unsigned swiz[2][4] = { { 1, 0, 3, 2 }, { 3, 2, 1, 0 } };
+
+   for (unsigned c = 0; c < 2; ++c) {
+      result = nir_bcsel(b,
+                         swap[c],
+                         nir_swizzle(b, result, swiz[c], 4),
+                         result);
+   }
+
+   return result;
+}
+
 static nir_def *lower_tex_shadow(nir_builder *b,
                                  nir_def *data,
                                  nir_def *comparator,
@@ -741,8 +810,52 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    case nir_texop_tg4:
       params.sample_raw = true;
       params.sample_components = tex->component + 1;
-      smp = pco_emit_nir_smp(b, &params);
-      result = lower_tex_gather(b, tex, &smp->def);
+      if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D) {
+         smp = pco_emit_nir_smp(b, &params);
+         result = lower_tex_gather(b, tex, &smp->def);
+         break;
+      }
+
+      /* Only mirrored samplers pay for the remap; smp in both arms keeps
+       * this a real branch.
+       */
+      nir_def *mirror_uv =
+         nir_load_smp_meta_pco(b,
+                               1,
+                               smp_elem,
+                               .desc_set = smp_desc_set,
+                               .binding = smp_binding,
+                               .component = PCO_SAMPLER_META_MIRROR_UV);
+
+      nir_push_if(b, nir_ine_imm(b, mirror_uv, 0));
+      {
+         pco_smp_params mirror_params = params;
+         nir_def *size = usclib_tex_state_size(b,
+                                               tex_state,
+                                               nir_imm_int(b, 2),
+                                               nir_imm_int(b, tex->sampler_dim),
+                                               nir_imm_false(b),
+                                               nir_imm_false(b),
+                                               nir_imm_int(b, 0));
+         data->common.uses.usclib = true;
+
+         nir_def *gather_swap[2];
+         lower_tex_gather_mirror(b, &mirror_params, mirror_uv, size, gather_swap);
+
+         nir_intrinsic_instr *mirror_smp = pco_emit_nir_smp(b, &mirror_params);
+         nir_intrinsic_set_access(mirror_smp,
+                                  (enum gl_access_qualifier)tex->backend_flags);
+         result = lower_tex_gather(b, tex, &mirror_smp->def);
+         result = swap_tex_gather_pairs(b, result, gather_swap);
+      }
+      nir_push_else(b, NULL);
+      nir_def *plain_result;
+      {
+         smp = pco_emit_nir_smp(b, &params);
+         plain_result = lower_tex_gather(b, tex, &smp->def);
+      }
+      nir_pop_if(b, NULL);
+      result = nir_if_phi(b, result, plain_result);
       break;
 
    default:

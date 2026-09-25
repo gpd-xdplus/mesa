@@ -117,6 +117,11 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          VK_COMPARE_OP_NEVER;
    }
 
+   sampler->descriptor.meta[PCO_SAMPLER_META_MIRROR_UV] =
+      (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT) |
+      ((pCreateInfo->addressModeV == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT)
+       << 1);
+
    pvr_csb_pack (&sampler->descriptor.words[0], TEXSTATE_SAMPLER_WORD0, word) {
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
       const float lod_clamp_max = (float)ROGUE_TEXSTATE_CLAMP_MAX /

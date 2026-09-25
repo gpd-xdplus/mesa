@@ -162,7 +162,7 @@ enum pco_image_meta {
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {
    PCO_SAMPLER_META_COMPARE_OP,
-   PCO_SAMPLER_META_RSVD0,
+   PCO_SAMPLER_META_MIRROR_UV, /* Bit n: axis n is MIRRORED_REPEAT. */
    PCO_SAMPLER_META_RSVD1,
    PCO_SAMPLER_META_RSVD2,
 
