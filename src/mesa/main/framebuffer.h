@@ -128,6 +128,40 @@ _mesa_fb_orientation(const struct gl_framebuffer *fb)
    }
 }
 
+/** Clockwise pre-rotation of a window framebuffer: 0, 90 or 270. */
+static inline unsigned
+_mesa_fb_rotation(const struct gl_framebuffer *fb)
+{
+   return fb ? fb->Rotation : 0;
+}
+
+static inline bool
+_mesa_fb_rotated(const struct gl_framebuffer *fb)
+{
+   const unsigned r = _mesa_fb_rotation(fb);
+   return r == 90 || r == 270;
+}
+
+/**
+ * Maps a rectangle in GL window coordinates (origin bottom left) of a
+ * rotated window framebuffer to render target coordinates (origin top left).
+ * 90: (x, y) -> (y, x); 270: (x, y) -> (H - y, W - x).
+ */
+static inline void
+_mesa_fb_rotate_rect(const struct gl_framebuffer *fb, int x, int y, int w,
+                     int h, int *rx, int *ry, int *rw, int *rh)
+{
+   if (fb->Rotation == 270) {
+      *rx = (int)fb->Height - y - h;
+      *ry = (int)fb->Width - x - w;
+   } else {
+      *rx = y;
+      *ry = x;
+   }
+   *rw = h;
+   *rh = w;
+}
+
 extern void 
 _mesa_update_draw_buffer_bounds(struct gl_context *ctx,
                                 struct gl_framebuffer *drawFb);

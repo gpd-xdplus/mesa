@@ -396,6 +396,10 @@ st_prog_to_nir_postprocess(struct st_context *st, nir_shader *nir,
    nir_validate_shader(nir, "after st/ptn lower_reg_intrinsics_to_ssa");
 
    NIR_PASS(_, nir, st_nir_lower_wpos_ytransform, prog, screen);
+   /* Fixed-function and ARB programs: the vertex stage is the last one. */
+   if (st->prerotate)
+      NIR_PASS(_, nir, st_nir_lower_prerotate, prog,
+               nir->info.stage == MESA_SHADER_VERTEX);
    NIR_PASS(_, nir, nir_lower_system_values);
 
    struct nir_lower_compute_system_values_options cs_options = {

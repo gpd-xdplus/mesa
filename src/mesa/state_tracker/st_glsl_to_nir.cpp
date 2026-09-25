@@ -477,7 +477,8 @@ st_nir_lower_wpos_ytransform(struct nir_shader *nir,
 static void
 st_nir_lower_linked_shader(struct st_context *st,
                            struct gl_shader_program *shader_program,
-                           struct gl_program *prog, nir_shader *nir)
+                           struct gl_program *prog, nir_shader *nir,
+                           bool last_pre_raster)
 {
    struct pipe_screen *screen = st->screen;
    mesa_shader_stage stage = nir->info.stage;
@@ -511,6 +512,8 @@ st_nir_lower_linked_shader(struct st_context *st,
    NIR_PASS(_, nir, gl_nir_lower_buffers, shader_program);
 
    NIR_PASS(_, nir, st_nir_lower_wpos_ytransform, prog, screen);
+   if (st->prerotate)
+      NIR_PASS(_, nir, st_nir_lower_prerotate, prog, last_pre_raster);
 
    /* needed to lower base_workgroup_id and base_global_invocation_id */
    struct nir_lower_compute_system_values_options cs_options = {};
@@ -626,13 +629,23 @@ st_link_glsl_to_nir(struct gl_context *ctx,
    nir_build_program_resource_list(&ctx->Const, shader_program,
                                    shader_program->data->spirv);
 
+   /* The last stage before rasterization writes the rotated position. */
+   mesa_shader_stage last_pre_raster = MESA_SHADER_NONE;
+   for (unsigned i = 0; i < num_shaders; i++) {
+      mesa_shader_stage s = linked_shader[i]->Stage;
+      if (s == MESA_SHADER_VERTEX || s == MESA_SHADER_TESS_EVAL ||
+          s == MESA_SHADER_GEOMETRY)
+         last_pre_raster = s;
+   }
+
    for (unsigned i = 0; i < num_shaders; i++) {
       struct gl_program *prog = linked_shader[i]->Program;
 
-      st_nir_lower_linked_shader(st, shader_program, prog, prog->nir);
+      st_nir_lower_linked_shader(st, shader_program, prog, prog->nir,
+                                 linked_shader[i]->Stage == last_pre_raster);
       if (prog->raster_pos_nir) {
          st_nir_lower_linked_shader(st, shader_program, prog,
-                                    prog->raster_pos_nir);
+                                    prog->raster_pos_nir, false);
       }
    }
 

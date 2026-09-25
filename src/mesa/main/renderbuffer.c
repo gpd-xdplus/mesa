@@ -432,6 +432,79 @@ _mesa_reference_renderbuffer_(struct gl_renderbuffer **ptr,
    *ptr = rb;
 }
 
+/* Copies between the logical-order staging buffer (rows bottom-up, as GL
+ * addresses them) and the mapped, transposed texture of a pre-rotated
+ * window: 90 stores GL (x, y) at (y, x), 270 at (H-1-y, W-1-x).
+ */
+static void
+rotated_copy(struct gl_renderbuffer *rb, bool to_staging)
+{
+   const unsigned bpp = _mesa_get_format_bytes(rb->Format);
+   const unsigned w = rb->rot_w, h = rb->rot_h;
+   const int stride = rb->transfer->stride;
+
+   for (unsigned j = 0; j < h; j++) {
+      for (unsigned i = 0; i < w; i++) {
+         unsigned col = j, row = i;
+         if (rb->Rotation == 270) {
+            col = h - 1 - j;
+            row = w - 1 - i;
+         }
+         GLubyte *phys = rb->rot_map + row * stride + col * bpp;
+         GLubyte *lin = rb->rot_staging + (j * w + i) * bpp;
+         if (to_staging)
+            memcpy(lin, phys, bpp);
+         else
+            memcpy(phys, lin, bpp);
+      }
+   }
+}
+
+static void
+map_rotated_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
+                         GLuint x, GLuint y, GLuint w, GLuint h,
+                         GLbitfield mode, GLubyte **mapOut,
+                         GLint *rowStrideOut)
+{
+   struct pipe_context *pipe = ctx->pipe;
+   int rx, ry;
+
+   if (rb->Rotation == 270) {
+      rx = (int)rb->Height - (int)y - (int)h;
+      ry = (int)rb->Width - (int)x - (int)w;
+   } else {
+      rx = y;
+      ry = x;
+   }
+
+   _mesa_update_renderbuffer_surface(ctx, rb);
+   /* A partial write still needs the rest of the staging rows read. */
+   const enum pipe_map_flags transfer_flags =
+      _mesa_access_flags_to_transfer_flags(mode | GL_MAP_READ_BIT, false);
+   GLubyte *map = pipe_texture_map(pipe, rb->texture, rb->surface.level,
+                                   rb->surface.first_layer, transfer_flags,
+                                   rx, ry, h, w, &rb->transfer);
+   const unsigned bpp = _mesa_get_format_bytes(rb->Format);
+   rb->rot_staging = map ? malloc((size_t)w * h * bpp) : NULL;
+   if (!rb->rot_staging) {
+      if (map)
+         pipe_texture_unmap(pipe, rb->transfer);
+      rb->transfer = NULL;
+      *mapOut = NULL;
+      *rowStrideOut = 0;
+      return;
+   }
+
+   rb->rot_map = map;
+   rb->rot_mode = mode;
+   rb->rot_w = w;
+   rb->rot_h = h;
+   rotated_copy(rb, true);
+
+   *mapOut = rb->rot_staging;
+   *rowStrideOut = w * bpp;
+}
+
 void
 _mesa_map_renderbuffer(struct gl_context *ctx,
                        struct gl_renderbuffer *rb,
@@ -465,6 +538,12 @@ _mesa_map_renderbuffer(struct gl_context *ctx,
    assert((mode & ~(GL_MAP_READ_BIT |
                     GL_MAP_WRITE_BIT |
                     GL_MAP_INVALIDATE_RANGE_BIT)) == 0);
+
+   if (rb->Rotation == 90 || rb->Rotation == 270) {
+      map_rotated_renderbuffer(ctx, rb, x, y, w, h, mode, mapOut,
+                               rowStrideOut);
+      return;
+   }
 
    const enum pipe_map_flags transfer_flags =
       _mesa_access_flags_to_transfer_flags(mode, false);
@@ -536,6 +615,14 @@ _mesa_unmap_renderbuffer(struct gl_context *ctx,
       free(rb->swapped_map);
       rb->swapped_map = NULL;
       rb->transfer_map = NULL;
+   }
+
+   if (rb->rot_staging) {
+      if (rb->rot_mode & GL_MAP_WRITE_BIT)
+         rotated_copy(rb, false);
+      free(rb->rot_staging);
+      rb->rot_staging = NULL;
+      rb->rot_map = NULL;
    }
 
    pipe_texture_unmap(pipe, rb->transfer);

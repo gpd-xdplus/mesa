@@ -146,6 +146,8 @@ dri_flush(struct dri_context *cPriv,
           enum __DRI2throttleReason reason);
 PUBLIC void
 dri_invalidate_drawable(struct dri_drawable *drawable);
+PUBLIC void
+dri_set_drawable_rotation(struct dri_drawable *drawable, unsigned rotation);
 
 PUBLIC int
 dri2GalliumConfigQueryb(struct dri_screen *sPriv, const char *var,

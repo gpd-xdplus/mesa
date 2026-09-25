@@ -376,6 +376,8 @@ struct dri2_egl_surface {
       int age;
    } *color_buffers, *back;
    uint32_t gralloc_usage;
+   /* Clockwise pre-rotation of the window buffers: 0, 90 or 270. */
+   unsigned rotation;
 #endif
 
    /* surfaceless and device */
