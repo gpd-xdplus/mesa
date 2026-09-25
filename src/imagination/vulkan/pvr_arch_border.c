@@ -22,8 +22,10 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan_core.h>
 
@@ -42,6 +44,8 @@
 #include "util/format/u_formats.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/rounding.h"
+#include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_sampler.h"
@@ -227,6 +231,182 @@ static inline void pvr_border_color_table_pack_single(
    }
 }
 
+static const int8_t pvr_eac_modifiers[16][8] = {
+   { -3, -6, -9, -15, 2, 5, 8, 14 },  { -3, -7, -10, -13, 2, 6, 9, 12 },
+   { -2, -5, -8, -13, 1, 4, 7, 12 },  { -2, -4, -6, -13, 1, 3, 5, 12 },
+   { -3, -6, -8, -12, 2, 5, 7, 11 },  { -3, -7, -9, -11, 2, 6, 8, 10 },
+   { -4, -7, -8, -11, 3, 6, 7, 10 },  { -3, -5, -8, -11, 2, 4, 7, 10 },
+   { -2, -6, -8, -10, 1, 5, 7, 9 },   { -2, -5, -8, -10, 1, 4, 7, 9 },
+   { -2, -4, -8, -10, 1, 3, 7, 9 },   { -2, -5, -7, -10, 1, 4, 6, 9 },
+   { -3, -4, -7, -10, 2, 3, 6, 9 },   { -1, -2, -3, -10, 0, 1, 2, 9 },
+   { -4, -6, -8, -9, 3, 5, 7, 8 },    { -3, -5, -7, -9, 2, 4, 6, 8 },
+};
+
+static const uint8_t pvr_etc1_modifiers[8][2] = {
+   { 2, 8 },   { 5, 17 },  { 9, 29 },  { 13, 42 },
+   { 18, 60 }, { 24, 80 }, { 33, 106 }, { 47, 183 },
+};
+
+static void pvr_eac_set_indices(uint8_t *const block, const uint32_t idx)
+{
+   uint64_t bits = 0;
+
+   for (uint32_t i = 0; i < 16; i++)
+      bits |= (uint64_t)idx << (3 * i);
+
+   for (uint32_t i = 0; i < 6; i++)
+      block[2 + i] = bits >> (40 - 8 * i);
+}
+
+/* A solid EAC R11 block. Multiplier 0 adds the modifier unscaled, which
+ * reaches every 11-bit value.
+ */
+static void
+pvr_eac_r11_solid(uint8_t *const block, const float value, const bool is_signed)
+{
+   const int target =
+      is_signed ? _mesa_lroundevenf(CLAMP(value, -1.0f, 1.0f) * 1023.0f)
+                : _mesa_lroundevenf(CLAMP(value, 0.0f, 1.0f) * 2047.0f);
+   uint32_t best_err = UINT32_MAX, best_table = 0, best_idx = 0;
+   int best_base = 0;
+
+   for (uint32_t t = 0; t < 16; t++) {
+      for (uint32_t i = 0; i < 8; i++) {
+         const int mod = pvr_eac_modifiers[t][i];
+         int base, v;
+
+         if (is_signed) {
+            base = CLAMP((int)floorf((target - mod) / 8.0f + 0.5f), -127, 127);
+            v = CLAMP(base * 8 + mod, -1023, 1023);
+         } else {
+            base = CLAMP((int)floorf((target - 4 - mod) / 8.0f + 0.5f), 0, 255);
+            v = CLAMP(base * 8 + 4 + mod, 0, 2047);
+         }
+
+         if ((uint32_t)abs(v - target) < best_err) {
+            best_err = abs(v - target);
+            best_base = base;
+            best_table = t;
+            best_idx = i;
+         }
+      }
+   }
+
+   block[0] = (uint8_t)best_base;
+   block[1] = best_table;
+   pvr_eac_set_indices(block, best_idx);
+}
+
+/* A solid EAC alpha block: table 13 has a zero modifier. */
+static void pvr_eac_a8_solid(uint8_t *const block, const uint8_t alpha)
+{
+   block[0] = alpha;
+   block[1] = (1 << 4) | 13;
+   pvr_eac_set_indices(block, 4);
+}
+
+static uint32_t pvr_etc_expand(const uint32_t v, const uint32_t bits)
+{
+   return (v << (8 - bits)) | (v >> (2 * bits - 8));
+}
+
+/* Per channel, the base closest to rgb once mod is added; the worst error. */
+static uint32_t pvr_etc_fit(const uint8_t rgb[3],
+                            const int mod,
+                            const uint32_t bits[3],
+                            uint32_t base[3])
+{
+   uint32_t max_err = 0;
+
+   for (uint32_t c = 0; c < 3; c++) {
+      uint32_t best = UINT32_MAX;
+
+      for (uint32_t b = 0; b < (1U << bits[c]); b++) {
+         const int v = CLAMP((int)pvr_etc_expand(b, bits[c]) + mod, 0, 255);
+         const uint32_t err = abs(v - rgb[c]);
+
+         if (err < best) {
+            best = err;
+            base[c] = b;
+         }
+      }
+
+      max_err = MAX2(max_err, best);
+   }
+
+   return max_err;
+}
+
+/* Planar mode with O = H = V; the spare bits steer the mode decode. */
+static void pvr_etc2_planar_solid(uint8_t *const blk, const uint32_t o[3])
+{
+   static const int delta[8] = { 0, 1, 2, 3, -4, -3, -2, -1 };
+   const uint32_t r = o[0], g = o[1], b = o[2];
+
+   blk[0] = (r << 1) | (g >> 6);
+   blk[1] = ((g & 0x3f) << 1) | (b >> 5);
+   blk[2] = (b & 0x18) | ((b >> 1) & 0x3);
+   blk[3] = ((b & 0x1) << 7) | ((r >> 1) << 2) | 0x2 | (r & 0x1);
+   blk[4] = (g << 1) | (b >> 5);
+   blk[5] = ((b & 0x1f) << 3) | (r >> 3);
+   blk[6] = ((r & 0x7) << 5) | (g >> 2);
+   blk[7] = ((g & 0x3) << 6) | b;
+
+   /* R and G must not overflow (T, H modes); B must. */
+   if ((blk[0] >> 3) + delta[blk[0] & 0x7] < 0)
+      blk[0] |= 0x80;
+   if ((blk[1] >> 3) + delta[blk[1] & 0x7] < 0)
+      blk[1] |= 0x80;
+   if (((blk[2] >> 3) & 0x3) + (blk[2] & 0x3) >= 4)
+      blk[2] |= 0xe0;
+   else
+      blk[2] |= 0x4;
+}
+
+/* A solid ETC2 RGB block in the closest of the individual, differential and
+ * planar modes. Punch-through blocks have no individual mode.
+ */
+static void pvr_etc2_rgb_solid(uint8_t *const blk,
+                               const uint8_t rgb[3],
+                               const bool punchthrough)
+{
+   static const uint32_t planar_bits[3] = { 6, 7, 6 };
+   uint32_t best_base[3], base[3];
+   uint32_t best_mode = 2, best_table = 0, best_idx = 0;
+   uint32_t best_err = pvr_etc_fit(rgb, 0, planar_bits, best_base);
+
+   for (uint32_t mode = punchthrough ? 1 : 0; mode < 2; mode++) {
+      const uint32_t bits[3] = { 4 + mode, 4 + mode, 4 + mode };
+
+      for (uint32_t t = 0; t < 8; t++) {
+         for (uint32_t i = 0; i < 4; i++) {
+            const int mod = (i & 2 ? -1 : 1) * pvr_etc1_modifiers[t][i & 1];
+            const uint32_t err = pvr_etc_fit(rgb, mod, bits, base);
+
+            if (err < best_err) {
+               best_err = err;
+               best_mode = mode;
+               best_table = t;
+               best_idx = i;
+               memcpy(best_base, base, sizeof(base));
+            }
+         }
+      }
+   }
+
+   if (best_mode == 2) {
+      pvr_etc2_planar_solid(blk, best_base);
+      return;
+   }
+
+   for (uint32_t c = 0; c < 3; c++)
+      blk[c] = best_mode ? best_base[c] << 3 : best_base[c] * 0x11;
+
+   blk[3] = (best_table << 5) | (best_table << 2) | (best_mode << 1);
+   blk[4] = blk[5] = (best_idx & 2) ? 0xff : 0;
+   blk[6] = blk[7] = (best_idx & 1) ? 0xff : 0;
+}
+
 static inline void pvr_border_color_table_pack_single_compressed(
    struct pvr_border_color_table_value *const dst,
    const union pipe_color_union *const color,
@@ -246,11 +426,60 @@ static inline void pvr_border_color_table_pack_single_compressed(
       return;
    }
 
+   /* The TPU decodes the entry as one block of the texture's format, so the
+    * border is a solid block.
+    */
+   uint8_t *const blk = dst->value;
+   const uint8_t rgb[3] = {
+      float_to_ubyte(color->f[0]),
+      float_to_ubyte(color->f[1]),
+      float_to_ubyte(color->f[2]),
+   };
+
    memset(dst->value, 0, sizeof(dst->value));
 
-   pvr_finishme("Devices without tpu_border_colour_enhanced require entries "
-                "for compressed formats to be stored in the table "
-                "pre-compressed.");
+   if (is_int)
+      return;
+
+   switch (pvr_tex_fmt_desc->tex_format) {
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_RGB:
+      pvr_etc2_rgb_solid(blk, rgb, false);
+      break;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2_PUNCHTHROUGHA:
+      /* Punch-through alpha is 0 or 1; transparent texels are black. */
+      if (color->f[3] >= 0.5f) {
+         pvr_etc2_rgb_solid(blk, rgb, true);
+      } else {
+         blk[4] = 0xff;
+         blk[5] = 0xff;
+      }
+      break;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ETC2A_RGBA:
+      pvr_eac_a8_solid(blk, float_to_ubyte(color->f[3]));
+      pvr_etc2_rgb_solid(blk + 8, rgb, false);
+      return;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_UNSIGNED:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED:
+      pvr_eac_r11_solid(blk,
+                        color->f[0],
+                        pvr_tex_fmt_desc->tex_format ==
+                           ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_R11_SIGNED);
+      break;
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_UNSIGNED:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED: {
+      const bool is_signed = pvr_tex_fmt_desc->tex_format ==
+                             ROGUE_TEXSTATE_FORMAT_COMPRESSED_EAC_RG11_SIGNED;
+
+      pvr_eac_r11_solid(blk, color->f[0], is_signed);
+      pvr_eac_r11_solid(blk + 8, color->f[1], is_signed);
+      return;
+   }
+   default:
+      return;
+   }
+
+   /* A 64-bit block fills both halves of the entry. */
+   memcpy(blk + 8, blk, 8);
 }
 
 static int32_t
