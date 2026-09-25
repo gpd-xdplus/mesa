@@ -209,7 +209,13 @@ static inline void pvr_border_color_table_pack_single(
 
          util_format_pack_s_8uint(pipe_format, dst->value, s_color, 1);
       } else {
-         util_format_pack_z_float(pipe_format, dst->value, color->f, 1);
+         float z = color->f[0];
+
+         /* Fixed-point depth packs by truncation and wraps above 1.0. */
+         if (!util_format_is_float(pipe_format))
+            z = CLAMP(z, 0.0f, 1.0f);
+
+         util_format_pack_z_float(pipe_format, dst->value, &z, 1);
       }
    } else {
       if (PVR_HAS_FEATURE(dev_info, tpu_border_colour_enhanced)) {
