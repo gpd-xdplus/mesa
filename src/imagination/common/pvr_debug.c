@@ -58,6 +58,8 @@ static const struct debug_named_value debug_control[] = {
      "Expose ASTC LDR textures, still incomplete." },
    { "noxfbkick", PVR_DEBUG_NO_XFB_KICK,
      "Do not end the geometry kick before a draw that reads captured data." },
+   { "slcmem", PVR_DEBUG_SLC_MEM,
+     "Keep application memory in the SLC on multi-cluster cores." },
    { "pcache", PVR_DEBUG_PCACHE,
      "Log every pipeline creation with its cache outcome and time." },
    DEBUG_NAMED_VALUE_END

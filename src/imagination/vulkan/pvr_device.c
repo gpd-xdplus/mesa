@@ -45,6 +45,7 @@
 #include "pvr_bo.h"
 #include "vk_debug_utils.h"
 #include "pvr_buffer.h"
+#include "pvr_debug.h"
 #include "pvr_entrypoints.h"
 #include "pvr_framebuffer.h"
 #include "pvr_free_list.h"
@@ -424,11 +425,20 @@ VkResult pvr_AllocateMemory(VkDevice _device,
        * types as an array that's indexed by pAllocateInfo->memoryTypeIndex so
        * that they can be looked up.
        */
+      uint32_t ws_flags = PVR_WINSYS_BO_FLAG_CPU_ACCESS;
+
+      /* With more than one cluster, MCU write-backs through the SLC can drop
+       * atomic and write-back store results; keep the SLC out of the path.
+       */
+      if (PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info, num_clusters, 1U) > 1 &&
+          !PVR_IS_DEBUG_SET(SLC_MEM))
+         ws_flags |= PVR_WINSYS_BO_FLAG_GPU_UNCACHED;
+
       result = device->ws->ops->buffer_create(device->ws,
                                               pAllocateInfo->allocationSize,
                                               alignment,
                                               type,
-                                              PVR_WINSYS_BO_FLAG_CPU_ACCESS,
+                                              ws_flags,
                                               &mem->bo);
       if (result != VK_SUCCESS)
          goto err_vk_device_memory_destroy;
