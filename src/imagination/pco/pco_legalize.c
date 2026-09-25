@@ -114,6 +114,27 @@ static bool try_legalize_src_mappings(pco_instr *instr,
       progress = true;
    }
 
+   /* Multiplications commute: move an operand that cannot be encoded in
+    * the second slot into the first rather than copying it.
+    */
+   if ((instr->op == PCO_OP_FMAD || instr->op == PCO_OP_FMUL) &&
+       info->src_intrn_map[0] && info->src_intrn_map[1] &&
+       !pco_ref_has_mods_set(instr->src[0]) &&
+       !pco_ref_has_mods_set(instr->src[1])) {
+      enum pco_io io0 = PCO_IO_S0 + info->src_intrn_map[0] - 1;
+      enum pco_io io1 = PCO_IO_S0 + info->src_intrn_map[1] - 1;
+      bool s124;
+
+      if (!ref_src_map_valid(instr->src[1], io1, &s124) &&
+          ref_src_map_valid(instr->src[1], io0, &s124) &&
+          ref_src_map_valid(instr->src[0], io1, &s124)) {
+         pco_ref tmp = instr->src[0];
+         instr->src[0] = instr->src[1];
+         instr->src[1] = tmp;
+         progress = true;
+      }
+   }
+
    /* Check srcs. */
    pco_foreach_instr_src (psrc, instr) {
       unsigned src_index = psrc - instr->src;
