@@ -482,27 +482,82 @@ static inline void pvr_border_color_table_pack_single_compressed(
    memcpy(blk + 8, blk, 8);
 }
 
-static int32_t
-pvr_border_color_table_alloc_entry(struct pvr_border_color_table *const table)
+static inline bool pvr_border_color_slot_is_supported(const uint32_t slot)
 {
-   /* BITSET_FFS() returns a 1-indexed position or 0 if no bits are set. */
-   int32_t index = BITSET_FFS(table->unused_entries);
-   if (!index--)
-      return -1;
+   if (slot < PVR_TEX_FORMAT_COUNT)
+      return tex_format_is_supported(slot);
 
-   assert(index >= PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES);
-
-   BITSET_CLEAR(table->unused_entries, index);
-
-   return index;
+   return tex_format_compressed_is_supported(slot - PVR_TEX_FORMAT_COUNT);
 }
 
-static void
-pvr_border_color_table_free_entry(struct pvr_border_color_table *const table,
-                                  const uint32_t index)
+static inline struct pvr_border_color_table_value *
+pvr_border_color_slot(struct pvr_border_color_table_entry *const entry,
+                      const uint32_t slot)
 {
-   assert(pvr_border_color_table_is_index_valid(table, index));
-   BITSET_SET(table->unused_entries, index);
+   if (slot < PVR_TEX_FORMAT_COUNT)
+      return &entry->values[slot];
+
+   return &entry->compressed_values[slot - PVR_TEX_FORMAT_COUNT];
+}
+
+struct pvr_border_color_slots {
+   BITSET_DECLARE(bits, PVR_BORDER_COLOR_TABLE_NR_SLOTS);
+};
+
+/* The slots that views sampled with a border of this format read. Depth and
+ * stencil samplers carry the depth- or stencil-only format of the view.
+ */
+static void pvr_border_color_get_slots(const VkFormat vk_format,
+                                       const bool is_int,
+                                       struct pvr_border_color_slots *slots)
+{
+   static const VkFormat ds_formats[] = {
+      VK_FORMAT_D16_UNORM,         VK_FORMAT_X8_D24_UNORM_PACK32,
+      VK_FORMAT_D32_SFLOAT,        VK_FORMAT_S8_UINT,
+      VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT,
+   };
+
+   BITSET_ZERO(slots->bits);
+
+   if (vk_format_is_depth_or_stencil(vk_format)) {
+      for (uint32_t i = 0; i < ARRAY_SIZE(ds_formats); i++) {
+         const VkFormat ds = ds_formats[i];
+         uint32_t tex_format = ROGUE_TEXSTATE_FORMAT_INVALID;
+
+         if (is_int && vk_format_has_stencil(ds)) {
+            tex_format =
+               pvr_arch_get_tex_format_aspect(ds, VK_IMAGE_ASPECT_STENCIL_BIT);
+         } else if (!is_int && vk_format_has_depth(ds) &&
+                    vk_format_has_depth(vk_format) &&
+                    vk_format_depth_only(ds) ==
+                       vk_format_depth_only(vk_format)) {
+            tex_format =
+               pvr_arch_get_tex_format_aspect(ds, VK_IMAGE_ASPECT_DEPTH_BIT);
+         }
+
+         if (tex_format_is_supported(tex_format))
+            BITSET_SET(slots->bits, tex_format);
+      }
+   } else if (vk_format != VK_FORMAT_UNDEFINED) {
+      const uint32_t tex_format = pvr_arch_get_tex_format(vk_format);
+      const uint32_t slot = vk_format_is_compressed(vk_format)
+                               ? PVR_TEX_FORMAT_COUNT + tex_format
+                               : tex_format;
+
+      if (tex_format != ROGUE_TEXSTATE_FORMAT_INVALID &&
+          slot < PVR_BORDER_COLOR_TABLE_NR_SLOTS &&
+          pvr_border_color_slot_is_supported(slot)) {
+         BITSET_SET(slots->bits, slot);
+      }
+   }
+
+   /* Anything else takes every slot. */
+   if (BITSET_IS_EMPTY(slots->bits)) {
+      for (uint32_t s = 0; s < PVR_BORDER_COLOR_TABLE_NR_SLOTS; s++) {
+         if (pvr_border_color_slot_is_supported(s))
+            BITSET_SET(slots->bits, s);
+      }
+   }
 }
 
 /** Attempt to invert a swizzle.
@@ -617,52 +672,42 @@ static inline void pvr_border_color_swizzle_to_tex_format(
    *color = swizzled_color;
 }
 
-static void
-pvr_border_color_table_fill_entry(struct pvr_border_color_table *const table,
-                                  const uint32_t index,
-                                  const VkFormat vk_format,
-                                  const union pipe_color_union *const color,
-                                  const bool is_int,
-                                  const struct pvr_device_info *const dev_info)
+static void pvr_border_color_pack_slot(
+   struct pvr_border_color_table_value *const dst,
+   const uint32_t slot,
+   const VkFormat vk_format,
+   const union pipe_color_union *const color,
+   const bool is_int,
+   const struct pvr_device_info *const dev_info)
 {
-   struct pvr_border_color_table_entry *const entries = table->table->bo->map;
-   struct pvr_border_color_table_entry *const entry = &entries[index];
+   memset(dst->value, 0, sizeof(dst->value));
 
-   for (enum ROGUE_TEXSTATE_FORMAT tex_format = 0;
-        tex_format < PVR_TEX_FORMAT_COUNT;
-        tex_format++) {
-      if (tex_format_is_supported(tex_format)) {
-         const struct pvr_tex_format_description *const pvr_tex_fmt_desc =
-            get_tex_format_description(tex_format);
-         union pipe_color_union swizzled_color = *color;
-
-         if (vk_format_is_color(vk_format)) {
-            pvr_border_color_swizzle_to_tex_format(&swizzled_color,
-                                                   vk_format,
-                                                   pvr_tex_fmt_desc,
-                                                   is_int);
-         }
-
-         pvr_border_color_table_pack_single(
-            &entry->values[tex_format],
-            &swizzled_color,
-            pvr_tex_fmt_desc,
-            is_int,
-            dev_info);
-      }
+   if (slot >= PVR_TEX_FORMAT_COUNT) {
+      pvr_border_color_table_pack_single_compressed(
+         dst,
+         color,
+         get_tex_format_compressed_description(slot - PVR_TEX_FORMAT_COUNT),
+         is_int,
+         dev_info);
+      return;
    }
 
-   for (enum ROGUE_TEXSTATE_FORMAT_COMPRESSED tex_format = 0;
-        tex_format < PVR_TEX_FORMAT_COUNT;
-        tex_format++) {
-      if (tex_format_compressed_is_supported(tex_format))
-         pvr_border_color_table_pack_single_compressed(
-            &entry->compressed_values[tex_format],
-            color,
-            get_tex_format_compressed_description(tex_format),
-            is_int,
-            dev_info);
+   const struct pvr_tex_format_description *const pvr_tex_fmt_desc =
+      get_tex_format_description(slot);
+   union pipe_color_union swizzled_color = *color;
+
+   if (vk_format_is_color(vk_format)) {
+      pvr_border_color_swizzle_to_tex_format(&swizzled_color,
+                                             vk_format,
+                                             pvr_tex_fmt_desc,
+                                             is_int);
    }
+
+   pvr_border_color_table_pack_single(dst,
+                                      &swizzled_color,
+                                      pvr_tex_fmt_desc,
+                                      is_int,
+                                      dev_info);
 }
 
 VkResult pvr_arch_border_color_table_init(struct pvr_device *const device)
@@ -682,8 +727,6 @@ VkResult pvr_arch_border_color_table_init(struct pvr_device *const device)
 
    VkResult result;
 
-   /* Initialize to ones so ffs can be used to find unused entries. */
-   BITSET_ONES(table->unused_entries);
    simple_mtx_init(&table->mutex, mtx_plain);
 
    result = pvr_bo_alloc(device,
@@ -695,21 +738,23 @@ VkResult pvr_arch_border_color_table_init(struct pvr_device *const device)
    if (result != VK_SUCCESS)
       goto err_out;
 
-   BITSET_CLEAR_RANGE_INSIDE_WORD(table->unused_entries,
-                                  0,
-                                  PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES -
-                                     1);
+   struct pvr_border_color_table_entry *const entries = table->table->bo->map;
 
    for (uint32_t i = 0; i < PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES; i++) {
       const VkClearColorValue color = vk_border_color_value(i);
       const bool is_int = vk_border_color_is_int(i);
 
-      pvr_border_color_table_fill_entry(table,
-                                        i,
-                                        VK_FORMAT_UNDEFINED,
-                                        (const union pipe_color_union *)&color,
-                                        is_int,
-                                        dev_info);
+      for (uint32_t s = 0; s < PVR_BORDER_COLOR_TABLE_NR_SLOTS; s++) {
+         if (!pvr_border_color_slot_is_supported(s))
+            continue;
+
+         pvr_border_color_pack_slot(pvr_border_color_slot(&entries[i], s),
+                                    s,
+                                    VK_FORMAT_UNDEFINED,
+                                    (const union pipe_color_union *)&color,
+                                    is_int,
+                                    dev_info);
+      }
    }
 
    pvr_bo_cpu_unmap(device, table->table);
@@ -726,16 +771,41 @@ err_out:
 void pvr_arch_border_color_table_finish(struct pvr_device *const device)
 {
 #if MESA_DEBUG
-   BITSET_SET_RANGE_INSIDE_WORD(device->border_color_table->unused_entries,
-                                0,
-                                PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES - 1);
-   BITSET_NOT(device->border_color_table->unused_entries);
-   assert(BITSET_IS_EMPTY(device->border_color_table->unused_entries));
+   for (uint32_t i = 0; i < PVR_BORDER_COLOR_TABLE_NR_ENTRIES; i++) {
+      for (uint32_t s = 0; s < PVR_BORDER_COLOR_TABLE_NR_SLOTS; s++)
+         assert(!device->border_color_table->slot_refs[i][s]);
+   }
 #endif
 
    pvr_bo_free(device, device->border_color_table->table);
    simple_mtx_destroy(&device->border_color_table->mutex);
    vk_free(&device->vk.alloc, device->border_color_table);
+}
+
+/* Whether a colour fits an entry: each slot is unused or holds its value.
+ * With shared set, only an entry that already holds all of them fits.
+ */
+static bool pvr_border_color_entry_fits(
+   const struct pvr_border_color_table *const table,
+   const uint32_t index,
+   const struct pvr_border_color_slots *const slots,
+   const struct pvr_border_color_table_value *const values,
+   const bool shared)
+{
+   uint32_t s;
+
+   BITSET_FOREACH_SET (s, slots->bits, PVR_BORDER_COLOR_TABLE_NR_SLOTS) {
+      if (!table->slot_refs[index][s]) {
+         if (shared)
+            return false;
+         continue;
+      }
+
+      if (memcmp(table->host_values[index][s], &values[s], sizeof(values[s])))
+         return false;
+   }
+
+   return true;
 }
 
 static VkResult pvr_border_color_table_create_custom_entry(
@@ -744,12 +814,17 @@ static VkResult pvr_border_color_table_create_custom_entry(
    struct pvr_border_color_table *const table,
    uint32_t *const index_out)
 {
+   const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;
    const bool is_int = vk_border_color_is_int(sampler->vk.border_color);
    VkClearColorValue color = sampler->vk.border_color_value;
    const VkFormat vk_format = sampler->vk.format;
-   bool map_table;
+   struct pvr_border_color_table_value *values;
+   struct pvr_border_color_table_entry *entries;
+   struct pvr_border_color_slots slots;
+   uint32_t index = PVR_BORDER_COLOR_TABLE_NR_ENTRIES;
    VkResult result;
-   int32_t index;
+   bool map_table;
+   uint32_t s;
 
    assert(vk_format != VK_FORMAT_UNDEFINED);
 
@@ -761,64 +836,91 @@ static VkResult pvr_border_color_table_create_custom_entry(
       }
    }
 
-   struct pvr_border_color_key key;
-   memset(&key, 0, sizeof(key));
-   key.format = vk_format;
-   key.color = color;
-   key.is_int = is_int;
+   values = vk_alloc(&device->vk.alloc,
+                     sizeof(*values) * PVR_BORDER_COLOR_TABLE_NR_SLOTS,
+                     8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!values)
+      return vk_error(sampler, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   simple_mtx_lock(&table->mutex);
+   pvr_border_color_get_slots(vk_format, is_int, &slots);
 
-   for (uint32_t i = PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES;
-        i < PVR_BORDER_COLOR_TABLE_NR_ENTRIES;
-        i++) {
-      if (table->refs[i] && !memcmp(&table->keys[i], &key, sizeof(key))) {
-         table->refs[i]++;
-         simple_mtx_unlock(&table->mutex);
-         *index_out = i;
-         return VK_SUCCESS;
-      }
+   BITSET_FOREACH_SET (s, slots.bits, PVR_BORDER_COLOR_TABLE_NR_SLOTS) {
+      pvr_border_color_pack_slot(&values[s],
+                                 s,
+                                 vk_format,
+                                 (const union pipe_color_union *)&color,
+                                 is_int,
+                                 dev_info);
    }
 
-   index = pvr_border_color_table_alloc_entry(table);
-   if (index < 0)
-      goto err_out;
+   simple_mtx_lock(&table->mutex);
 
    map_table = !table->table->bo->map;
 
    if (map_table) {
       result = pvr_bo_cpu_map_unchanged(device, table->table);
       if (result != VK_SUCCESS)
-         goto err_free_entry;
+         goto err_unlock;
    }
 
-   pvr_border_color_table_fill_entry(
-      table,
-      index,
-      vk_format,
-      (const union pipe_color_union *)&color,
-      is_int,
-      &device->pdevice->dev_info);
+   entries = table->table->bo->map;
+
+   /* Prefer an entry that already holds this colour, then any that fits. */
+   for (uint32_t pass = 0; pass < 2; pass++) {
+      for (uint32_t i = PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES;
+           i < PVR_BORDER_COLOR_TABLE_NR_ENTRIES;
+           i++) {
+         if (pvr_border_color_entry_fits(table,
+                                         i,
+                                         &slots,
+                                         values,
+                                         pass == 0)) {
+            index = i;
+            break;
+         }
+      }
+
+      if (index < PVR_BORDER_COLOR_TABLE_NR_ENTRIES)
+         break;
+   }
+
+   if (index < PVR_BORDER_COLOR_TABLE_NR_ENTRIES) {
+      BITSET_FOREACH_SET (s, slots.bits, PVR_BORDER_COLOR_TABLE_NR_SLOTS) {
+         if (!table->slot_refs[index][s]) {
+            memcpy(pvr_border_color_slot(&entries[index], s),
+                   &values[s],
+                   sizeof(values[s]));
+            memcpy(table->host_values[index][s], &values[s], sizeof(values[s]));
+         }
+      }
+   }
 
    if (map_table)
       pvr_bo_cpu_unmap(device, table->table);
 
-   table->keys[index] = key;
-   table->refs[index] = 1;
+   if (index == PVR_BORDER_COLOR_TABLE_NR_ENTRIES) {
+      result = vk_errorf(sampler,
+                         VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                         "Failed to allocate border color table entry");
+      goto err_unlock;
+   }
+
+   BITSET_FOREACH_SET (s, slots.bits, PVR_BORDER_COLOR_TABLE_NR_SLOTS)
+      table->slot_refs[index][s]++;
+
    simple_mtx_unlock(&table->mutex);
+   vk_free(&device->vk.alloc, values);
 
    *index_out = index;
 
    return VK_SUCCESS;
 
-err_free_entry:
-   pvr_border_color_table_free_entry(table, index);
-
-err_out:
+err_unlock:
    simple_mtx_unlock(&table->mutex);
-   return vk_errorf(sampler,
-                    VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                    "Failed to allocate border color table entry");
+   vk_free(&device->vk.alloc, values);
+
+   return result;
 }
 
 VkResult pvr_arch_border_color_table_get_or_create_entry(
@@ -842,14 +944,23 @@ VkResult pvr_arch_border_color_table_get_or_create_entry(
 
 void pvr_arch_border_color_table_release_entry(
    struct pvr_border_color_table *const table,
-   const uint32_t index)
+   const struct pvr_sampler *const sampler)
 {
+   const uint32_t index = sampler->border_color_table_index;
+   struct pvr_border_color_slots slots;
+   uint32_t s;
+
    if (index < PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES)
       return;
 
+   pvr_border_color_get_slots(sampler->vk.format,
+                              vk_border_color_is_int(sampler->vk.border_color),
+                              &slots);
+
    simple_mtx_lock(&table->mutex);
-   assert(table->refs[index] > 0);
-   if (!--table->refs[index])
-      pvr_border_color_table_free_entry(table, index);
+   BITSET_FOREACH_SET (s, slots.bits, PVR_BORDER_COLOR_TABLE_NR_SLOTS) {
+      assert(table->slot_refs[index][s] > 0);
+      table->slot_refs[index][s]--;
+   }
    simple_mtx_unlock(&table->mutex);
 }

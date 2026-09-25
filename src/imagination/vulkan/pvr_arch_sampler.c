@@ -258,7 +258,7 @@ void PVR_PER_ARCH(DestroySampler)(VkDevice _device,
       return;
 
    pvr_arch_border_color_table_release_entry(device->border_color_table,
-                                             sampler->border_color_table_index);
+                                             sampler);
 
    vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
 }
