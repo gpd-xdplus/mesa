@@ -7438,6 +7438,23 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
           fragment_shader_state->pass_type == ROGUE_TA_PASSTYPE_OPAQUE)
          ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
 
+      struct pvr_sub_cmd_gfx *gfx = &cmd_buffer->state.current_sub_cmd->gfx;
+
+      /* Opaque objects with a stencil test, or writing depth into an
+       * attachment with stencil, come out wrong: keep those in order.
+       */
+      if (((ds_state.depth.write_enable &&
+            (ds_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) ||
+           ds_state.stencil.test_enable) &&
+          ispa.passtype == ROGUE_TA_PASSTYPE_OPAQUE)
+         ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
+
+      /* Nor is an opaque object after a non-opaque one kept in order. */
+      if (ispa.passtype != ROGUE_TA_PASSTYPE_OPAQUE)
+         gfx->translucent_seen = true;
+      else if (gfx->translucent_seen)
+         ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
+
       if (skip_fs)
          ispa.passtype = ROGUE_TA_PASSTYPE_OPAQUE;
 
