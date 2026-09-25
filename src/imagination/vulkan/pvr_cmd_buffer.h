@@ -225,6 +225,9 @@ struct pvr_sub_cmd_gfx {
 
    bool empty_cmd;
 
+   /* A non-opaque object was drawn: later objects must not be opaque. */
+   bool translucent_seen;
+
    /* True if any fragment shader used in this sub command uses atomic
     * operations.
     */

@@ -219,7 +219,10 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_border_color_swizzle = true,
       .EXT_image_robustness = true,
       .EXT_pipeline_robustness = true,
-      .EXT_color_write_enable = true,
+      /* Its dynamic state makes every fragment shader read the tile, so no
+       * object is opaque to hidden surface removal.
+       */
+      .EXT_color_write_enable = false,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_clamp_zero_one = true,
@@ -468,7 +471,7 @@ static void pvr_physical_device_get_supported_features(
       .uniformBufferStandardLayout = true,
 
       /* VK_EXT_color_write_enable */
-      .colorWriteEnable = true,
+      .colorWriteEnable = false,
 
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
       .extendedDynamicState = true,
