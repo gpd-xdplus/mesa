@@ -263,7 +263,9 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
 
    if (pco_ref_is_reg(*pdest_from) &&
        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT) {
-      return false;
+      /* Only F16SOP writes the pixel output directly. */
+      if (instr->op != PCO_OP_SOP)
+         return false;
 
       bool has_isp_fb = false;
 
@@ -280,8 +282,13 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
       if (has_isp_fb)
          return false;
 
-      /* Don't move pixout regs into instructions that already use them. */
+      /* Don't move pixout regs into instructions that already use them,
+       * F16SOP aside: it may read and write the same one.
+       */
       pco_foreach_instr_src (psrc, instr) {
+         if (instr->op == PCO_OP_SOP)
+            break;
+
          if (pco_ref_is_reg(*psrc) &&
              pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_PIXOUT) {
             return false;
@@ -386,8 +393,10 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
     * feature/arch-agnostic.
     */
 
+   /* F16SOP reads the pixel output in its S0 slot directly. */
    if (pco_ref_is_reg(*from) &&
-       pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT) {
+       pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT &&
+       !(to_instr->op == PCO_OP_SOP && to == &to_instr->src[0])) {
       return false;
    }
 
