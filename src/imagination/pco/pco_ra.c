@@ -194,6 +194,8 @@ static bool preproc_vecs(pco_func *func)
                                     : PCO_EXEC_CND_E1_ZX,
                      .rpt = pco_ref_get_chans(var));
             *use->ref = dest;
+            /* The copy must be seen to write before the vec in live ranges. */
+            needs_reindex = true;
          } else {
             assert(use->instr->op == PCO_OP_VEC && producer->op == PCO_OP_VEC);
 
