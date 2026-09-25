@@ -183,17 +183,28 @@ pco_ref_nir_alu_src_t(const nir_alu_instr *alu, unsigned src, trans_ctx *tctx)
  * \brief Get caching mode for load intrinsic
  *
  * \param[in] intr Intrinsic instruction.
+ * \param[in] tctx Translation context, or NULL for a TPU (smp) load.
  * \return The load cache mode
  */
-static enum pco_mcu_cache_mode_ld get_ld_cache_mode(nir_intrinsic_instr *intr)
+static enum pco_mcu_cache_mode_ld get_ld_cache_mode(nir_intrinsic_instr *intr,
+                                                    trans_ctx *tctx)
 {
    if (PCO_DEBUG(NO_DMA_CACHE) || !nir_intrinsic_has_access(intr))
       return PCO_MCU_CACHE_MODE_LD_NORMAL;
 
    enum gl_access_qualifier access_qual = nir_intrinsic_access(intr);
 
-   if (access_qual & ACCESS_COHERENT || access_qual & ACCESS_VOLATILE)
+   if (access_qual & ACCESS_COHERENT || access_qual & ACCESS_VOLATILE) {
+      /* DMA atomics execute in the MCU, which a phantom (up to four clusters)
+       * shares; bypassing it misses their results. Scoped to GX6250-class cores.
+       */
+      if (tctx &&
+          PVR_HAS_FEATURE(tctx->pco_ctx->dev_info, slc_mcu_cache_controls) &&
+          PVR_GET_FEATURE_VALUE(tctx->pco_ctx->dev_info, num_clusters, 1U) <= 4)
+         return PCO_MCU_CACHE_MODE_LD_NORMAL;
+
       return PCO_MCU_CACHE_MODE_LD_BYPASS;
+   }
 
    return PCO_MCU_CACHE_MODE_LD_NORMAL;
 }
@@ -846,7 +857,7 @@ static pco_instr *trans_flush_tile_buffer(trans_ctx *tctx,
                        pco_ref_drc(PCO_DRC_0),
                        burst_len,
                        addr,
-                       .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+                       .mcu_cache_mode_ld = get_ld_cache_mode(intr, tctx));
 }
 
 static unsigned fetch_resource_base_reg(const pco_common_data *common,
@@ -1009,7 +1020,7 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
                  pco_ref_drc(PCO_DRC_0),
                  pco_ref_imm8(chans),
                  addr,
-                 .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+                 .mcu_cache_mode_ld = get_ld_cache_mode(intr, tctx));
 }
 
 static pco_instr *trans_load_common_store(trans_ctx *tctx,
@@ -1451,7 +1462,7 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                  pco_ref_drc(PCO_DRC_0),
                  pco_ref_imm8(chans),
                  addr,
-                 .mcu_cache_mode_ld = get_ld_cache_mode(intr)
+                 .mcu_cache_mode_ld = get_ld_cache_mode(intr, tctx)
                );
 }
 
@@ -1469,7 +1480,7 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
                  pco_ref_drc(PCO_DRC_0),
                  pco_ref_imm8(chans),
                  addr,
-                 .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+                 .mcu_cache_mode_ld = get_ld_cache_mode(intr, tctx));
 }
 
 static pco_instr *trans_store_global(trans_ctx *tctx,
@@ -1916,7 +1927,7 @@ static pco_instr *trans_scratch(trans_ctx *tctx,
                     pco_ref_drc(PCO_DRC_0),
                     pco_ref_imm8(chans),
                     addr,
-                    .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+                    .mcu_cache_mode_ld = get_ld_cache_mode(intr, tctx));
    }
 
    unsigned chans = pco_ref_get_chans(data_src);
@@ -2298,7 +2309,7 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    if (smp_flags.wrt)
       pco_instr_set_mcu_cache_mode_st(smp, get_st_cache_mode(intr, tctx));
    else
-      pco_instr_set_mcu_cache_mode_ld(smp, get_ld_cache_mode(intr));
+      pco_instr_set_mcu_cache_mode_ld(smp, get_ld_cache_mode(intr, NULL));
 
    pco_builder_insert_instr(&tctx->b, smp);
 
@@ -2912,7 +2923,7 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
                      pco_ref_drc(PCO_DRC_0),
                      pco_ref_imm8(chans),
                      src[0],
-                     .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+                     .mcu_cache_mode_ld = get_ld_cache_mode(intr, tctx));
 
       break;
    }
@@ -2956,7 +2967,7 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
                            pco_ref_drc(PCO_DRC_0),
                            burst_len,
                            addr,
-                           .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+                           .mcu_cache_mode_ld = get_ld_cache_mode(intr, tctx));
 
       break;
    }
