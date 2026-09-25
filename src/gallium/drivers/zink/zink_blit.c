@@ -416,9 +416,11 @@ zink_blit(struct pipe_context *pctx,
       src_info.src.resource = &use_src->base.b;
    }
 
-   if (src_desc == dst_desc ||
-       src_desc->nr_channels != 4 || src_desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
-       (src_desc->nr_channels == 4 && src_desc->channel[3].type != UTIL_FORMAT_TYPE_VOID)) {
+   /* Copies and vkCmdBlitImage cannot transpose; the blitter's quad can. */
+   if (!info->transpose &&
+       (src_desc == dst_desc ||
+        src_desc->nr_channels != 4 || src_desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+        (src_desc->nr_channels == 4 && src_desc->channel[3].type != UTIL_FORMAT_TYPE_VOID))) {
       /* we can't blit RGBX -> RGBA formats directly since they're emulated
        * so we have to use sampler views
        */
