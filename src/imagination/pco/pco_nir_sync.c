@@ -68,15 +68,62 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned counter_offset = ctx->cnt_seq_offset;
    unsigned sequence_offset = counter_offset + sizeof(uint32_t);
 
-   *ctx->uses_usclib = true;
-
    unsigned num_slots = DIV_ROUND_UP(wg_size, ROGUE_MAX_INSTANCES_PER_TASK);
 
    b->cursor = nir_before_instr(&intr->instr);
-   usclib_barrier(b,
-                  nir_imm_int(b, num_slots),
-                  nir_imm_int(b, counter_offset),
-                  nir_imm_int(b, sequence_offset));
+
+   /* No USC mutex: on a multi-cluster core the sleeping tasks never woke.
+    * Instance 0 of each task arrives atomically; the last bumps the sequence.
+    */
+   nir_def *count_addr = nir_imm_int(b, counter_offset);
+   nir_def *seq_addr = nir_imm_int(b, sequence_offset);
+   nir_def *zero = nir_imm_int(b, 0);
+
+   nir_push_if(b, nir_ieq_imm(b, nir_load_instance_num_pco(b), 0));
+   {
+      /* Read the sequence before arriving, so its bump cannot be missed. */
+      nir_def *seq = nir_shared_atomic(b,
+                                       32,
+                                       seq_addr,
+                                       zero,
+                                       .atomic_op = nir_atomic_op_iadd);
+      nir_def *arrived = nir_shared_atomic(b,
+                                           32,
+                                           count_addr,
+                                           nir_imm_int(b, 1),
+                                           .atomic_op = nir_atomic_op_iadd);
+
+      nir_push_if(b, nir_ieq_imm(b, arrived, num_slots - 1));
+      {
+         /* Last task: empty the count before releasing the others. */
+         nir_shared_atomic(b,
+                           32,
+                           count_addr,
+                           nir_imm_int(b, -(int)num_slots),
+                           .atomic_op = nir_atomic_op_iadd);
+         nir_shared_atomic(b,
+                           32,
+                           seq_addr,
+                           nir_imm_int(b, 1),
+                           .atomic_op = nir_atomic_op_iadd);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_loop *loop = nir_push_loop(b);
+         {
+            nir_def *cur = nir_shared_atomic(b,
+                                             32,
+                                             seq_addr,
+                                             zero,
+                                             .atomic_op = nir_atomic_op_iadd);
+            nir_break_if(b, nir_ine(b, cur, seq));
+         }
+         nir_pop_loop(b, loop);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
    nir_instr_remove(&intr->instr);
    return true;
 }
