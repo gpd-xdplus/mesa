@@ -1248,7 +1248,8 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
 
    if (PVR_HAS_FEATURE(dev_info, zls_subtile)) {
       pvr_csb_pack (stream_ptr, CR_ISP_ZLS_PIXELS, value) {
-         if (job->has_depth_attachment) {
+         /* Separate stencil uses the same extent. */
+         if (job->has_depth_attachment || job->has_stencil_attachment) {
             if (job->ds.has_alignment_transfers) {
                value.x = job->ds.physical_extent.width - 1;
                value.y = job->ds.physical_extent.height - 1;
