@@ -72,6 +72,7 @@ enum pco_debug {
    PCO_DEBUG_NO_DMA_CACHE = BITFIELD64_BIT(8),
    PCO_DEBUG_PREAMBLE = BITFIELD64_BIT(9),
    PCO_DEBUG_NO_UBO_PROMOTE = BITFIELD64_BIT(10),
+   PCO_DEBUG_NO_SOP = BITFIELD64_BIT(11),
 };
 
 extern uint64_t pco_debug;
@@ -1824,6 +1825,9 @@ bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
 bool pco_nir_lower_alu(nir_shader *shader);
 bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
+bool pco_nir_lower_blend_sop(nir_shader *shader,
+                             const pco_fs_data *fs,
+                             nir_lower_blend_options *opts);
 void pco_nir_lower_clip_cull_vars(nir_shader *shader);
 bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_global_2x32(nir_shader *shader);

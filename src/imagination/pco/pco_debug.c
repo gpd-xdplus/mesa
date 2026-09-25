@@ -46,6 +46,7 @@ static const struct debug_named_value pco_debug_options[] = {
    { "no_ubo_promote",
      PCO_DEBUG_NO_UBO_PROMOTE,
      "Read uniform buffers from memory, never from the common store." },
+   { "no_sop", PCO_DEBUG_NO_SOP, "Blend 8-bit targets in F32, not with F16SOP." },
    DEBUG_NAMED_VALUE_END,
 };
 
