@@ -7438,23 +7438,6 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
           fragment_shader_state->pass_type == ROGUE_TA_PASSTYPE_OPAQUE)
          ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
 
-      struct pvr_sub_cmd_gfx *gfx = &cmd_buffer->state.current_sub_cmd->gfx;
-
-      /* Opaque objects with a stencil test, or writing depth into an
-       * attachment with stencil, come out wrong: keep those in order.
-       */
-      if (((ds_state.depth.write_enable &&
-            (ds_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) ||
-           ds_state.stencil.test_enable) &&
-          ispa.passtype == ROGUE_TA_PASSTYPE_OPAQUE)
-         ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
-
-      /* Nor is an opaque object after a non-opaque one kept in order. */
-      if (ispa.passtype != ROGUE_TA_PASSTYPE_OPAQUE)
-         gfx->translucent_seen = true;
-      else if (gfx->translucent_seen)
-         ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
-
       if (skip_fs)
          ispa.passtype = ROGUE_TA_PASSTYPE_OPAQUE;
 
@@ -7571,8 +7554,13 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
       ispctl.upass = pass_info->isp_userpass;
 
       /* TODO: is shader_bo ever NULL? Figure out what to do. */
-      ispctl.tagwritedisable = rasterizer_discard ||
-                               !fragment_shader_state->shader_bo || skip_fs;
+      /* A shader with no visible output must not take the tag: as the
+       * visible opaque object it would be the only one shaded.
+       */
+      ispctl.tagwritedisable =
+         rasterizer_discard || !fragment_shader_state->shader_bo || skip_fs ||
+         (fragment_shader_state->pass_type == ROGUE_TA_PASSTYPE_OPAQUE &&
+          !cmd_buffer->state.gfx_pipeline->fs_data.fs.uses.visible_output);
 
       ispctl.two_sided = is_two_sided;
       ispctl.bpres = header->pres_ispctl_fb || header->pres_ispctl_bb;

@@ -259,6 +259,11 @@ static bool gather_fs_data_pass(struct nir_builder *b,
          pco_nir_blend_load_to_mask(intr->intrinsic);
       break;
 
+   case nir_intrinsic_store_output:
+      if (nir_intrinsic_io_semantics(intr).location >= FRAG_RESULT_DATA0)
+         data->fs.uses.visible_output = true;
+      break;
+
    case nir_intrinsic_load_front_face_op_pco:
       BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_FRONT_FACE);
       break;
@@ -293,6 +298,8 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
 
    data->fs.uses.fbfetch = nir->info.fs.uses_fbfetch_output;
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
+
+   data->fs.uses.visible_output |= nir->info.writes_memory;
 
    data->fs.uses.sample_shading |= nir->info.fs.uses_sample_shading;
    data->fs.uses.sample_shading |= data->fs.uses.sample_locations;
