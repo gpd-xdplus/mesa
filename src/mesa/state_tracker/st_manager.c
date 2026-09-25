@@ -254,8 +254,20 @@ st_framebuffer_validate(struct gl_framebuffer *stfb,
       if (stfb->statts[i] != ST_ATTACHMENT_DEPTH_STENCIL)
          size_idx = i;
    }
-   width = size_idx < 0 ? stfb->Width : textures[size_idx]->width0;
-   height = size_idx < 0 ? stfb->Height : textures[size_idx]->height0;
+   /* Rotated window buffers are allocated transposed; GL sees them logical. */
+   const unsigned rotation = stfb->drawable->rotation;
+   const bool swap_dims = rotation == 90 || rotation == 270;
+   if (size_idx < 0) {
+      width = stfb->Width;
+      height = stfb->Height;
+   } else {
+      width = swap_dims ? textures[size_idx]->height0 : textures[size_idx]->width0;
+      height = swap_dims ? textures[size_idx]->width0 : textures[size_idx]->height0;
+   }
+   if (stfb->Rotation != rotation) {
+      stfb->Rotation = rotation;
+      changed = true;
+   }
 
    for (i = 0; i < stfb->num_statts; i++) {
       struct gl_renderbuffer *rb;
@@ -273,15 +285,23 @@ st_framebuffer_validate(struct gl_framebuffer *stfb,
 
       rb = stfb->Attachment[idx].Renderbuffer;
       assert(rb);
-      if (rb->texture == textures[i] &&
-          rb->Width == textures[i]->width0 &&
-          rb->Height == textures[i]->height0) {
+      const unsigned tex_w =
+         swap_dims ? textures[i]->height0 : textures[i]->width0;
+      const unsigned tex_h =
+         swap_dims ? textures[i]->width0 : textures[i]->height0;
+      if (rb->texture == textures[i] && rb->Width == tex_w &&
+          rb->Height == tex_h) {
          pipe_resource_reference(&textures[i], NULL);
          continue;
       }
 
       u_surface_default_template(&surf_tmpl, textures[i]);
       st_set_ws_renderbuffer_surface(rb, &surf_tmpl);
+      rb->Rotation = rotation;
+      if (swap_dims) {
+         rb->Width = tex_w;
+         rb->Height = tex_h;
+      }
 
       changed = true;
 

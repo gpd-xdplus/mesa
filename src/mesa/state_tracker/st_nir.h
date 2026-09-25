@@ -69,6 +69,9 @@ bool st_nir_lower_wpos_ytransform(struct nir_shader *nir,
                                   struct gl_program *prog,
                                   struct pipe_screen *pscreen);
 
+bool st_nir_lower_prerotate(struct nir_shader *nir, struct gl_program *prog,
+                            bool last_pre_raster);
+
 void st_finalize_nir(struct st_context *st, struct gl_program *prog,
                      struct gl_shader_program *shader_program,
                      struct nir_shader *nir, bool is_before_variants,

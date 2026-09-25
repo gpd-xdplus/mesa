@@ -144,6 +144,8 @@ struct st_context
    GLboolean clamp_frag_color_in_shader;
    GLboolean clamp_vert_color_in_shader;
    bool thread_scheduler_disabled;
+   /** Window framebuffers may be pre-rotated (MESA_PREROTATE). */
+   bool prerotate;
    bool has_etc1;
    bool has_etc2;
    bool transcode_etc;
@@ -229,6 +231,7 @@ struct st_context
       enum mesa_prim stipple_input_prim;
 
       GLuint fb_orientation;
+      unsigned fb_rotation; /**< window pre-rotation, 0, 90 or 270 */
 
       bool enable_sample_locations;
       unsigned sample_locations_samples;

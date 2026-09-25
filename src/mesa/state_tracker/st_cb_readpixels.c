@@ -453,6 +453,10 @@ st_ReadPixels(struct gl_context *ctx, GLint x, GLint y,
    if (rb->TexImage && st->force_compute_based_texture_transfer)
       goto fallback;
 
+   /* A pre-rotated window is read through a transposing map. */
+   if (rb->Rotation)
+      goto fallback;
+
    if (!st->prefer_blit_based_texture_transfer) {
       goto fallback;
    }
