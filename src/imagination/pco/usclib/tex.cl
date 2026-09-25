@@ -14,10 +14,30 @@
 #include "util/u_math.h"
 
 
+/* Stride (linear) images lay word 1 out differently: no base level or depth. */
+static bool
+tex_state_is_stride(uint4 tex_state)
+{
+   uint32_t texstate_image_word0[] = {tex_state.x, tex_state.y};
+   struct ROGUE_TEXSTATE_IMAGE_WORD0 texstate_image_struct;
+
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct);
+
+   return texstate_image_struct.textype == ROGUE_TEXSTATE_TEXTYPE_STRIDE;
+}
+
 uint
 usclib_tex_state_levels(uint4 tex_state)
 {
    uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
+
+   if (tex_state_is_stride(tex_state)) {
+      struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 texstate_stride_struct;
+
+      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_stride_struct);
+      return texstate_stride_struct.num_mip_levels;
+   }
+
    struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
 
    ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
@@ -57,7 +77,7 @@ usclib_tex_state_array_max(uint4 tex_state)
 
    ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
 
-   return texstate_image_struct.depth;
+   return tex_state_is_stride(tex_state) ? 0 : texstate_image_struct.depth;
 }
 
 uint3
@@ -71,11 +91,14 @@ usclib_tex_state_size(uint4 tex_state, uint num_comps, enum glsl_sampler_dim dim
    ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct0);
    ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct1);
 
-   lod += texstate_image_struct1.baselevel;
+   const bool stride = tex_state_is_stride(tex_state);
+
+   if (!stride)
+      lod += texstate_image_struct1.baselevel;
 
    uint3 size_comps = (uint3)(texstate_image_struct0.width + 1,
                               texstate_image_struct0.height + 1,
-                              texstate_image_struct1.depth + 1);
+                              stride ? 1 : texstate_image_struct1.depth + 1);
 
    if (is_array)
       --num_comps;
@@ -101,7 +124,7 @@ usclib_tex_state_base_level(uint4 tex_state)
 
    ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct);
 
-   return texstate_image_struct.baselevel;
+   return tex_state_is_stride(tex_state) ? 0 : texstate_image_struct.baselevel;
 }
 
 bool
