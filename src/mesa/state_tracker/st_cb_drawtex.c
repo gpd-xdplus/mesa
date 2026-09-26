@@ -189,15 +189,22 @@ st_DrawTex(struct gl_context *ctx, GLfloat x, GLfloat y, GLfloat z,
          const GLfloat fb_width = (GLfloat)_mesa_geometric_width(fb);
          const GLfloat fb_height = (GLfloat)_mesa_geometric_height(fb);
 
-         const GLfloat clip_x0 = (GLfloat)(x0 / fb_width * 2.0 - 1.0);
-         const GLfloat clip_y0 = (GLfloat)(y0 / fb_height * 2.0 - 1.0);
-         const GLfloat clip_x1 = (GLfloat)(x1 / fb_width * 2.0 - 1.0);
-         const GLfloat clip_y1 = (GLfloat)(y1 / fb_height * 2.0 - 1.0);
+         const GLfloat cx[4] = { x0, x1, x1, x0 }, cy[4] = { y0, y0, y1, y1 };
 
-         SET_ATTRIB(0, 0, clip_x0, clip_y0, z, 1.0f);   /* lower left */
-         SET_ATTRIB(1, 0, clip_x1, clip_y0, z, 1.0f);   /* lower right */
-         SET_ATTRIB(2, 0, clip_x1, clip_y1, z, 1.0f);   /* upper right */
-         SET_ATTRIB(3, 0, clip_x0, clip_y1, z, 1.0f);   /* upper left */
+         for (unsigned v = 0; v < 4; v++) {
+            GLfloat px = cx[v], py = cy[v], w = fb_width, h = fb_height;
+
+            /* A pre-rotated window: place the corner in the transposed
+             * render target (origin top left), as the viewport path does.
+             */
+            if (_mesa_fb_rotated(fb)) {
+               px = fb->Rotation == 270 ? fb_height - cy[v] : cy[v];
+               py = fb->Rotation == 270 ? fb_width - cx[v] : cx[v];
+               w = fb_height;
+               h = fb_width;
+            }
+            SET_ATTRIB(v, 0, px / w * 2.0f - 1.0f, py / h * 2.0f - 1.0f, z, 1.0f);
+         }
 
          slots[0] = VARYING_SLOT_POS;
       }
@@ -275,9 +282,12 @@ st_DrawTex(struct gl_context *ctx, GLfloat x, GLfloat y, GLfloat z,
    /* viewport state: viewport matching window dims */
    {
       const struct gl_framebuffer *fb = ctx->DrawBuffer;
-      const GLboolean invert = (_mesa_fb_orientation(fb) == Y_0_TOP);
-      const GLfloat wfb = (GLfloat)_mesa_geometric_width(fb);
-      const GLfloat hfb = (GLfloat)_mesa_geometric_height(fb);
+      const bool rotated = _mesa_fb_rotated(fb);
+      const GLboolean invert = !rotated && (_mesa_fb_orientation(fb) == Y_0_TOP);
+      const GLfloat wfb = (GLfloat)(rotated ? _mesa_geometric_height(fb) :
+                                              _mesa_geometric_width(fb));
+      const GLfloat hfb = (GLfloat)(rotated ? _mesa_geometric_width(fb) :
+                                              _mesa_geometric_height(fb));
       struct pipe_viewport_state vp;
       vp.scale[0] =  0.5f * wfb;
       vp.scale[1] = hfb * (invert ? -0.5f : 0.5f);
