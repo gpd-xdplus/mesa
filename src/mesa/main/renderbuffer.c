@@ -714,6 +714,10 @@ _mesa_update_renderbuffer_surface(struct gl_context *ctx,
    } else if (rb->rtt_layered) {
       first_layer = 0;
       last_layer = util_max_layer(rb->texture, level);
+   } else if (!rb->is_rtt && rb->surface.texture == resource) {
+      /* An EGLImage renderbuffer keeps the face or slice it was made from. */
+      first_layer = rb->surface.first_layer;
+      last_layer = rb->surface.last_layer;
    }
    else {
       first_layer =
