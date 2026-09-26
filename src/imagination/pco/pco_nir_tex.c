@@ -1247,10 +1247,20 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
           */
          /* TODO: probably nicest to do this in uscgen? */
 
-         nir_def *write_data_scale =
-            nir_pck_prog_pco(b, write_data, pck_format, .scale = true);
-         nir_def *write_data_noscale =
-            nir_pck_prog_pco(b, write_data, pck_format, .scale = false);
+         /* One word per channel, as in the formatted path above. */
+         nir_def *chan_scale[4], *chan_noscale[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            chan_scale[c] = nir_pck_prog_pco(b,
+                                             nir_channel(b, write_data, c),
+                                             pck_format,
+                                             .scale = true);
+            chan_noscale[c] = nir_pck_prog_pco(b,
+                                               nir_channel(b, write_data, c),
+                                               pck_format,
+                                               .scale = false);
+         }
+         nir_def *write_data_scale = nir_vec(b, chan_scale, 4);
+         nir_def *write_data_noscale = nir_vec(b, chan_noscale, 4);
 
          nir_def *split_lower_scale =
             nir_pck_prog_pco(b,
