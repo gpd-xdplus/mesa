@@ -2674,6 +2674,31 @@ struct pvr_passthrough_src {
    enum mesa_prim prim;
 };
 
+/* A vertex shader need not write gl_Position, but the passthrough GS that
+ * replays it for transform feedback draws what it reads; garbage there locks
+ * up the TA. The value is undefined, so give it a harmless one.
+ */
+static bool pvr_nir_default_position(nir_shader *nir)
+{
+   if (nir->info.outputs_written & VARYING_BIT_POS)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_store_output(&b,
+                    nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f),
+                    nir_imm_int(&b, 0),
+                    .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = (nir_io_semantics){
+                       .location = VARYING_SLOT_POS,
+                       .num_slots = 1,
+                    });
+
+   nir->info.outputs_written |= VARYING_BIT_POS;
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 /* The vertex shader fetches its own attributes and writes its outputs to
  * memory for the next stage.
  */
@@ -2707,6 +2732,7 @@ static void pvr_tess_lower_vs(struct pvr_graphics_pipeline *gfx_pipeline,
 
    pvr_tess_lower_io(nir, nir_var_shader_in | nir_var_shader_out);
 
+   NIR_PASS(_, nir, pvr_nir_default_position);
    if (src)
       src->key = pvr_nir_passthrough_gs_key(mem_ctx, nir, src->prim);
    NIR_PASS(_, nir, nir_lower_system_values);
