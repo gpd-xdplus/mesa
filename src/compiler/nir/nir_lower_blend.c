@@ -822,10 +822,14 @@ nir_blend_advanced(
    /* Unpremultiply */
    nir_def *src_rgb_unpre;
    if (options->rt[rt].src_premultiplied) {
+      /* rgb == a must give exactly 1: the >= 1 tests of the modes depend on it. */
       src_rgb_unpre = nir_bcsel(b,
                                 nir_feq_imm(b, src_a, 0.0),
                                 imm3(b, 0.0),
-                                nir_fdiv(b, src_rgb, src_a));
+                                nir_bcsel(b,
+                                          nir_feq(b, src_rgb, nir_replicate(b, src_a, 3)),
+                                          imm3(b, 1.0),
+                                          nir_fdiv(b, src_rgb, src_a)));
    } else {
       src_rgb_unpre = src_rgb;
    }
@@ -835,7 +839,10 @@ nir_blend_advanced(
       dst_rgb_unpre = nir_bcsel(b,
                                 nir_feq_imm(b, dst_a, 0.0),
                                 imm3(b, 0.0),
-                                nir_fdiv(b, dst_rgb, dst_a));
+                                nir_bcsel(b,
+                                          nir_feq(b, dst_rgb, nir_replicate(b, dst_a, 3)),
+                                          imm3(b, 1.0),
+                                          nir_fdiv(b, dst_rgb, dst_a)));
    } else {
       dst_rgb_unpre = dst_rgb;
    }
