@@ -392,7 +392,9 @@ static VkResult pvr_rt_mta_data_init(struct pvr_device *device,
                                      struct pvr_rt_dataset *rt_dataset)
 {
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-   const uint32_t mta_size = rogue_get_macrotile_array_size(dev_info);
+   /* The PM keeps a macrotile array per render target. */
+   const uint32_t mta_size =
+      rogue_get_macrotile_array_size(dev_info) * rt_dataset->layers;
    const uint32_t num_rt_datas = ARRAY_SIZE(rt_dataset->rt_datas);
    pvr_dev_addr_t dev_addr;
    VkResult result;
