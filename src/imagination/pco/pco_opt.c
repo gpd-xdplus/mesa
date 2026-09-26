@@ -413,6 +413,17 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
       case PCO_OP_ATOMIC:
          return false;
 
+      /* The swap value goes through the movc's fte path; a shared register
+       * there reads wrong, so the compare never matches.
+       */
+      case PCO_OP_CMPXCHG_ATOMIC:
+         return false;
+
+      case PCO_OP_OP_ATOMIC_OFFSET:
+         if (pco_instr_get_atom_op(to_instr) == PCO_ATOM_OP_CMPXCHG)
+            return false;
+         break;
+
       default:
          break;
       }
