@@ -601,6 +601,7 @@ struct pvr_cmd_buffer_state {
 
    /* Emulated tessellation's bump heap, one per command buffer. */
    struct {
+      struct pvr_bo *heap_bo;
       pvr_dev_addr_t heap;
       void *heap_map;
    } tess;

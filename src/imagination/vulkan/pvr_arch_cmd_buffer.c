@@ -219,6 +219,7 @@ static void pvr_cmd_buffer_free_sub_cmds(struct pvr_cmd_buffer *cmd_buffer)
 }
 
 static void pvr_tess_heap_check(struct pvr_cmd_buffer *cmd_buffer);
+static void pvr_tess_heap_put(struct pvr_device *device, struct pvr_bo *bo);
 
 static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
 {
@@ -227,6 +228,10 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
    vk_free(&cmd_buffer->vk.pool->alloc,
            cmd_buffer->state.compute_desc_state.push_set);
    pvr_tess_heap_check(cmd_buffer);
+   if (cmd_buffer->state.tess.heap_bo) {
+      pvr_tess_heap_put(cmd_buffer->device, cmd_buffer->state.tess.heap_bo);
+      cmd_buffer->state.tess.heap_bo = NULL;
+   }
 
    pvr_cmd_buffer_attachments_free(cmd_buffer);
    pvr_cmd_buffer_clear_values_free(cmd_buffer);
@@ -9792,6 +9797,60 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
    Emulated tessellation
  ******************************************************************************/
 
+static VkResult pvr_tess_heap_get(struct pvr_device *device,
+                                  uint64_t size,
+                                  struct pvr_bo **bo_out)
+{
+   struct pvr_bo *found = NULL;
+   struct pvr_bo *stale[PVR_TESS_HEAP_POOL_MAX];
+   uint32_t stale_count = 0;
+
+   simple_mtx_lock(&device->tess_heap_pool_mtx);
+   while (!found && device->tess_heap_pool_count) {
+      struct pvr_bo *bo =
+         device->tess_heap_pool[--device->tess_heap_pool_count];
+      if (bo->size >= size)
+         found = bo;
+      else
+         stale[stale_count++] = bo;
+   }
+   simple_mtx_unlock(&device->tess_heap_pool_mtx);
+
+   for (uint32_t i = 0; i < stale_count; i++)
+      pvr_bo_free(device, stale[i]);
+
+   if (found) {
+      *bo_out = found;
+      return VK_SUCCESS;
+   }
+
+   return pvr_bo_alloc(device,
+                       device->heaps.general_heap,
+                       size,
+                       pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                       PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                       bo_out);
+}
+
+/* Only called once the command buffer can no longer be pending. */
+static void pvr_tess_heap_put(struct pvr_device *device, struct pvr_bo *bo)
+{
+   const uint64_t wanted =
+      p_atomic_read(&device->tess_heap_size) + POLY_HEAP_OVERFLOW_B;
+   bool kept = false;
+
+   simple_mtx_lock(&device->tess_heap_pool_mtx);
+   if (bo->size >= wanted &&
+       device->tess_heap_pool_count < PVR_TESS_HEAP_POOL_MAX) {
+      device->tess_heap_pool[device->tess_heap_pool_count++] = bo;
+      kept = true;
+   }
+   simple_mtx_unlock(&device->tess_heap_pool_mtx);
+
+   if (!kept)
+      pvr_bo_free(device, bo);
+}
+
 /* One heap per command buffer, so submissions in flight never share one. */
 static VkResult pvr_tess_heap(struct pvr_cmd_buffer *cmd_buffer,
                               pvr_dev_addr_t *heap_out)
@@ -9800,23 +9859,23 @@ static VkResult pvr_tess_heap(struct pvr_cmd_buffer *cmd_buffer,
 
    if (!state->tess.heap.addr) {
       const uint32_t size = p_atomic_read(&cmd_buffer->device->tess_heap_size);
-      struct pvr_suballoc_bo *bo;
-      VkResult result =
-         pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
-                                       cmd_buffer->device->heaps.general_heap,
-                                       size + POLY_HEAP_OVERFLOW_B,
-                                       &bo);
+      struct pvr_bo *bo;
+      VkResult result = pvr_tess_heap_get(cmd_buffer->device,
+                                          size + POLY_HEAP_OVERFLOW_B,
+                                          &bo);
       if (result != VK_SUCCESS)
-         return result;
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
 
-      uint8_t *map = pvr_bo_suballoc_get_map_addr(bo);
+      /* A reused heap keeps old data; only the header must be fresh. */
+      uint8_t *map = bo->bo->map;
       *(struct poly_heap *)map = (struct poly_heap){
-         .base = bo->dev_addr.addr + PVR_TESS_HEAP_DATA_OFFSET,
+         .base = bo->vma->dev_addr.addr + PVR_TESS_HEAP_DATA_OFFSET,
          .size = size - PVR_TESS_HEAP_DATA_OFFSET,
       };
       *(uint32_t *)(map + PVR_TESS_HEAP_HIGH_WATER_OFFSET) = 0;
 
-      state->tess.heap = bo->dev_addr;
+      state->tess.heap_bo = bo;
+      state->tess.heap = bo->vma->dev_addr;
       state->tess.heap_map = map;
    }
 

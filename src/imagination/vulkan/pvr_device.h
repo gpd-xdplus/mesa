@@ -60,6 +60,8 @@ struct pvr_compute_query_shader {
 
 #define PVR_CACHE_DISABLE_PIPELINES 64
 
+#define PVR_TESS_HEAP_POOL_MAX 4
+
 struct pvr_device {
    struct vk_device vk;
    struct pvr_instance *instance;
@@ -262,6 +264,13 @@ struct pvr_device {
     * when a completed command buffer is found to have needed more.
     */
    uint32_t tess_heap_size;
+
+   /* Heaps of reset command buffers, reused unzeroed: fresh ones cost a
+    * kernel clear and cache clean of every page.
+    */
+   simple_mtx_t tess_heap_pool_mtx;
+   struct pvr_bo *tess_heap_pool[PVR_TESS_HEAP_POOL_MAX];
+   uint32_t tess_heap_pool_count;
 };
 
 struct pvr_device_memory {

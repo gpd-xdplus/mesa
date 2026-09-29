@@ -926,6 +926,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
             8);
    device->rt_pool_warn = 64;
    simple_mtx_init(&device->rt_submit_mtx, mtx_plain);
+   simple_mtx_init(&device->tess_heap_pool_mtx, mtx_plain);
    simple_mtx_init(&device->precomp.mtx, mtx_plain);
    memset(device->precomp.kernels, 0, sizeof(device->precomp.kernels));
    list_inithead(&device->render_states);
@@ -1040,6 +1041,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_spm_finish_scratch_buffer_store(device);
    pvr_arch_queues_destroy(device);
    simple_mtx_destroy(&device->rt_submit_mtx);
+   for (uint32_t i = 0; i < device->tess_heap_pool_count; i++)
+      pvr_bo_free(device, device->tess_heap_pool[i]);
+   simple_mtx_destroy(&device->tess_heap_pool_mtx);
    pvr_device_finish_tile_buffer_state(device);
    pvr_arch_device_finish_spm_load_state(device);
    pvr_device_finish_graphics_static_clear_state(device);
