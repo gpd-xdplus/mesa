@@ -20,6 +20,8 @@
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_physical_device.h"
+#include "util/half_float.h"
+#include "vk_format.h"
 
 static uint32_t
 pvr_sampler_get_hw_filter_from_vk(const struct pvr_device_info *dev_info,
@@ -78,13 +80,61 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    mag_filter = pCreateInfo->magFilter;
    min_filter = pCreateInfo->minFilter;
 
-   result = pvr_arch_border_color_table_get_or_create_entry(
-      device,
-      sampler,
-      device->border_color_table,
-      &sampler->border_color_table_index);
-   if (result != VK_SUCCESS)
-      goto err_free_sampler;
+   /* Without enhanced border colours the TPU decodes a compressed texture's
+    * border as one block of its format, which cannot hold every colour. Sample
+    * with the exact white and black borders instead and blend in the shader.
+    */
+   bool blend_border =
+      !PVR_HAS_FEATURE(&device->pdevice->dev_info, tpu_border_colour_enhanced) &&
+      sampler->vk.border_color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT &&
+      vk_format_is_compressed(sampler->vk.format);
+
+   sampler->border0_table_index = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+
+   if (blend_border) {
+      const float *c = sampler->vk.border_color_value.float32;
+      /* Built-in entries decode inexactly in compressed slots: use custom
+       * exact white and transparent black entries.
+       */
+      struct pvr_sampler tmp = *sampler;
+      tmp.vk.border_color_value = (VkClearColorValue){ .float32 = { 1, 1, 1, 1 } };
+      result = pvr_arch_border_color_table_get_or_create_entry(
+         device,
+         &tmp,
+         device->border_color_table,
+         &sampler->border_color_table_index);
+      if (result != VK_SUCCESS)
+         goto err_free_sampler;
+
+      tmp.vk.border_color_value = (VkClearColorValue){ .float32 = { 0 } };
+      result = pvr_arch_border_color_table_get_or_create_entry(
+         device,
+         &tmp,
+         device->border_color_table,
+         &sampler->border0_table_index);
+      if (result != VK_SUCCESS) {
+         pvr_arch_border_color_table_release_entry(device->border_color_table,
+                                                   sampler);
+         goto err_free_sampler;
+      }
+
+      sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_RG] =
+         _mesa_float_to_half(c[0]) | ((uint32_t)_mesa_float_to_half(c[1]) << 16);
+      sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_BA] =
+         _mesa_float_to_half(c[2]) | ((uint32_t)_mesa_float_to_half(c[3]) << 16);
+      /* Nonzero meta selects the blend; -0.0 keeps it for a zero colour. */
+      if (!sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_RG] &&
+          !sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_BA])
+         sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_RG] = 0x8000;
+   } else {
+      result = pvr_arch_border_color_table_get_or_create_entry(
+         device,
+         sampler,
+         device->border_color_table,
+         &sampler->border_color_table_index);
+      if (result != VK_SUCCESS)
+         goto err_free_sampler;
+   }
 
    if (PVR_HAS_QUIRK(&device->pdevice->dev_info, 51025)) {
       /* The min/mag filters may need adjustment here, the GPU should decide
@@ -236,6 +286,21 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
           &sampler->descriptor.words[1],
           sizeof(sampler->descriptor.words[1]));
 
+   /* The black-border pair for the shader blend. */
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.words[0], &word0);
+   word0.bordercolor_index = sampler->border0_table_index;
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&sampler->descriptor.border0_words[0],
+                                     &word0);
+   sampler->descriptor.border0_words[1] = sampler->descriptor.words[1];
+
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.gather_words[0],
+                                       &word0);
+   word0.bordercolor_index = sampler->border0_table_index;
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(
+      &sampler->descriptor.border0_gather_words[0],
+      &word0);
+   sampler->descriptor.border0_gather_words[1] = sampler->descriptor.words[1];
+
    *pSampler = pvr_sampler_to_handle(sampler);
 
    return VK_SUCCESS;
@@ -259,6 +324,13 @@ void PVR_PER_ARCH(DestroySampler)(VkDevice _device,
 
    pvr_arch_border_color_table_release_entry(device->border_color_table,
                                              sampler);
+
+   if (sampler->border0_table_index != VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK) {
+      struct pvr_sampler tmp = *sampler;
+      tmp.border_color_table_index = sampler->border0_table_index;
+      pvr_arch_border_color_table_release_entry(device->border_color_table,
+                                                &tmp);
+   }
 
    vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
 }

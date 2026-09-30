@@ -2119,10 +2119,14 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
          state_words = pco_ref_offset(state_words, PCO_IMAGE_META_COUNT);
       }
 
-      /* Gather sampler words come after standard sampler state and metadata. */
+      /* The other sampler states (gather, black border, black-border gather)
+       * follow the standard state and metadata, in flag order.
+       */
       if (smp && nir_intrinsic_flags(intr)) {
-         state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
          state_words = pco_ref_offset(state_words, PCO_SAMPLER_META_COUNT);
+         state_words = pco_ref_offset(state_words,
+                                      nir_intrinsic_flags(intr) *
+                                         ROGUE_NUM_TEXSTATE_DWORDS);
       }
    }
 

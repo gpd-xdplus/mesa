@@ -138,6 +138,10 @@ write_image_sampler(const struct pvr_descriptor_set *set,
             image_sampler_desc.sampler.words[i] |= image_view->sampler_words[i];
             image_sampler_desc.sampler.gather_words[i] |=
                image_view->sampler_words[i];
+            image_sampler_desc.sampler.border0_words[i] |=
+               image_view->sampler_words[i];
+            image_sampler_desc.sampler.border0_gather_words[i] |=
+               image_view->sampler_words[i];
          }
       }
    } else {

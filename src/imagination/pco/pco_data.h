@@ -163,8 +163,11 @@ enum pco_image_meta {
 enum pco_sampler_meta {
    PCO_SAMPLER_META_COMPARE_OP,
    PCO_SAMPLER_META_MIRROR_UV, /* Bit n: axis n is MIRRORED_REPEAT. */
-   PCO_SAMPLER_META_RSVD1,
-   PCO_SAMPLER_META_RSVD2,
+   /* Custom border of a compressed texture as f16 pairs; nonzero means the
+    * shader blends it in from a white and a black border sample.
+    */
+   PCO_SAMPLER_META_BORDER_RG,
+   PCO_SAMPLER_META_BORDER_BA,
 
    PCO_SAMPLER_META_COUNT,
 };
