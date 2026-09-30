@@ -823,6 +823,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.syncobj_type = vk_drm_syncobj_get_type(render_fd);
    drm_ws->base.sync_types[0] = &drm_ws->base.syncobj_type;
    drm_ws->base.sync_types[1] = NULL;
+   drm_ws->base.features.max_job_waits = PVR_WINSYS_JOB_MAX_WAITS;
 
    err = u_rwlock_init(&drm_ws->dmabuf_bo_lock);
    if (err) {

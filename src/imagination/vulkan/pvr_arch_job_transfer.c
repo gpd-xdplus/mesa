@@ -5743,7 +5743,7 @@ pvr_submit_info_flags_init(const struct pvr_device_info *const dev_info,
 static void pvr_transfer_job_ws_submit_info_init(
    struct pvr_transfer_ctx *ctx,
    struct pvr_transfer_submit *submit,
-   struct vk_sync *wait,
+   const struct pvr_winsys_waits *waits,
    struct pvr_winsys_transfer_submit_info *submit_info)
 {
    const struct pvr_device *const device = ctx->device;
@@ -5751,7 +5751,7 @@ static void pvr_transfer_job_ws_submit_info_init(
 
    submit_info->frame_num = device->global_queue_present_count;
    submit_info->job_num = device->global_cmd_buffer_submit_count;
-   submit_info->wait = wait;
+   submit_info->waits = waits ? *waits : (struct pvr_winsys_waits){ 0 };
    submit_info->cmd_count = submit->prep_count;
 
    for (uint32_t i = 0U; i < submit->prep_count; i++) {
@@ -5765,12 +5765,12 @@ static void pvr_transfer_job_ws_submit_info_init(
 
 static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
                                     struct pvr_transfer_submit *submit,
-                                    struct vk_sync *wait,
+                                    const struct pvr_winsys_waits *waits,
                                     struct vk_sync *signal_sync)
 {
    struct pvr_winsys_transfer_submit_info submit_info;
 
-   pvr_transfer_job_ws_submit_info_init(ctx, submit, wait, &submit_info);
+   pvr_transfer_job_ws_submit_info_init(ctx, submit, waits, &submit_info);
 
    return ctx->device->ws->ops->transfer_submit(ctx->ws_ctx,
                                                 &submit_info,
@@ -5780,7 +5780,7 @@ static VkResult pvr_submit_transfer(struct pvr_transfer_ctx *ctx,
 
 static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
                                    struct pvr_transfer_cmd *transfer_cmd,
-                                   struct vk_sync *wait,
+                                   const struct pvr_winsys_waits *waits,
                                    struct vk_sync *signal_sync)
 {
    struct pvr_transfer_prep_data *prep_data = NULL;
@@ -5842,8 +5842,8 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
       /* Submit if we have finished the blit or if we are out of prepares. */
       if (finished || submit->prep_count == ARRAY_SIZE(submit->prep_array)) {
          result = pvr_submit_transfer(ctx,
-                                      submit,
-                                      wait,
+                                     submit,
+                                     waits,
                                       finished ? signal_sync : NULL);
          if (result != VK_SUCCESS)
             return result;
@@ -5861,7 +5861,7 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 
 VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
                                       struct pvr_sub_cmd_transfer *sub_cmd,
-                                      struct vk_sync *wait_sync,
+                                      const struct pvr_winsys_waits *waits,
                                       struct vk_sync *signal_sync)
 {
    list_for_each_entry_safe (struct pvr_transfer_cmd,
@@ -5872,14 +5872,14 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
        * synchronized in submission order. This means only the first kick must
        * wait, and only the last kick need signal.
        */
-      struct vk_sync *first_cmd_wait_sync = NULL;
+      const struct pvr_winsys_waits *first_cmd_waits = NULL;
       struct vk_sync *last_cmd_signal_sync = NULL;
       VkResult result;
 
       if (list_first_entry(sub_cmd->transfer_cmds,
                            struct pvr_transfer_cmd,
                            link) == transfer_cmd) {
-         first_cmd_wait_sync = wait_sync;
+         first_cmd_waits = waits;
       }
 
       if (list_last_entry(sub_cmd->transfer_cmds,
@@ -5890,7 +5890,7 @@ VkResult pvr_arch_transfer_job_submit(struct pvr_transfer_ctx *ctx,
 
       result = pvr_queue_transfer(ctx,
                                   transfer_cmd,
-                                  first_cmd_wait_sync,
+                                  first_cmd_waits,
                                   last_cmd_signal_sync);
       if (result != VK_SUCCESS)
          return result;

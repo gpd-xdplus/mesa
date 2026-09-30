@@ -27,6 +27,8 @@
 #include "drm-uapi/pvr_drm.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
+#include "vk_drm_syncobj.h"
+#include "vk_sync.h"
 
 static enum drm_pvr_ctx_priority
 pvr_drm_from_winsys_priority(enum pvr_winsys_ctx_priority priority)
@@ -41,6 +43,26 @@ pvr_drm_from_winsys_priority(enum pvr_winsys_ctx_priority priority)
    default:
       UNREACHABLE("Invalid winsys context priority.");
    }
+}
+
+/* Appends a wait op per sync; returns the new op count. */
+static inline uint32_t pvr_drm_add_wait_ops(struct drm_pvr_sync_op *ops,
+                                            uint32_t op_count,
+                                            const struct pvr_winsys_waits *waits)
+{
+   assert(waits->count <= PVR_WINSYS_JOB_MAX_WAITS);
+
+   for (uint32_t i = 0; i < waits->count; i++) {
+      assert(!(waits->syncs[i]->flags & VK_SYNC_IS_TIMELINE));
+      ops[op_count++] = (struct drm_pvr_sync_op){
+         .handle = vk_sync_as_drm_syncobj(waits->syncs[i])->syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+         .value = 0,
+      };
+   }
+
+   return op_count;
 }
 
 #endif /* PVR_DRM_JOB_COMMON_H */

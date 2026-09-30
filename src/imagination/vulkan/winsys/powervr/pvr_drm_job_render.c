@@ -487,7 +487,9 @@ VkResult pvr_drm_winsys_render_submit(
    const struct pvr_drm_winsys_rt_dataset *drm_rt_dataset =
       to_pvr_drm_winsys_rt_dataset(submit_info->rt_dataset);
 
-   struct drm_pvr_sync_op geom_sync_ops[2], pr_sync_ops[1], frag_sync_ops[3];
+   struct drm_pvr_sync_op geom_sync_ops[PVR_WINSYS_JOB_MAX_WAITS + 2];
+   struct drm_pvr_sync_op pr_sync_ops[1];
+   struct drm_pvr_sync_op frag_sync_ops[PVR_WINSYS_JOB_MAX_WAITS + 1];
    unsigned num_geom_syncs = 0, num_pr_syncs = 0, num_frag_syncs = 0;
    uint32_t geom_to_pr_syncobj;
 
@@ -525,17 +527,9 @@ VkResult pvr_drm_winsys_render_submit(
 
    /* Geom syncs */
 
-   if (submit_info->geometry.wait) {
-      struct vk_sync *sync = submit_info->geometry.wait;
-
-      assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
-      geom_sync_ops[num_geom_syncs++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
-         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
-                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-         .value = 0,
-      };
-   }
+   num_geom_syncs = pvr_drm_add_wait_ops(geom_sync_ops,
+                                         num_geom_syncs,
+                                         &geom_state->waits);
 
    if (signal_sync_geom) {
       assert(!(signal_sync_geom->flags & VK_SYNC_IS_TIMELINE));
@@ -596,17 +590,9 @@ VkResult pvr_drm_winsys_render_submit(
        * they aren't needed.
        */
 
-      if (submit_info->fragment.wait) {
-         struct vk_sync *sync = submit_info->fragment.wait;
-
-         assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
-         frag_sync_ops[num_frag_syncs++] = (struct drm_pvr_sync_op){
-            .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
-            .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
-                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-            .value = 0,
-         };
-      }
+      num_frag_syncs = pvr_drm_add_wait_ops(frag_sync_ops,
+                                            num_frag_syncs,
+                                            &frag_state->waits);
 
       if (signal_sync_frag) {
          assert(!(signal_sync_frag->flags & VK_SYNC_IS_TIMELINE));
