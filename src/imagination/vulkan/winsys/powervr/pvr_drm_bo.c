@@ -307,7 +307,13 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
    void *map = NULL;
    VkResult result;
 
-   assert(!bo->map);
+   if (bo->map) {
+      if (addr && addr != bo->map)
+         return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+      bo->map_count++;
+      return VK_SUCCESS;
+   }
 
    result = pvr_drm_get_bo_mmap_offset(drm_ws, drm_bo->handle, &offset);
    if (result != VK_SUCCESS)
@@ -327,6 +333,7 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 
    pvr_drm_buffer_acquire(drm_bo);
    bo->map = map;
+   bo->map_count = 1;
 
    return VK_SUCCESS;
 
@@ -340,6 +347,9 @@ VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
    VkResult result;
 
    assert(bo->map);
+
+   if (--bo->map_count > 0)
+      return VK_SUCCESS;
 
    result = pvr_munmap(bo->map, bo->size, reserve);
 
