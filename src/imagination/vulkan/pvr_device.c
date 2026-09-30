@@ -434,8 +434,16 @@ VkResult pvr_AllocateMemory(VkDevice _device,
           !PVR_IS_DEBUG_SET(SLC_MEM))
          ws_flags |= PVR_WINSYS_BO_FLAG_GPU_UNCACHED;
 
+      /* Keep reads just past a buffer at the end of the allocation mapped. */
+      VkDeviceSize bo_size = pAllocateInfo->allocationSize;
+      if (bo_size % device->ws->page_size == 0 ||
+          bo_size % device->ws->page_size >
+             device->ws->page_size - PVR_BUFFER_MEMORY_PADDING_SIZE) {
+         bo_size += PVR_BUFFER_MEMORY_PADDING_SIZE;
+      }
+
       result = device->ws->ops->buffer_create(device->ws,
-                                              pAllocateInfo->allocationSize,
+                                              bo_size,
                                               alignment,
                                               type,
                                               ws_flags,
@@ -1204,17 +1212,8 @@ void pvr_GetBufferMemoryRequirements2(
 
    pMemoryRequirements->memoryRequirements.alignment = buffer->alignment;
 
+   /* The over-read padding is added to the allocation instead. */
    size = buffer->vk.size;
-
-   if (size % device->ws->page_size == 0 ||
-       size % device->ws->page_size >
-          device->ws->page_size - PVR_BUFFER_MEMORY_PADDING_SIZE) {
-      /* TODO: We can save memory by having one extra virtual page mapped
-       * in and having the first and last virtual page mapped to the first
-       * physical address.
-       */
-      size += PVR_BUFFER_MEMORY_PADDING_SIZE;
-   }
 
    /* Use align64 to prevent overflow for large buffers (> 4GB). */
    pMemoryRequirements->memoryRequirements.size =
