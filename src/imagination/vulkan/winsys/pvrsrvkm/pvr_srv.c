@@ -775,6 +775,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
     * doesn't support.
     */
    srv_ws->base.features.supports_threaded_submit = false;
+   srv_ws->base.features.max_job_waits = 1;
 
    result = pvr_srv_memctx_init(srv_ws);
    if (result != VK_SUCCESS)

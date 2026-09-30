@@ -194,7 +194,7 @@ pvr_submit_info_flags_init(const struct pvr_device_info *const dev_info,
 static void pvr_compute_job_ws_submit_info_init(
    struct pvr_compute_ctx *ctx,
    struct pvr_sub_cmd_compute *sub_cmd,
-   struct vk_sync *wait,
+   const struct pvr_winsys_waits *waits,
    struct pvr_winsys_compute_submit_info *submit_info)
 {
    const struct pvr_device *const device = ctx->device;
@@ -205,7 +205,8 @@ static void pvr_compute_job_ws_submit_info_init(
    submit_info->frame_num = device->global_queue_present_count;
    submit_info->job_num = device->global_cmd_buffer_submit_count;
 
-   submit_info->wait = wait;
+   if (waits)
+      submit_info->waits = *waits;
 
    pvr_submit_info_stream_init(ctx, sub_cmd, submit_info);
    pvr_submit_info_ext_stream_init(ctx, submit_info);
@@ -214,13 +215,13 @@ static void pvr_compute_job_ws_submit_info_init(
 
 VkResult pvr_arch_compute_job_submit(struct pvr_compute_ctx *ctx,
                                      struct pvr_sub_cmd_compute *sub_cmd,
-                                     struct vk_sync *wait,
+                                     const struct pvr_winsys_waits *waits,
                                      struct vk_sync *signal_sync)
 {
    struct pvr_winsys_compute_submit_info submit_info;
    struct pvr_device *device = ctx->device;
 
-   pvr_compute_job_ws_submit_info_init(ctx, sub_cmd, wait, &submit_info);
+   pvr_compute_job_ws_submit_info_init(ctx, sub_cmd, waits, &submit_info);
 
 #ifdef PVR_BUILD_ARCH_ROGUE
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {

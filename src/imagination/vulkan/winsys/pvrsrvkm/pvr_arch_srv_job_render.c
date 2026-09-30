@@ -814,9 +814,11 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
       frag_cmd_size = sizeof(frag_cmd);
    }
 
-   if (submit_info->geometry.wait) {
+   /* One wait per job: see max_job_waits. */
+   assert(submit_info->geometry.waits.count <= 1);
+   if (submit_info->geometry.waits.count) {
       struct pvr_srv_sync *srv_wait_sync =
-         to_srv_sync(submit_info->geometry.wait);
+         to_srv_sync(submit_info->geometry.waits.syncs[0]);
 
       if (srv_wait_sync->fd >= 0) {
          in_geom_fd = os_dupfd_cloexec(srv_wait_sync->fd);
@@ -829,9 +831,11 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
       }
    }
 
-   if (submit_info->fragment.wait) {
+   /* One wait per job: see max_job_waits. */
+   assert(submit_info->fragment.waits.count <= 1);
+   if (submit_info->fragment.waits.count) {
       struct pvr_srv_sync *srv_wait_sync =
-         to_srv_sync(submit_info->fragment.wait);
+         to_srv_sync(submit_info->fragment.waits.syncs[0]);
 
       if (srv_wait_sync->fd >= 0) {
          in_frag_fd = os_dupfd_cloexec(srv_wait_sync->fd);

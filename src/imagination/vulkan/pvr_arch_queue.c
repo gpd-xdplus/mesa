@@ -340,6 +340,10 @@ void pvr_arch_queues_destroy(struct pvr_device *device)
    vk_free(&device->vk.alloc, device->queues);
 }
 
+/* *sync as a job's waits: none when it is NULL. */
+#define PVR_WAITS_ONE(sync) \
+   (&(struct pvr_winsys_waits){ .syncs = (sync), .count = *(sync) ? 1U : 0U })
+
 static void pvr_update_job_syncs(struct pvr_device *device,
                                  struct pvr_queue *queue,
                                  struct vk_sync *new_signal_sync,
@@ -444,7 +448,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
       result = pvr_arch_render_job_submit(queue->gfx_ctx,
                                           &sub_cmd->job,
-                                          geom_wait,
+                                          PVR_WAITS_ONE(&geom_wait),
                                           NULL,
                                           kick_sync,
                                           NULL);
@@ -462,7 +466,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
          result = pvr_arch_compute_job_submit(queue->compute_ctx,
                                               &split->compute->compute,
-                                              kick_sync,
+                                              PVR_WAITS_ONE(&kick_sync),
                                               geom_wait);
          if (result != VK_SUCCESS)
             goto err_destroy_frag_sync;
@@ -490,7 +494,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
       result = pvr_arch_render_job_submit(queue->gfx_ctx,
                                           &sub_cmd->job,
-                                          geom_wait,
+                                          PVR_WAITS_ONE(&geom_wait),
                                           NULL,
                                           NULL,
                                           NULL);
@@ -518,8 +522,9 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
    result =
       pvr_arch_render_job_submit(queue->gfx_ctx,
                                  &sub_cmd->job,
-                                 geom_wait,
-                                 queue->next_job_wait_sync[PVR_JOB_TYPE_FRAG],
+                                 PVR_WAITS_ONE(&geom_wait),
+                                 PVR_WAITS_ONE(
+                                    &queue->next_job_wait_sync[PVR_JOB_TYPE_FRAG]),
                                  geom_signal_sync,
                                  frag_signal_sync);
 
@@ -594,7 +599,7 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    result = pvr_arch_compute_job_submit(
       queue->compute_ctx,
       sub_cmd,
-      queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE],
+      PVR_WAITS_ONE(&queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE]),
       sync);
    if (result != VK_SUCCESS) {
       vk_sync_destroy(&device->vk, sync);
@@ -624,7 +629,7 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
    result = pvr_arch_transfer_job_submit(
       queue->transfer_ctx,
       sub_cmd,
-      queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER],
+      PVR_WAITS_ONE(&queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER]),
       sync);
    if (result != VK_SUCCESS) {
       vk_sync_destroy(&device->vk, sync);
@@ -660,7 +665,8 @@ static VkResult pvr_process_query_cmd(struct pvr_device *device,
    result =
       pvr_arch_compute_job_submit(queue->query_ctx,
                                   sub_cmd,
-                                  queue->next_job_wait_sync[PVR_JOB_TYPE_QUERY],
+                                  PVR_WAITS_ONE(
+                                     &queue->next_job_wait_sync[PVR_JOB_TYPE_QUERY]),
                                   sync);
    if (result != VK_SUCCESS) {
       vk_sync_destroy(&device->vk, sync);

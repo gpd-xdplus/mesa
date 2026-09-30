@@ -29,11 +29,12 @@
 
 struct pvr_compute_ctx;
 struct pvr_sub_cmd_compute;
+struct pvr_winsys_waits;
 struct vk_sync;
 
 VkResult PVR_PER_ARCH(compute_job_submit)(struct pvr_compute_ctx *ctx,
                                           struct pvr_sub_cmd_compute *sub_cmd,
-                                          struct vk_sync *wait,
+                                          const struct pvr_winsys_waits *waits,
                                           struct vk_sync *signal_sync);
 
 #define pvr_arch_compute_job_submit PVR_PER_ARCH(compute_job_submit)

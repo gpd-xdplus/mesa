@@ -132,7 +132,7 @@ VkResult pvr_drm_winsys_transfer_submit(
    const struct pvr_drm_winsys_transfer_ctx *drm_ctx =
       to_pvr_drm_winsys_transfer_ctx(ctx);
 
-   struct drm_pvr_sync_op sync_ops[2];
+   struct drm_pvr_sync_op sync_ops[PVR_WINSYS_JOB_MAX_WAITS + 1];
 
    struct drm_pvr_job job_args = {
       .type = DRM_PVR_JOB_TYPE_TRANSFER_FRAG,
@@ -149,17 +149,9 @@ VkResult pvr_drm_winsys_transfer_submit(
 
    assert(submit_info->cmd_count == 1);
 
-   if (submit_info->wait) {
-      struct vk_sync *sync = submit_info->wait;
-
-      assert(!(sync->flags & VK_SYNC_IS_TIMELINE));
-      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
-         .handle = vk_sync_as_drm_syncobj(sync)->syncobj,
-         .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
-                  DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
-         .value = 0,
-      };
-   }
+   job_args.sync_ops.count = pvr_drm_add_wait_ops(sync_ops,
+                                                   job_args.sync_ops.count,
+                                                   &submit_info->waits);
 
    if (signal_sync) {
       assert(!(signal_sync->flags & VK_SYNC_IS_TIMELINE));
