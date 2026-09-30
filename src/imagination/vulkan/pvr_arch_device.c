@@ -735,6 +735,14 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_out;
 
+   /* Shaders embed the physical device's lock page address. */
+   if (ws->cas_lock_addr.addr != pdevice->ws->cas_lock_addr.addr) {
+      result = vk_errorf(instance,
+                         VK_ERROR_INITIALIZATION_FAILED,
+                         "Compare-and-swap lock page not mapped");
+      goto err_pvr_winsys_destroy;
+   }
+
    device = vk_zalloc2(&instance->vk.alloc,
                        pAllocator,
                        sizeof(*device),

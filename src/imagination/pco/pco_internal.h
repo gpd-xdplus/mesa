@@ -48,6 +48,9 @@ typedef struct _pco_ctx {
 
    /** USC library. */
    const nir_shader *usclib;
+
+   /** Address of the compare-and-swap lock words, or 0. */
+   uint64_t cas_lock_addr;
 } pco_ctx;
 
 void pco_setup_spirv_options(
