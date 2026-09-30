@@ -1416,6 +1416,23 @@ pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
    return build_shader(ctx, b.shader, &data);
 }
 
+/* Points a scratch surface's sample at the current layer's copy. */
+static void spm_load_layer_addr(nir_builder *b,
+                                pco_smp_params *params,
+                                nir_def *layer_offset)
+{
+   if (!layer_offset)
+      return;
+
+   nir_def *base = usclib_tex_state_address(b, params->tex_state);
+   nir_def *addr = nir_uadd64_32(b,
+                                 nir_channel(b, base, 0),
+                                 nir_channel(b, base, 1),
+                                 layer_offset);
+   params->addr_lo = nir_channel(b, addr, 0);
+   params->addr_hi = nir_channel(b, addr, 1);
+}
+
 pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
 {
    pco_data data = { 0 };
@@ -1423,10 +1440,11 @@ pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT,
       pco_nir_options(),
-      "spm_load(%u output regs, %u tile buffers, %s)",
+      "spm_load(%u output regs, %u tile buffers, %s%s)",
       props->output_reg_count,
       props->tile_buffer_count,
-      props->is_multisampled ? "ms" : "non-ms");
+      props->is_multisampled ? "ms" : "non-ms",
+      props->layered ? ", layered" : "");
 
    b.shader->info.fs.uses_sample_shading = props->is_multisampled;
 
@@ -1454,6 +1472,17 @@ pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
       .ms_index = ms_index,
    };
 
+   nir_def *layer_offset = NULL;
+   if (props->layered) {
+      nir_def *stride =
+         nir_load_preamble(&b,
+                           1,
+                           32,
+                           .base = pvr_uscgen_spm_layer_stride_data(props));
+      layer_offset = nir_imul(&b, nir_load_layer_id(&b), stride);
+      data.common.uses.usclib = true;
+   }
+
    nir_def *valid_mask = nir_load_savmsk_vm_pco(&b);
    nir_intrinsic_instr *smp;
 
@@ -1466,6 +1495,7 @@ pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
       params.tex_state =
          nir_load_preamble(&b, ROGUE_NUM_TEXSTATE_DWORDS, 32, .base = tex_base);
       params.sample_components = 4;
+      spm_load_layer_addr(&b, &params, layer_offset);
 
       smp = pco_emit_nir_smp(&b, &params);
 
@@ -1525,6 +1555,7 @@ pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
                                         32,
                                         .base = PVR_SPM_LOAD_DATA_REG_TEX);
    params.sample_components = props->output_reg_count;
+   spm_load_layer_addr(&b, &params, layer_offset);
 
    smp = pco_emit_nir_smp(&b, &params);
 

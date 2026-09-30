@@ -107,7 +107,16 @@ VkResult pvr_arch_device_init_spm_load_state(struct pvr_device *device)
 
    struct pvr_spm_load_props props;
 
-   for (unsigned is_multisampled = 0; is_multisampled <= 1; ++is_multisampled) {
+   /* Layered variants are only used under render target arrays. */
+   const unsigned layered_max =
+      PVR_HAS_FEATURE(dev_info, gs_rta_support) ? 1 : 0;
+   const unsigned shader_count =
+      PVR_NUM_SPM_LOAD_SHADERS / 2 * (layered_max + 1);
+
+   for (unsigned v = 0; v < 2 * (layered_max + 1); ++v) {
+      const bool is_multisampled = v & 1;
+      const bool layered = v >> 1;
+
       for (unsigned output_reg_count_log2 = 0; output_reg_count_log2 <= 2;
            ++output_reg_count_log2) {
          unsigned output_reg_count = 1 << output_reg_count_log2;
@@ -116,6 +125,7 @@ VkResult pvr_arch_device_init_spm_load_state(struct pvr_device *device)
             .output_reg_count = output_reg_count,
             .tile_buffer_count = 0,
             .is_multisampled = is_multisampled,
+            .layered = layered,
          };
 
          unsigned u = pvr_uscgen_spm_load_index(&props);
@@ -147,7 +157,7 @@ VkResult pvr_arch_device_init_spm_load_state(struct pvr_device *device)
    mem_ptr = (uint8_t *)pvr_bo_suballoc_get_map_addr(usc_bo);
 
    unsigned offset = 0;
-   for (unsigned u = 0; u < ARRAY_SIZE(shaders); ++u) {
+   for (unsigned u = 0; u < shader_count; ++u) {
       unsigned shader_size = pco_shader_binary_size(shaders[u]);
 
       usc_aligned_offsets[u] = offset;
@@ -158,7 +168,7 @@ VkResult pvr_arch_device_init_spm_load_state(struct pvr_device *device)
 
    /* Upload PDS programs. */
 
-   for (unsigned u = 0; u < ARRAY_SIZE(shaders); ++u) {
+   for (unsigned u = 0; u < shader_count; ++u) {
       pds_kick_aligned_offsets[u] = pds_allocation_size;
       pds_allocation_size +=
          ALIGN_POT(pdsc_program_linked_size(
@@ -180,7 +190,7 @@ VkResult pvr_arch_device_init_spm_load_state(struct pvr_device *device)
 
    mem_ptr = (uint8_t *)pvr_bo_suballoc_get_map_addr(pds_bo);
 
-   for (unsigned u = 0; u < ARRAY_SIZE(shaders); ++u) {
+   for (unsigned u = 0; u < shader_count; ++u) {
       const pvr_dev_addr_t usc_program_dev_addr =
          PVR_DEV_ADDR_OFFSET(usc_bo->dev_addr, usc_aligned_offsets[u]);
 
@@ -208,7 +218,7 @@ VkResult pvr_arch_device_init_spm_load_state(struct pvr_device *device)
    device->spm_load_state.usc_programs = usc_bo;
    device->spm_load_state.pds_programs = pds_bo;
 
-   for (unsigned u = 0; u < ARRAY_SIZE(shaders); ++u)
+   for (unsigned u = 0; u < shader_count; ++u)
       ralloc_free(shaders[u]);
 
    return VK_SUCCESS;
@@ -728,6 +738,12 @@ VkResult pvr_arch_spm_init_eot_state(
 
    memcpy(props.tile_buffer_addrs, tile_buffer_addrs, sizeof(tile_buffer_addrs));
 
+   /* Each layer stores to its own copy of the whole layout above. */
+   for (uint32_t u = 0; u < total_render_target_used; u++) {
+      props.layer_stride_dw[u] =
+         rstate->spm_layer_stride / sizeof(uint32_t);
+   }
+
    result = pvr_arch_eot_program_get(device,
                                      &props,
                                      16,
@@ -783,9 +799,7 @@ pvr_spm_setup_texture_state_words(struct pvr_device *device,
       ALIGN_POT(framebuffer_size.width,
                 ROGUE_CR_PBE_WORD0_MRT0_LINESTRIDE_ALIGNMENT);
 
-   /* We can ignore the framebuffer's layer count since we only support
-    * writing to layer 0.
-    */
+   /* Layer 0's copy; the load shader offsets it for the others. */
    struct pvr_texture_state_info info = {
       .format = pvr_get_format_from_dword_count(dword_count),
       .mem_layout = PVR_MEMLAYOUT_LINEAR,
@@ -895,6 +909,7 @@ VkResult pvr_arch_spm_init_bgobj_state(
       .output_reg_count = dword_count,
       .tile_buffer_count = hw_render->tile_buffers_count,
       .is_multisampled = hw_render->sample_count > 1,
+      .layered = rstate->spm_layer_stride != 0,
    };
 
    /* If there are no output registers, just use the shader for 1 output reg */
@@ -915,6 +930,11 @@ VkResult pvr_arch_spm_init_bgobj_state(
       return result;
 
    mem_ptr = spm_bgobj_state->consts_buffer->bo->map;
+
+   if (props.layered) {
+      mem_ptr[pvr_uscgen_spm_layer_stride_data(&props)] =
+         rstate->spm_layer_stride;
+   }
 
    for (unsigned u = 0; u < hw_render->tile_buffers_count; ++u) {
       unsigned tile_buffer_addr_location = pvr_uscgen_spm_buffer_data(u, true);
