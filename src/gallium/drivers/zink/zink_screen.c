@@ -4085,6 +4085,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    check_base_requirements(screen);
    util_live_shader_cache_init(&screen->shaders, zink_create_gfx_shader_state, zink_delete_shader_state);
+   /* Deleted shaders stay cached so a program relinked from the same sources
+    * finds its zink_shaders, and with them its gfx program and pipelines.
+    */
+   screen->shaders.retain = debug_get_num_option("ZINK_SHADER_RETAIN", 64);
 
    for (unsigned i = 0; i < ARRAY_SIZE(screen->base.nir_options); i++)
       screen->base.nir_options[i] = &screen->nir_options;

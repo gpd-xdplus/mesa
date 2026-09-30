@@ -51,6 +51,7 @@
 
 #include "util/mesa-blake3.h"
 #include "util/simple_mtx.h"
+#include "util/list.h"
 #include "pipe/p_state.h"
 
 #ifdef __cplusplus
@@ -66,11 +67,19 @@ struct util_live_shader_cache {
    void (*destroy_shader)(struct pipe_context *, void *);
 
    unsigned hits, misses;
+
+   /* Shaders whose last reference dropped stay cached, up to retain of
+    * them (oldest out), so a re-created identical shader is a hit.
+    */
+   unsigned retain;
+   unsigned num_zombies;
+   struct list_head zombies;
 };
 
 struct util_live_shader {
    struct pipe_reference reference;
    unsigned char blake3[BLAKE3_KEY_LEN];
+   struct list_head zombie_link;
 };
 
 void
@@ -92,6 +101,10 @@ void
 util_shader_reference(struct pipe_context *ctx,
                       struct util_live_shader_cache *cache,
                       void **dst, void *src);
+
+void
+util_live_shader_cache_flush(struct pipe_context *ctx,
+                             struct util_live_shader_cache *cache);
 
 #ifdef __cplusplus
 }
