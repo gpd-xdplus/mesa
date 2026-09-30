@@ -24,6 +24,8 @@ struct pvr_sampler {
    struct vk_sampler vk;
    struct pvr_sampler_descriptor descriptor;
    uint32_t border_color_table_index;
+   /* Black entry of the shader border blend; builtin when unused. */
+   uint32_t border0_table_index;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_sampler,
