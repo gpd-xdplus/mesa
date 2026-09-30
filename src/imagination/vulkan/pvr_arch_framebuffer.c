@@ -27,6 +27,8 @@
 #include "pvr_rt_dataset.h"
 #include "pvr_spm.h"
 
+#define PVR_SPM_LAYERED_SCRATCH_MAX_SIZE (64ULL * 1024ULL * 1024ULL)
+
 VkResult PVR_PER_ARCH(ppp_state_create)(struct pvr_device *device,
                                         uint32_t width,
                                         uint32_t height,
@@ -139,11 +141,33 @@ pvr_arch_render_state_setup(struct pvr_device *device,
    }
 
    assert(rstate->scratch_buffer_size);
-   result = pvr_spm_scratch_buffer_get_buffer(device,
-                                              rstate->scratch_buffer_size,
-                                              &rstate->scratch_buffer);
-   if (result != VK_SUCCESS)
-      goto err_finish_render_targets;
+
+   /* Under a render target array every layer's tiles get a scratch copy of
+    * their own, within a budget; above it only layer 0 survives, as before.
+    */
+   rstate->spm_layer_stride = 0;
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, gs_rta_support) &&
+       rstate->layers > 1) {
+      const uint64_t stride = ALIGN_POT(rstate->scratch_buffer_size, 256);
+
+      if (stride * rstate->layers <= PVR_SPM_LAYERED_SCRATCH_MAX_SIZE) {
+         result = pvr_spm_scratch_buffer_get_buffer(device,
+                                                    stride * rstate->layers,
+                                                    &rstate->scratch_buffer);
+         if (result == VK_SUCCESS) {
+            rstate->spm_layer_stride = stride;
+            rstate->scratch_buffer_size = stride * rstate->layers;
+         }
+      }
+   }
+
+   if (!rstate->spm_layer_stride) {
+      result = pvr_spm_scratch_buffer_get_buffer(device,
+                                                 rstate->scratch_buffer_size,
+                                                 &rstate->scratch_buffer);
+      if (result != VK_SUCCESS)
+         goto err_finish_render_targets;
+   }
 
    result = pvr_arch_ppp_state_create(device,
                                       rstate->width,

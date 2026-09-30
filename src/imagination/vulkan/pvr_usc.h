@@ -214,6 +214,8 @@ struct pvr_spm_load_props {
    unsigned output_reg_count;
    unsigned tile_buffer_count;
    bool is_multisampled;
+   /* Layer copies are a shared-register stride apart in the scratch buffer. */
+   bool layered;
 };
 
 static inline unsigned pvr_uscgen_spm_buffer_data(unsigned buffer_index,
@@ -248,20 +250,30 @@ static inline unsigned pvr_uscgen_spm_buffer_data(unsigned buffer_index,
    UNREACHABLE("");
 }
 
+/* The layer stride follows the last tile buffer's data. */
 static inline unsigned
-pvr_uscgen_spm_load_data_size(struct pvr_spm_load_props *props)
+pvr_uscgen_spm_layer_stride_data(const struct pvr_spm_load_props *props)
 {
    return PVR_SPM_LOAD_DATA_BUF_TEX_0 +
           props->tile_buffer_count * (ROGUE_NUM_TEXSTATE_DWORDS +
                                       (sizeof(uint64_t) / sizeof(uint32_t)));
 }
 
+static inline unsigned
+pvr_uscgen_spm_load_data_size(struct pvr_spm_load_props *props)
+{
+   return pvr_uscgen_spm_layer_stride_data(props) + (props->layered ? 1 : 0);
+}
+
 pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props);
+
+/* Non-layered variants first, then the layered ones. */
+#define PVR_NUM_SPM_LOAD_SHADERS 40U
 
 #define INDEX(o_r_c, t_b_c, i_m, i)                                        \
    if (props->output_reg_count == o_r_c &&                                 \
        props->tile_buffer_count == t_b_c && props->is_multisampled == i_m) \
-   return i
+   return (props->layered ? PVR_NUM_SPM_LOAD_SHADERS / 2 : 0) + i
 
 inline static unsigned
 pvr_uscgen_spm_load_index(struct pvr_spm_load_props *props)
@@ -294,6 +306,5 @@ pvr_uscgen_spm_load_index(struct pvr_spm_load_props *props)
 }
 #undef INDEX
 
-#define PVR_NUM_SPM_LOAD_SHADERS 20U
 
 #endif /* PVR_USC_H */
