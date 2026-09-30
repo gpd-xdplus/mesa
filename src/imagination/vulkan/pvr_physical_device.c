@@ -759,7 +759,7 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorUniformBuffers = 14,
       .maxPerStageDescriptorStorageBuffers = 16,
       .maxPerStageDescriptorSampledImages = 16,
-      .maxPerStageDescriptorStorageImages = 4,
+      .maxPerStageDescriptorStorageImages = 8,
       .maxPerStageDescriptorInputAttachments = 4,
       .maxPerStageResources = 58,
       /* Per-set minimums count all six stages (tess and geometry exposed). */
@@ -769,7 +769,7 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetStorageBuffers = 6U * 4U,
       .maxDescriptorSetStorageBuffersDynamic = 4U,
       .maxDescriptorSetSampledImages = 6U * 16U,
-      .maxDescriptorSetStorageImages = 6U * 4U,
+      .maxDescriptorSetStorageImages = 6U * 8U,
       .maxDescriptorSetInputAttachments = 4U,
 
       /* Vertex Shader Limits */
