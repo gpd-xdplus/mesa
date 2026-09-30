@@ -326,8 +326,24 @@ static enum pipe_reset_status
 zink_get_device_reset_status(struct pipe_context *pctx)
 {
    struct zink_context *ctx = zink_context(pctx);
+   struct zink_screen *screen = zink_screen(pctx->screen);
 
    enum pipe_reset_status status = PIPE_NO_RESET;
+
+   /* A zero-timeout wait makes the driver check for a reset with no work of
+    * ours pending; a loss seen by a screen-level wait is ours too.
+    */
+   if (ctx->reset.reset && !screen->device_lost) {
+      uint64_t reached = 0;
+      VkSemaphoreWaitInfo wi = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+         .semaphoreCount = 1,
+         .pSemaphores = &screen->sem,
+         .pValues = &reached,
+      };
+      zink_screen_handle_vkresult(screen, VKSCR(WaitSemaphores)(screen->dev, &wi, 0));
+   }
+   check_device_lost(ctx);
 
    if (ctx->is_device_lost) {
       // Since we don't know what really happened to the hardware, just
