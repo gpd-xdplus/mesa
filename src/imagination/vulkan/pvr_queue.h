@@ -28,6 +28,7 @@ struct pvr_compute_ctx;
 struct pvr_transfer_ctx;
 
 #define PVR_QUEUE_MAX_SUBMIT_DEPTH 4
+#define PVR_QUEUE_SYNC_POOL_SIZE 32
 
 /* Syncs that together stand for one dependency. A sync can be in several
  * sets and is destroyed when the last one drops it.
@@ -60,6 +61,10 @@ struct pvr_queue {
     */
    struct vk_sync *submit_done_sync[PVR_QUEUE_MAX_SUBMIT_DEPTH];
    uint32_t submit_depth;
+
+   /* Released syncs, reused before creating new ones. */
+   struct vk_sync *sync_pool[PVR_QUEUE_SYNC_POOL_SIZE];
+   uint32_t sync_pool_count;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

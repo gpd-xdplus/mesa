@@ -113,10 +113,18 @@ static bool pvr_queue_sync_in_use(const struct pvr_queue *queue,
 }
 
 /* Destroys sync unless a set or a submit_done slot still holds it. */
+/* Recycles sync unless a set or a submit_done slot still holds it. A job or
+ * null job that signals a recycled syncobj replaces its old fence.
+ */
 static void pvr_queue_sync_release(struct pvr_queue *queue,
                                    struct vk_sync *sync)
 {
-   if (sync && !pvr_queue_sync_in_use(queue, sync))
+   if (!sync || pvr_queue_sync_in_use(queue, sync))
+      return;
+
+   if (queue->sync_pool_count < ARRAY_SIZE(queue->sync_pool))
+      queue->sync_pool[queue->sync_pool_count++] = sync;
+   else
       vk_sync_destroy(&queue->device->vk, sync);
 }
 
@@ -124,6 +132,11 @@ static VkResult pvr_queue_sync_create(struct pvr_queue *queue,
                                       struct vk_sync **sync_out)
 {
    struct pvr_device *device = queue->device;
+
+   if (queue->sync_pool_count) {
+      *sync_out = queue->sync_pool[--queue->sync_pool_count];
+      return VK_SUCCESS;
+   }
 
    return vk_sync_create(&device->vk,
                          &device->pdevice->ws->syncobj_type,
@@ -168,7 +181,7 @@ static VkResult pvr_queue_sync_merge(struct pvr_queue *queue,
    result =
       device->ws->ops->null_job_submit(device->ws, waits, sync_count, &signal);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, merged);
+      pvr_queue_sync_release(queue, merged);
       goto out_free_waits;
    }
 
@@ -531,6 +544,10 @@ static void pvr_queue_finish(struct pvr_queue *queue)
       pvr_queue_sync_set_reset(queue, &queue->last_job_signal[i], NULL, 0);
    }
 
+   while (queue->sync_pool_count)
+      vk_sync_destroy(&queue->device->vk,
+                      queue->sync_pool[--queue->sync_pool_count]);
+
    pvr_arch_render_ctx_destroy(queue->gfx_ctx);
    pvr_arch_compute_ctx_destroy(queue->query_ctx);
    pvr_arch_compute_ctx_destroy(queue->compute_ctx);
@@ -577,26 +594,22 @@ static void pvr_update_job_syncs(struct pvr_device *device,
                             tag);
 }
 
-static VkResult pvr_split_sync_create(struct pvr_device *device,
+static VkResult pvr_split_sync_create(struct pvr_queue *queue,
                                       struct util_dynarray *syncs,
                                       struct vk_sync **sync_out)
 {
-   VkResult result = vk_sync_create(&device->vk,
-                                    &device->pdevice->ws->syncobj_type,
-                                    0U,
-                                    0UL,
-                                    sync_out);
+   VkResult result = pvr_queue_sync_create(queue, sync_out);
    if (result == VK_SUCCESS)
       util_dynarray_append(syncs, *sync_out);
 
    return result;
 }
 
-static void pvr_split_syncs_destroy(struct pvr_device *device,
+static void pvr_split_syncs_destroy(struct pvr_queue *queue,
                                     struct util_dynarray *syncs)
 {
    util_dynarray_foreach (syncs, struct vk_sync *, sync)
-      vk_sync_destroy(&device->vk, *sync);
+      pvr_queue_sync_release(queue, *sync);
    util_dynarray_fini(syncs);
 }
 
@@ -626,20 +639,12 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       (view_index + job->ds.base_array_layer));
    job->view_state.view_index = view_index;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &geom_signal_sync);
+   result = pvr_queue_sync_create(queue, &geom_signal_sync);
    if (result != VK_SUCCESS)
       return result;
 
    if (job->run_frag) {
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->ws->syncobj_type,
-                              0U,
-                              0UL,
-                              &frag_signal_sync);
+      result = pvr_queue_sync_create(queue, &frag_signal_sync);
       if (result != VK_SUCCESS)
          goto err_destroy_geom_sync;
    }
@@ -656,7 +661,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       struct vk_sync *kick_sync = NULL;
 
       if (split->compute) {
-         result = pvr_split_sync_create(device, &split_syncs, &kick_sync);
+         result = pvr_split_sync_create(queue, &split_syncs, &kick_sync);
          if (result != VK_SUCCESS)
             goto err_destroy_frag_sync;
       }
@@ -678,7 +683,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
          goto err_destroy_frag_sync;
 
       if (split->compute) {
-         result = pvr_split_sync_create(device, &split_syncs, &split_wait);
+         result = pvr_split_sync_create(queue, &split_syncs, &split_wait);
          if (result != VK_SUCCESS)
             goto err_destroy_frag_sync;
 
@@ -764,17 +769,16 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
    /* FIXME: DoShadowLoadOrStore() */
 
-   pvr_split_syncs_destroy(device, &split_syncs);
+   pvr_split_syncs_destroy(queue, &split_syncs);
 
    return VK_SUCCESS;
 
 err_destroy_frag_sync:
    job->ctrl_stream_addr = whole_ctrl_stream_addr;
-   pvr_split_syncs_destroy(device, &split_syncs);
-   if (frag_signal_sync)
-      vk_sync_destroy(&device->vk, frag_signal_sync);
+   pvr_split_syncs_destroy(queue, &split_syncs);
+   pvr_queue_sync_release(queue, frag_signal_sync);
 err_destroy_geom_sync:
-   vk_sync_destroy(&device->vk, geom_signal_sync);
+   pvr_queue_sync_release(queue, geom_signal_sync);
 
    return result;
 }
@@ -812,11 +816,7 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    struct vk_sync *sync;
    VkResult result;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
+   result = pvr_queue_sync_create(queue, &sync);
    if (result != VK_SUCCESS)
       return result;
 
@@ -826,7 +826,7 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
       &waits,
       sync);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
+      pvr_queue_sync_release(queue, sync);
       return result;
    }
 
@@ -844,11 +844,7 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
    struct vk_sync *sync;
    VkResult result;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
+   result = pvr_queue_sync_create(queue, &sync);
    if (result != VK_SUCCESS)
       return result;
 
@@ -858,7 +854,7 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
       &waits,
       sync);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
+      pvr_queue_sync_release(queue, sync);
       return result;
    }
 
@@ -882,11 +878,7 @@ static VkResult pvr_process_query_cmd(struct pvr_device *device,
     * commands?
     */
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &sync);
+   result = pvr_queue_sync_create(queue, &sync);
    if (result != VK_SUCCESS)
       return result;
 
@@ -896,7 +888,7 @@ static VkResult pvr_process_query_cmd(struct pvr_device *device,
                                   &waits,
                                   sync);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
+      pvr_queue_sync_release(queue, sync);
       return result;
    }
 
@@ -1420,7 +1412,7 @@ static VkResult pvr_process_queue_signals(struct pvr_queue *queue,
       }
 
       if (sync_count != 1)
-         vk_sync_destroy(&device->vk, merged);
+         pvr_queue_sync_release(queue, merged);
 
       if (result != VK_SUCCESS)
          return result;
