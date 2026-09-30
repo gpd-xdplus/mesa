@@ -51,6 +51,8 @@ struct pvr_render_state {
 
    uint64_t scratch_buffer_size;
    struct pvr_spm_scratch_buffer *scratch_buffer;
+   /* Bytes between layers' copies in the scratch buffer; 0: layer 0 only. */
+   uint64_t spm_layer_stride;
 
    uint32_t render_count;
    struct pvr_spm_eot_state *spm_eot_state_per_render;
