@@ -857,6 +857,16 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
                 */
                value = nir_pad_vector_imm_int(b, value, 0, 4);
 
+               /* Zink halves clip z on the last vertex stage before this
+                * capture; GL feedback wants the shader's own value.
+                */
+               if (output.location == VARYING_SLOT_POS) {
+                  nir_def *z = nir_channel(b, value, 2);
+                  nir_def *w = nir_channel(b, value, 3);
+                  value = nir_vector_insert_imm(
+                     b, value, nir_fsub(b, nir_fadd(b, z, z), w), 2);
+               }
+
                nir_def *addr = poly_xfb_vertex_address(
                   b, nir_load_geometry_param_buffer_poly(b), index,
                   nir_imm_int(b, buffer), nir_imm_int(b, stride),
