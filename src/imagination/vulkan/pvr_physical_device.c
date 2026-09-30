@@ -826,7 +826,8 @@ static bool pvr_physical_device_get_properties(
       },
 
       /* Rasterization Limits */
-      .subPixelPrecisionBits = 4U,
+      /* The rasterizer snaps vertices to 1/256 pixel. */
+      .subPixelPrecisionBits = 8U,
       .subTexelPrecisionBits = 8U,
       .mipmapPrecisionBits = 8U,
 
