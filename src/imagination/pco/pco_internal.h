@@ -76,6 +76,7 @@ enum pco_debug {
    PCO_DEBUG_PREAMBLE = BITFIELD64_BIT(9),
    PCO_DEBUG_NO_UBO_PROMOTE = BITFIELD64_BIT(10),
    PCO_DEBUG_NO_SOP = BITFIELD64_BIT(11),
+   PCO_DEBUG_CAS_MUTEX = BITFIELD64_BIT(12),
 };
 
 extern uint64_t pco_debug;
@@ -1826,7 +1827,7 @@ bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
 bool pco_nir_lower_alu(nir_shader *shader);
-bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
+bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_blend_sop(nir_shader *shader,
                              const pco_fs_data *fs,

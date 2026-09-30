@@ -1713,21 +1713,14 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
    UNREACHABLE("");
 }
 
-static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
-                                      nir_intrinsic_instr *intr,
-                                      pco_ref dest,
-                                      pco_ref desc_elem_src,
-                                      pco_ref offset_src,
-                                      pco_ref data_src)
+/* Address of an SSBO element: descriptor base + offset + dynamic offset. */
+static void trans_ssbo_addr(trans_ctx *tctx,
+                            nir_intrinsic_instr *intr,
+                            pco_ref desc_elem_src,
+                            pco_ref offset_src,
+                            pco_ref addr_out[2])
 {
    const pco_common_data *common = &tctx->shader->data.common;
-
-   enum pco_atom_op atom_op = to_atom_op(nir_intrinsic_atomic_op(intr));
-   /* Should have been lowered. */
-   assert(atom_op != PCO_ATOM_OP_CMPXCHG);
-
-   unsigned chans = pco_ref_get_chans(dest);
-   unsigned bits = pco_ref_get_bits(dest);
 
    bool is_dynidx = !nir_src_is_const(intr->src[0]);
    uint32_t packed_desc;
@@ -1788,10 +1781,7 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
                 pco_ref_null(),
                 .s = true);
 
-   pco_ref addr_data_comps_dyn_off[3] = {
-      [2] = data_src,
-   };
-   pco_ref_new_ssa_addr_comps(tctx->func, addr_data_comps_dyn_off);
+   pco_ref_new_ssa_addr_comps(tctx->func, addr_out);
 
    pco_ref dyn_off_reg = pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED);
    dyn_off_reg = pco_ref_offset(dyn_off_reg, 3);
@@ -1810,13 +1800,34 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
    }
 
    pco_add64_32(&tctx->b,
-                addr_data_comps_dyn_off[0],
-                addr_data_comps_dyn_off[1],
+                addr_out[0],
+                addr_out[1],
                 addr_comps[0],
                 addr_comps[1],
                 dyn_off_reg,
                 pco_ref_null(),
                 .s = true);
+}
+
+static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
+                                      nir_intrinsic_instr *intr,
+                                      pco_ref dest,
+                                      pco_ref desc_elem_src,
+                                      pco_ref offset_src,
+                                      pco_ref data_src)
+{
+   enum pco_atom_op atom_op = to_atom_op(nir_intrinsic_atomic_op(intr));
+   /* Should have been lowered. */
+   assert(atom_op != PCO_ATOM_OP_CMPXCHG);
+
+   unsigned chans = pco_ref_get_chans(dest);
+   unsigned bits = pco_ref_get_bits(dest);
+
+   pco_ref addr_data_comps_dyn_off[3] = {
+      [2] = data_src,
+   };
+   trans_ssbo_addr(tctx, intr, desc_elem_src, offset_src,
+                   addr_data_comps_dyn_off);
 
    pco_ref addr_data = pco_ref_new_ssa_addr_data(tctx->func, chans);
    pco_vec(&tctx->b,
@@ -2906,6 +2917,14 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_global_atomic_pco:
       instr = trans_global_atomic_buffer(tctx, intr, dest, src[0]);
       break;
+
+   case nir_intrinsic_load_ssbo_address: {
+      assert(pco_ref_get_chans(dest) == 2);
+      pco_ref addr_comps[2];
+      trans_ssbo_addr(tctx, intr, src[0], src[1], addr_comps);
+      instr = pco_vec(&tctx->b, dest, ARRAY_SIZE(addr_comps), addr_comps);
+      break;
+   }
 
    case nir_intrinsic_is_null_descriptor:
       instr = trans_is_null_desc(tctx, intr, dest, src[0]);
