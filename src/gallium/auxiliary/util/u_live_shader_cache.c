@@ -57,6 +57,9 @@ util_live_shader_cache_init(struct util_live_shader_cache *cache,
    cache->hashtable = _mesa_hash_table_create(NULL, key_hash, key_equals);
    cache->create_shader = create_shader;
    cache->destroy_shader = destroy_shader;
+   cache->retain = 0;
+   cache->num_zombies = 0;
+   list_inithead(&cache->zombies);
 }
 
 void
@@ -121,7 +124,13 @@ util_live_shader_cache_get(struct pipe_context *ctx,
 
    /* Increase the refcount. */
    if (shader) {
-      pipe_reference(NULL, &shader->reference);
+      if (!list_is_empty(&shader->zombie_link)) {
+         /* The cache's own reference becomes the caller's. */
+         list_delinit(&shader->zombie_link);
+         cache->num_zombies--;
+      } else {
+         pipe_reference(NULL, &shader->reference);
+      }
       cache->hits++;
    }
    simple_mtx_unlock(&cache->lock);
@@ -145,6 +154,7 @@ util_live_shader_cache_get(struct pipe_context *ctx,
 
    pipe_reference_init(&shader->reference, 1);
    memcpy(shader->blake3, blake3, sizeof(blake3));
+   list_inithead(&shader->zombie_link);
 
    simple_mtx_lock(&cache->lock);
    /* The same shader might have been created in parallel. This is rare.
@@ -178,8 +188,30 @@ util_shader_reference(struct pipe_context *ctx,
    struct util_live_shader *dst_shader = (struct util_live_shader*)*dst;
    struct util_live_shader *src_shader = (struct util_live_shader*)src;
 
+   struct util_live_shader *evict = NULL;
+
    simple_mtx_lock(&cache->lock);
-   bool destroy = pipe_reference(&dst_shader->reference, &src_shader->reference);
+   bool destroy = false;
+   if (src_shader)
+      pipe_reference(NULL, &src_shader->reference);
+   if (dst_shader) {
+      if (cache->retain && p_atomic_read(&dst_shader->reference.count) == 1) {
+         /* Keep the last reference as the cache's own. */
+         list_addtail(&dst_shader->zombie_link, &cache->zombies);
+         if (++cache->num_zombies > cache->retain) {
+            evict = list_first_entry(&cache->zombies, struct util_live_shader,
+                                     zombie_link);
+            list_delinit(&evict->zombie_link);
+            cache->num_zombies--;
+            struct hash_entry *entry =
+               _mesa_hash_table_search(cache->hashtable, evict->blake3);
+            assert(entry);
+            _mesa_hash_table_remove(cache->hashtable, entry);
+         }
+      } else {
+         destroy = pipe_reference(&dst_shader->reference, NULL);
+      }
+   }
    if (destroy) {
       struct hash_entry *entry = _mesa_hash_table_search(cache->hashtable,
                                                          dst_shader->blake3);
@@ -190,6 +222,32 @@ util_shader_reference(struct pipe_context *ctx,
 
    if (destroy)
       cache->destroy_shader(ctx, dst_shader);
+   if (evict)
+      cache->destroy_shader(ctx, evict);
 
    *dst = src;
+}
+
+/* Destroys the retained shaders; the driver calls it while a context of the
+ * cache's screen still exists.
+ */
+void
+util_live_shader_cache_flush(struct pipe_context *ctx,
+                             struct util_live_shader_cache *cache)
+{
+   simple_mtx_lock(&cache->lock);
+   while (!list_is_empty(&cache->zombies)) {
+      struct util_live_shader *shader =
+         list_first_entry(&cache->zombies, struct util_live_shader, zombie_link);
+      list_delinit(&shader->zombie_link);
+      cache->num_zombies--;
+      struct hash_entry *entry =
+         _mesa_hash_table_search(cache->hashtable, shader->blake3);
+      assert(entry);
+      _mesa_hash_table_remove(cache->hashtable, entry);
+      simple_mtx_unlock(&cache->lock);
+      cache->destroy_shader(ctx, shader);
+      simple_mtx_lock(&cache->lock);
+   }
+   simple_mtx_unlock(&cache->lock);
 }
