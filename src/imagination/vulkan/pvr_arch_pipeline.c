@@ -2674,9 +2674,9 @@ struct pvr_passthrough_src {
    enum mesa_prim prim;
 };
 
-/* A vertex shader need not write gl_Position, but the passthrough GS that
- * replays it for transform feedback draws what it reads; garbage there locks
- * up the TA. The value is undefined, so give it a harmless one.
+/* The last vertex stage need not write gl_Position, but the passthrough GS
+ * that replays it for transform feedback draws what it reads; garbage there
+ * locks up the TA. The value is undefined, so give it a harmless one.
  */
 static bool pvr_nir_default_position(nir_shader *nir)
 {
@@ -2842,8 +2842,10 @@ static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
       }
 
       pvr_tess_lower_io(nir, nir_var_shader_in | nir_var_shader_out);
-      if (src)
+      if (src) {
+         NIR_PASS(_, nir, pvr_nir_default_position);
          src->key = pvr_nir_passthrough_gs_key(mem_ctx, nir, src->prim);
+      }
    } else {
       pvr_tess_lower_io(nir, nir_var_shader_in);
    }
