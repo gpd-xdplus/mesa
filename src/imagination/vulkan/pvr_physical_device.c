@@ -761,7 +761,8 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorSampledImages = 16,
       .maxPerStageDescriptorStorageImages = 8,
       .maxPerStageDescriptorInputAttachments = 4,
-      .maxPerStageResources = 58,
+      /* Spec minimum: the per-stage limits plus colour attachments. */
+      .maxPerStageResources = 62,
       /* Per-set minimums count all six stages (tess and geometry exposed). */
       .maxDescriptorSetSamplers = 6U * 16U,
       .maxDescriptorSetUniformBuffers = 6U * 12U,
