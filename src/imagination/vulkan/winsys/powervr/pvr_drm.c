@@ -117,6 +117,9 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
       .handle = drm_ws->vm_context,
    };
 
+   if (drm_ws->cas_lock_vma)
+      pvr_winsys_helper_free_cas_lock_memory(drm_ws->cas_lock_vma);
+
    pvr_winsys_helper_free_static_memory(drm_ws->general_vma,
                                         drm_ws->pds_vma,
                                         drm_ws->usc_vma);
@@ -705,7 +708,7 @@ static VkResult pvr_drm_setup_heaps(struct pvr_drm_winsys *const drm_ws)
       const pvr_dev_addr_t base_addr = PVR_DEV_ADDR(array[i].base);
       const pvr_dev_addr_t vma_heap_begin_addr =
          PVR_DEV_ADDR_OFFSET(base_addr, static_data_descriptions[i].total_size);
-      const uint64_t vma_heap_size =
+      uint64_t vma_heap_size =
          array[i].size - static_data_descriptions[i].total_size;
 
       /* Optional heaps */
@@ -748,6 +751,18 @@ static VkResult pvr_drm_setup_heaps(struct pvr_drm_winsys *const drm_ws)
 
       winsys_heaps[i]->static_data_offsets =
          static_data_descriptions[i].offsets;
+
+      /* The lock page sits 2 MiB below the general heap's end, and that 2 MiB
+       * is kept from the allocator. The kernel sizes a map's page-table
+       * prealloc from the end address, which underflows for a map ending on
+       * a 1 GiB boundary (the heap end) and OOMs the system.
+       */
+      if (i == DRM_PVR_HEAP_GENERAL && vma_heap_size > PVR_CAS_LOCK_RESERVE) {
+         vma_heap_size -= PVR_CAS_LOCK_RESERVE;
+         drm_ws->base.cas_lock_addr =
+            PVR_DEV_ADDR_OFFSET(base_addr,
+                                array[i].size - PVR_CAS_LOCK_RESERVE);
+      }
 
       util_vma_heap_init(&winsys_heaps[i]->vma_heap,
                          vma_heap_begin_addr.addr,
@@ -878,6 +893,17 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                                                  drm_ws->usc_vma);
    if (result != VK_SUCCESS)
       goto err_pvr_free_static_memory;
+
+   /* Without the page, shaders fall back to the mutex emulation. */
+   if (drm_ws->base.cas_lock_addr.addr &&
+       pvr_winsys_helper_allocate_cas_lock_memory(&drm_ws->base,
+                                                  pvr_drm_heap_alloc_carveout,
+                                                  &drm_ws->general_heap.base,
+                                                  &drm_ws->cas_lock_vma) !=
+          VK_SUCCESS) {
+      drm_ws->base.cas_lock_addr = PVR_DEV_ADDR_INVALID;
+      drm_ws->cas_lock_vma = NULL;
+   }
 
    *ws_out = &drm_ws->base;
 

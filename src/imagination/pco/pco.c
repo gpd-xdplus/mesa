@@ -72,6 +72,17 @@ void pco_ctx_setup_usclib(pco_ctx *ctx, const void *data, unsigned size)
 }
 
 /**
+ * \brief Sets the device address of the compare-and-swap lock words.
+ *
+ * \param[in,out] ctx PCO compiler context.
+ * \param[in] addr Address of PCO_CAS_LOCK_COUNT zeroed words, or 0 for none.
+ */
+void pco_ctx_set_cas_lock_addr(pco_ctx *ctx, uint64_t addr)
+{
+   ctx->cas_lock_addr = addr;
+}
+
+/**
  * \brief Updates the device info for a PCO compiler context.
  *
  * \param[in,out] ctx PCO compiler context.
