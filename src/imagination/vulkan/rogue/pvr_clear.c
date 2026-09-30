@@ -502,6 +502,16 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
    if (result != VK_SUCCESS)
       goto err_free_vertices_buffer;
 
+   if (PVR_HAS_FEATURE(dev_info, gs_rta_support)) {
+      result = pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
+         device,
+         state->usc_multi_layer_vertex_shader_bo,
+         state->vertices_bo,
+         &state->rta_pds);
+      if (result != VK_SUCCESS)
+         goto err_free_pds_program;
+   }
+
    pvr_device_setup_graphics_static_clear_ppp_base(&state->ppp_base);
    pvr_device_setup_graphics_static_clear_ppp_templates(state->ppp_templates);
 
@@ -511,7 +521,7 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (state_buffer == NULL) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_free_pds_program;
+      goto err_free_rta_pds_program;
    }
 
    /* TODO: The difference between the large and normal words is only the last
@@ -555,6 +565,9 @@ err_free_vdm_state:
    /* Cast away the const :( */
    vk_free(&device->vk.alloc, (void *)state->vdm_words);
 
+err_free_rta_pds_program:
+   pvr_bo_suballoc_free(state->rta_pds.pvr_bo);
+
 err_free_pds_program:
    pvr_bo_suballoc_free(state->pds.pvr_bo);
 
@@ -585,6 +598,7 @@ void pvr_device_finish_graphics_static_clear_state(struct pvr_device *device)
    /* Cast away the const :( */
    vk_free(&device->vk.alloc, (void *)state->vdm_words);
 
+   pvr_bo_suballoc_free(state->rta_pds.pvr_bo);
    pvr_bo_suballoc_free(state->pds.pvr_bo);
    pvr_bo_suballoc_free(state->vertices_bo);
    pvr_bo_suballoc_free(state->usc_vertex_shader_bo);
