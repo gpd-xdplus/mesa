@@ -31,6 +31,7 @@
 #include "pvr_winsys.h"
 #include "util/macros.h"
 #include "util/rwlock.h"
+#include "util/simple_mtx.h"
 #include "util/sparse_array.h"
 
 struct pvr_drm_winsys_heap {
@@ -86,6 +87,10 @@ struct pvr_drm_winsys {
    struct pvr_winsys_vma *general_vma;
 
    uint32_t vm_context;
+
+   /* Scratch timeline for null jobs with several waits; 0 until first use. */
+   simple_mtx_t null_job_mtx;
+   uint32_t null_job_syncobj;
 };
 
 /*******************************************

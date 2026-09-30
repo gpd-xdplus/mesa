@@ -128,6 +128,10 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
              &destroy_vm_context_args,
              VK_ERROR_UNKNOWN);
 
+   if (drm_ws->null_job_syncobj)
+      drmSyncobjDestroy(ws->render_fd, drm_ws->null_job_syncobj);
+   simple_mtx_destroy(&drm_ws->null_job_mtx);
+
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
 
@@ -825,6 +829,8 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.sync_types[1] = NULL;
    drm_ws->base.features.max_job_waits = PVR_WINSYS_JOB_MAX_WAITS;
 
+   simple_mtx_init(&drm_ws->null_job_mtx, mtx_plain);
+
    err = u_rwlock_init(&drm_ws->dmabuf_bo_lock);
    if (err) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -897,6 +903,7 @@ err_util_sparse_array_finish_bo_map:
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
 
 err_vk_free_drm_ws:
+   simple_mtx_destroy(&drm_ws->null_job_mtx);
    vk_free(alloc, drm_ws);
 
 err_out:
