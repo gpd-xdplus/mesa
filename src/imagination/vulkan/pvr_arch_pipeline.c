@@ -36,6 +36,7 @@
 #include "compiler/shader_enums.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "nir/nir.h"
+#include "nir/nir_deref.h"
 #include "nir/nir_lower_blend.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
@@ -2777,6 +2778,86 @@ static void pvr_tess_lower_vs(struct pvr_graphics_pipeline *gfx_pipeline,
    memset(&data->cs, 0, sizeof(data->cs));
 }
 
+/* True if nothing between load and store in their block may write memory. */
+static bool pvr_no_write_between(nir_instr *load, nir_instr *store)
+{
+   if (load->block != store->block)
+      return false;
+
+   for (nir_instr *instr = nir_instr_next(load); instr != store;
+        instr = nir_instr_next(instr)) {
+      if (!instr)
+         return false;
+
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_deref &&
+          !(nir_intrinsic_infos[intr->intrinsic].flags &
+            NIR_INTRINSIC_CAN_ELIMINATE)) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+/* spirv_to_nir writes one output component by storing back the whole vector
+ * it loaded; invocations share output memory, so store only what changed.
+ */
+static bool pvr_tcs_store_changed_comps(nir_builder *b,
+                                        nir_intrinsic_instr *store,
+                                        UNUSED void *data)
+{
+   if (store->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
+   nir_deref_instr *dst = nir_src_as_deref(store->src[0]);
+   if (!nir_deref_mode_is(dst, nir_var_shader_out))
+      return false;
+
+   unsigned mask = nir_intrinsic_write_mask(store);
+   unsigned keep = mask;
+
+   u_foreach_bit (c, mask) {
+      nir_scalar s = nir_scalar_resolved(store->src[1].ssa, c);
+      if (s.comp != c || !nir_scalar_is_intrinsic(s) ||
+          nir_scalar_intrinsic_op(s) != nir_intrinsic_load_deref) {
+         continue;
+      }
+
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
+      nir_deref_instr *src = nir_src_as_deref(load->src[0]);
+      if ((nir_compare_derefs(src, dst) & nir_derefs_equal_bit) &&
+          pvr_no_write_between(&load->instr, &store->instr)) {
+         keep &= ~BITFIELD_BIT(c);
+      }
+   }
+
+   if (keep == mask)
+      return false;
+
+   if (!keep) {
+      nir_instr_remove(&store->instr);
+      return true;
+   }
+
+   /* Rebuild the value from the stored channels so the load can go. */
+   nir_def *val = store->src[1].ssa;
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   b->cursor = nir_before_instr(&store->instr);
+   for (unsigned c = 0; c < val->num_components; c++) {
+      comps[c] = keep & BITFIELD_BIT(c)
+                    ? nir_mov_scalar(b, nir_scalar_resolved(val, c))
+                    : nir_undef(b, 1, val->bit_size);
+   }
+
+   nir_src_rewrite(&store->src[1], nir_vec(b, comps, val->num_components));
+   nir_intrinsic_set_write_mask(store, keep);
+   return true;
+}
+
 /* A posted store is not ordered before another instance's load; reading
  * it back from the storing instance waits until it has landed.
  */
@@ -2799,6 +2880,14 @@ static bool pvr_tcs_flush_output_store(nir_builder *b,
 static void pvr_tess_lower_tcs(struct pvr_graphics_pipeline *gfx_pipeline,
                                nir_shader *nir)
 {
+   NIR_PASS(_,
+            nir,
+            nir_shader_intrinsics_pass,
+            pvr_tcs_store_changed_comps,
+            nir_metadata_control_flow,
+            NULL);
+   NIR_PASS(_, nir, nir_opt_dce);
+
    pvr_tess_lower_io(nir, nir_var_shader_in | nir_var_shader_out);
    NIR_PASS(_, nir, nir_lower_system_values);
 
