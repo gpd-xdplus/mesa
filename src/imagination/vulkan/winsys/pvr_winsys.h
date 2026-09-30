@@ -467,6 +467,11 @@ struct pvr_winsys_ops {
                                struct vk_sync_wait *waits,
                                uint32_t wait_count,
                                struct vk_sync_signal *signal_sync);
+
+   /* True once the kernel has blamed a GPU reset on one of our contexts.
+    * Optional.
+    */
+   bool (*reset_guilty)(struct pvr_winsys *ws);
 };
 
 struct pvr_winsys {

@@ -33,6 +33,7 @@
 #include "util/rwlock.h"
 #include "util/simple_mtx.h"
 #include "util/sparse_array.h"
+#include "util/u_dynarray.h"
 
 struct pvr_drm_winsys_heap {
    struct pvr_winsys_heap base;
@@ -92,6 +93,11 @@ struct pvr_drm_winsys {
    /* Scratch timeline for null jobs with several waits; 0 until first use. */
    simple_mtx_t null_job_mtx;
    uint32_t null_job_syncobj;
+
+   /* Live kernel context handles, polled for guilty resets. */
+   simple_mtx_t ctx_mtx;
+   struct util_dynarray ctx_handles;
+   bool no_reset_query;
 };
 
 /*******************************************
@@ -101,5 +107,8 @@ struct pvr_drm_winsys {
 #define to_pvr_drm_winsys(ws) container_of((ws), struct pvr_drm_winsys, base)
 #define to_pvr_drm_winsys_heap(heap) \
    container_of((heap), struct pvr_drm_winsys_heap, base)
+
+void pvr_drm_winsys_ctx_track(struct pvr_winsys *ws, uint32_t handle);
+void pvr_drm_winsys_ctx_untrack(struct pvr_winsys *ws, uint32_t handle);
 
 #endif /* PVR_DRM_H */

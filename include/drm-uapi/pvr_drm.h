@@ -108,6 +108,8 @@ struct drm_pvr_obj_array {
 #define DRM_IOCTL_PVR_CREATE_HWRT_DATASET PVR_IOCTL(0x0b, DRM_IOWR, create_hwrt_dataset)
 #define DRM_IOCTL_PVR_DESTROY_HWRT_DATASET PVR_IOCTL(0x0c, DRM_IOW, destroy_hwrt_dataset)
 #define DRM_IOCTL_PVR_SUBMIT_JOBS PVR_IOCTL(0x0d, DRM_IOW, submit_jobs)
+/* Local extension, numbered clear of the upstream range. */
+#define DRM_IOCTL_PVR_GET_CONTEXT_RESET_STATUS PVR_IOCTL(0x20, DRM_IOWR, get_context_reset_status)
 
 /**
  * DOC: PowerVR IOCTL DEV_QUERY interface
@@ -838,6 +840,21 @@ struct drm_pvr_ioctl_destroy_context_args {
 
 	/** @_padding_4: Reserved. This field must be zeroed. */
 	__u32 _padding_4;
+};
+
+/**
+ * struct drm_pvr_ioctl_get_context_reset_status_args - Arguments for
+ * %DRM_IOCTL_PVR_GET_CONTEXT_RESET_STATUS
+ */
+struct drm_pvr_ioctl_get_context_reset_status_args {
+	/** @handle: [IN] Handle of the context to query. */
+	__u32 handle;
+
+	/**
+	 * @guilty_resets: [OUT] Number of GPU resets the firmware blamed on
+	 * this context since it was created.
+	 */
+	__u32 guilty_resets;
 };
 
 /**
