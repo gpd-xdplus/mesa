@@ -110,6 +110,56 @@ static void pvr_drm_finish_heaps(struct pvr_drm_winsys *const drm_ws)
       vk_errorf(NULL, VK_ERROR_UNKNOWN, "General heap in use, can't deinit");
 }
 
+void pvr_drm_winsys_ctx_track(struct pvr_winsys *ws, uint32_t handle)
+{
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
+
+   simple_mtx_lock(&drm_ws->ctx_mtx);
+   util_dynarray_append(&drm_ws->ctx_handles, handle);
+   simple_mtx_unlock(&drm_ws->ctx_mtx);
+}
+
+void pvr_drm_winsys_ctx_untrack(struct pvr_winsys *ws, uint32_t handle)
+{
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
+
+   simple_mtx_lock(&drm_ws->ctx_mtx);
+   util_dynarray_delete_unordered(&drm_ws->ctx_handles, uint32_t, handle);
+   simple_mtx_unlock(&drm_ws->ctx_mtx);
+}
+
+static bool pvr_drm_winsys_reset_guilty(struct pvr_winsys *ws)
+{
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(ws);
+   bool guilty = false;
+
+   simple_mtx_lock(&drm_ws->ctx_mtx);
+   util_dynarray_foreach (&drm_ws->ctx_handles, uint32_t, handle) {
+      struct drm_pvr_ioctl_get_context_reset_status_args args = {
+         .handle = *handle,
+      };
+
+      if (drm_ws->no_reset_query)
+         break;
+
+      /* Kernels without the query reject it for a live handle. */
+      if (drmIoctl(ws->render_fd,
+                   DRM_IOCTL_PVR_GET_CONTEXT_RESET_STATUS,
+                   &args)) {
+         drm_ws->no_reset_query = true;
+         break;
+      }
+
+      if (args.guilty_resets) {
+         guilty = true;
+         break;
+      }
+   }
+   simple_mtx_unlock(&drm_ws->ctx_mtx);
+
+   return guilty;
+}
+
 static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
 {
    struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(ws);
@@ -134,6 +184,8 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
    if (drm_ws->null_job_syncobj)
       drmSyncobjDestroy(ws->render_fd, drm_ws->null_job_syncobj);
    simple_mtx_destroy(&drm_ws->null_job_mtx);
+   util_dynarray_fini(&drm_ws->ctx_handles);
+   simple_mtx_destroy(&drm_ws->ctx_mtx);
 
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
@@ -532,6 +584,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .transfer_ctx_destroy = pvr_drm_winsys_transfer_ctx_destroy,
    .transfer_submit = pvr_drm_winsys_transfer_submit,
    .null_job_submit = pvr_drm_winsys_null_job_submit,
+   .reset_guilty = pvr_drm_winsys_reset_guilty,
 };
 
 struct pvr_static_data_area_description {
@@ -845,6 +898,8 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.features.max_job_waits = PVR_WINSYS_JOB_MAX_WAITS;
 
    simple_mtx_init(&drm_ws->null_job_mtx, mtx_plain);
+   simple_mtx_init(&drm_ws->ctx_mtx, mtx_plain);
+   util_dynarray_init(&drm_ws->ctx_handles, NULL);
 
    err = u_rwlock_init(&drm_ws->dmabuf_bo_lock);
    if (err) {
@@ -930,6 +985,7 @@ err_util_sparse_array_finish_bo_map:
 
 err_vk_free_drm_ws:
    simple_mtx_destroy(&drm_ws->null_job_mtx);
+   simple_mtx_destroy(&drm_ws->ctx_mtx);
    vk_free(alloc, drm_ws);
 
 err_out:

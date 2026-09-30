@@ -126,6 +126,7 @@ VkResult pvr_drm_winsys_compute_ctx_create(
 
    drm_ctx->base.ws = ws;
    drm_ctx->handle = ctx_args.handle;
+   pvr_drm_winsys_ctx_track(ws, ctx_args.handle);
 
    *ctx_out = &drm_ctx->base;
 
@@ -147,6 +148,7 @@ void pvr_drm_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
       .handle = drm_ctx->handle,
    };
 
+   pvr_drm_winsys_ctx_untrack(&drm_ws->base, drm_ctx->handle);
    pvr_ioctlf(drm_ws->base.render_fd,
               DRM_IOCTL_PVR_DESTROY_CONTEXT,
               &args,

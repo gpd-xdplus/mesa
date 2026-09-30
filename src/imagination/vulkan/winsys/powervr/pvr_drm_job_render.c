@@ -259,6 +259,7 @@ VkResult pvr_drm_winsys_render_ctx_create(
       .handle = ctx_args.handle,
       .geom_to_pr_syncobj = geom_to_pr_syncobj,
    };
+   pvr_drm_winsys_ctx_track(ws, ctx_args.handle);
 
    *ctx_out = &drm_ctx->base;
 
@@ -294,6 +295,7 @@ void pvr_drm_winsys_render_ctx_destroy(struct pvr_winsys_render_ctx *ctx)
                 strerror(errno));
    }
 
+   pvr_drm_winsys_ctx_untrack(ctx->ws, drm_ctx->handle);
    pvr_ioctlf(drm_ws->base.render_fd,
               DRM_IOCTL_PVR_DESTROY_CONTEXT,
               &args,
