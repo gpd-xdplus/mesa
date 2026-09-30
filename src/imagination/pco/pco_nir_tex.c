@@ -1194,6 +1194,14 @@ static bool load_needs_dma(const struct state *state,
    return false;
 }
 
+/* A lone channel packed as F111110 lands as an 11-bit float in the low bits;
+ * the 10-bit B field has the same exponent and one mantissa bit fewer.
+ */
+static nir_def *f11_to_f10(nir_builder *b, nir_def *f11)
+{
+   return nir_ushr_imm(b, f11, 1);
+}
+
 static bool
 lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -1405,6 +1413,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                                 nir_imm_int(b, pck_format),
                                                 .scale = scale,
                                                 .roundzero = roundzero);
+
+                  /* The write takes B's 10 bits from word 2's low bits. */
+                  if (pck_format == PCO_PCK_FORMAT_F111110)
+                     chan[2] = f11_to_f10(b, chan[2]);
+
                   write_data = nir_vec4(b, chan[0], chan[1], chan[2], chan[3]);
                }
             }
@@ -1453,6 +1466,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                                pck_format,
                                                .scale = false);
          }
+         chan_noscale[2] =
+            nir_bcsel(b,
+                      nir_ieq_imm(b, pck_format, PCO_PCK_FORMAT_F111110),
+                      f11_to_f10(b, chan_noscale[2]),
+                      chan_noscale[2]);
+
          nir_def *write_data_scale = nir_vec(b, chan_scale, 4);
          nir_def *write_data_noscale = nir_vec(b, chan_noscale, 4);
 
