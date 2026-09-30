@@ -306,8 +306,13 @@ VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
       (srv_bo->flags & PVR_SRV_MEMALLOCFLAG_CPU_READABLE ? PROT_READ : 0);
    VkResult result;
 
-   /* assert if memory is already mapped */
-   assert(!bo->map);
+   if (bo->map) {
+      if (addr && addr != bo->map)
+         return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+      bo->map_count++;
+      return VK_SUCCESS;
+   }
 
    /* Map the full PMR to CPU space */
    result = pvr_mmap(addr,
@@ -325,6 +330,7 @@ VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
    VG(VALGRIND_MALLOCLIKE_BLOCK(bo->map, bo->size, 0, true));
 
    buffer_acquire(srv_bo);
+   bo->map_count = 1;
 
    return VK_SUCCESS;
 }
@@ -336,6 +342,9 @@ VkResult pvr_srv_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
 
    /* output error if trying to unmap memory that is not previously mapped */
    assert(bo->map);
+
+   if (--bo->map_count > 0)
+      return VK_SUCCESS;
 
    VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
 
