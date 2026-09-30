@@ -2436,7 +2436,8 @@ pvr_csb_gfx_build_view_index_ctrl_stream(struct pvr_device *const device,
       pvr_csb_emit (&csb, VDMCTRL_PDS_STATE0, state_update0) {
          state_update0.block_type = ROGUE_VDMCTRL_BLOCK_TYPE_PDS_STATE_UPDATE;
          state_update0.dm_target = ROGUE_VDMCTRL_DM_TARGET_VDM;
-         state_update0.usc_target = ROGUE_VDMCTRL_USC_TARGET_ALL;
+         /* A state update with no USC task: ALL + USC corrupts the kick. */
+         state_update0.usc_target = ROGUE_VDMCTRL_USC_TARGET_ANY;
          state_update0.usc_common_size = 0;
          state_update0.usc_unified_size = 0;
          state_update0.pds_temp_size = temp_size;
@@ -2448,7 +2449,7 @@ pvr_csb_gfx_build_view_index_ctrl_stream(struct pvr_device *const device,
             device->pdsc_precomp_programs.set_view_index_data[u]
                .pvr_bo->dev_addr;
          state_update1.sd_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
-         state_update1.sd_next_type = ROGUE_VDMCTRL_SD_TYPE_USC;
+         state_update1.sd_next_type = ROGUE_VDMCTRL_SD_TYPE_NONE;
       }
 
       pvr_csb_emit (&csb, VDMCTRL_PDS_STATE2, state_update2) {
