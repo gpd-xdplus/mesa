@@ -92,7 +92,11 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    sampler->border0_table_index = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 
    if (blend_border) {
-      const float *c = sampler->vk.border_color_value.float32;
+      /* The border takes the format's range, as a texel would. */
+      const float lo = vk_format_is_snorm(sampler->vk.format) ? -1.0f : 0.0f;
+      float c[4];
+      for (unsigned i = 0; i < 4; i++)
+         c[i] = CLAMP(sampler->vk.border_color_value.float32[i], lo, 1.0f);
       /* Built-in entries decode inexactly in compressed slots: use custom
        * exact white and transparent black entries.
        */
