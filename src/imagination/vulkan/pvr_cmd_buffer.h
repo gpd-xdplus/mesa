@@ -455,6 +455,15 @@ struct pvr_deferred_cs_command {
          struct pvr_suballoc_bo *ppp_cs_bo;
          uint32_t patch_offset;
       } dbsc2;
+
+      /* Instance count of a full-screen object that covers every layer. A
+       * deferred stream moves as it grows, so it is found by offset.
+       */
+      struct {
+         struct pvr_sub_cmd_gfx *sub_cmd;
+         uint32_t offset;
+         uint32_t *index_list3;
+      } rta_layers;
    };
 };
 

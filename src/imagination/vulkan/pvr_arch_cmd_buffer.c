@@ -4010,6 +4010,117 @@ static void pvr_emit_clear_words(struct pvr_cmd_buffer *const cmd_buffer,
    pvr_csb_clear_relocation_mark(csb);
 }
 
+/* Layers a driver full-screen object must reach: 1 without render target
+ * arrays, 0 when only the executing primary knows (secondaries).
+ */
+static uint32_t
+pvr_fullscreen_obj_layers(const struct pvr_cmd_buffer *const cmd_buffer)
+{
+   const struct pvr_device_info *dev_info =
+      &cmd_buffer->device->pdevice->dev_info;
+   const struct pvr_render_pass_info *rp_info =
+      &cmd_buffer->state.render_pass_info;
+   bool multiview;
+
+   if (!PVR_HAS_FEATURE(dev_info, gs_rta_support))
+      return 1;
+
+   if (rp_info->pass)
+      multiview = rp_info->pass->multiview_enabled;
+   else
+      multiview = rp_info->dr_info &&
+                  rp_info->dr_info->hw_render.multiview_enabled;
+
+   /* Each view is a render of its own. */
+   if (multiview)
+      return 1;
+
+   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+      return 0;
+
+   return rp_info->rstate ? MAX2(rp_info->rstate->layers, 1) : 1;
+}
+
+/* Emits a full-screen object from a static clear template. Under a render
+ * target array it is instanced once per layer, as the tiles of every layer
+ * need it (barrier flushes, subpass load ops).
+ */
+static VkResult
+pvr_emit_fullscreen_obj(struct pvr_cmd_buffer *const cmd_buffer,
+                        struct pvr_sub_cmd_gfx *const sub_cmd,
+                        struct pvr_static_clear_ppp_template *const template)
+{
+   const struct pvr_device_info *dev_info =
+      &cmd_buffer->device->pdevice->dev_info;
+   const struct pvr_device_static_clear_state *clear_state =
+      cmd_buffer->device->static_clear_state;
+   const uint32_t layers = pvr_fullscreen_obj_layers(cmd_buffer);
+   struct pvr_csb *csb = &sub_cmd->control_stream;
+   struct pvr_suballoc_bo *ppp_bo;
+   uint32_t *index_list3;
+   uint32_t vdm_size_dw;
+   uint32_t *stream;
+   VkResult result;
+
+   if (layers != 1) {
+      template->config.output_sel.rhw_pres = true;
+      template->config.output_sel.render_tgt_pres = true;
+      template->config.output_sel.vtxsize = 4 + 1;
+   }
+
+   result = pvr_emit_ppp_from_template(csb, template, &ppp_bo);
+   if (result != VK_SUCCESS)
+      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+
+   list_add(&ppp_bo->link, &cmd_buffer->bo_list);
+
+   if (layers == 1) {
+      pvr_emit_clear_words(cmd_buffer, sub_cmd);
+      return VK_SUCCESS;
+   }
+
+   /* Packed for at least two layers so the instance count word exists. */
+   vdm_size_dw = pvr_clear_vdm_state_get_size_in_dw(dev_info, 2);
+
+   pvr_csb_set_relocation_mark(csb);
+
+   stream = pvr_arch_csb_alloc_dwords(csb, vdm_size_dw);
+   if (!stream)
+      return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, csb->status);
+
+   /* A secondary does not know the render area: cover the whole screen. */
+   pvr_pack_clear_vdm_state(cmd_buffer->device,
+                            &clear_state->rta_pds,
+                            (layers == 0 || pvr_is_large_clear_required(cmd_buffer))
+                               ? 4
+                               : 3,
+                            PVR_DW_TO_BYTES(4 + 1),
+                            MAX2(layers, 2),
+                            stream);
+
+   pvr_csb_clear_relocation_mark(csb);
+
+   if (layers == 0) {
+      struct pvr_deferred_cs_command cmd = {
+         .type = PVR_DEFERRED_CS_COMMAND_TYPE_RTA_LAYERS,
+      };
+
+      index_list3 = stream + vdm_size_dw - pvr_cmd_length(VDMCTRL_INDEX_LIST3);
+
+      if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
+         cmd.rta_layers.sub_cmd = sub_cmd;
+         cmd.rta_layers.offset =
+            (uint8_t *)index_list3 - (uint8_t *)csb->deferred_cs_mem.data;
+      } else {
+         cmd.rta_layers.index_list3 = index_list3;
+      }
+
+      util_dynarray_append(&cmd_buffer->deferred_csb_commands, cmd);
+   }
+
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
                                               struct pvr_sub_cmd_gfx *sub_cmd,
                                               struct pvr_load_op *load_op,
@@ -4021,7 +4132,6 @@ static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
       device->static_clear_state->ppp_templates[VK_IMAGE_ASPECT_COLOR_BIT];
    uint32_t pds_state[PVR_PDS_STATE_LENGTH];
    struct pvr_pds_upload shareds_update_program;
-   struct pvr_suballoc_bo *pvr_bo;
    VkResult result;
 
    result = pvr_load_op_data_create_and_upload(cmd_buffer,
@@ -4084,10 +4194,9 @@ static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
 
    template.config.pds_state = &pds_state;
 
-   pvr_emit_ppp_from_template(&sub_cmd->control_stream, &template, &pvr_bo);
-   list_add(&pvr_bo->link, &cmd_buffer->bo_list);
-
-   pvr_emit_clear_words(cmd_buffer, sub_cmd);
+   result = pvr_emit_fullscreen_obj(cmd_buffer, sub_cmd, &template);
+   if (result != VK_SUCCESS)
+      return result;
 
    pvr_arch_reset_graphics_dirty_state(cmd_buffer, false);
 
@@ -12213,6 +12322,25 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          break;
       }
 
+      case PVR_DEFERRED_CS_COMMAND_TYPE_RTA_LAYERS: {
+         const struct pvr_render_state *rstate =
+            cmd_buffer->state.render_pass_info.rstate;
+         const uint32_t layers = rstate ? MAX2(rstate->layers, 1) : 1;
+         uint32_t *word = cmd->rta_layers.index_list3;
+
+         if (cmd->rta_layers.sub_cmd) {
+            word = (uint32_t *)((uint8_t *)cmd->rta_layers.sub_cmd
+                                   ->control_stream.deferred_cs_mem.data +
+                                cmd->rta_layers.offset);
+         }
+
+         pvr_csb_pack (word, VDMCTRL_INDEX_LIST3, index_list3) {
+            index_list3.instance_count = layers - 1;
+         }
+
+         break;
+      }
+
       default:
          UNREACHABLE("Invalid deferred control stream command type.");
          break;
@@ -12560,8 +12688,6 @@ static void pvr_insert_transparent_obj(struct pvr_cmd_buffer *const cmd_buffer,
    struct pvr_static_clear_ppp_template clear =
       device->static_clear_state->ppp_templates[VK_IMAGE_ASPECT_COLOR_BIT];
    uint32_t pds_state[PVR_PDS_STATE_LENGTH] = { 0 };
-   struct pvr_csb *csb = &sub_cmd->control_stream;
-   struct pvr_suballoc_bo *ppp_bo;
 
    assert(clear.requires_pds_state);
 
@@ -12577,14 +12703,8 @@ static void pvr_insert_transparent_obj(struct pvr_cmd_buffer *const cmd_buffer,
 
    clear.config.ispctl.upass = cmd_buffer->state.render_pass_info.isp_userpass;
 
-   /* Emit PPP state from template. */
-
-   pvr_emit_ppp_from_template(csb, &clear, &ppp_bo);
-   list_add(&ppp_bo->link, &cmd_buffer->bo_list);
-
-   /* Emit VDM state. */
-
-   pvr_emit_clear_words(cmd_buffer, sub_cmd);
+   /* Emit PPP and VDM state. */
+   pvr_emit_fullscreen_obj(cmd_buffer, sub_cmd, &clear);
 
    /* Reset graphics state. */
    pvr_arch_reset_graphics_dirty_state(cmd_buffer, false);
