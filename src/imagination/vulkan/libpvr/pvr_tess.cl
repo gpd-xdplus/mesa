@@ -80,29 +80,71 @@ cs_tess_setup_indirect(global struct poly_tess_params *p,
    grids[8] = 1;
 }
 
+/* Both passes take 32 patches per workgroup. Count: an invocation per patch,
+ * allocating its points. Emit: the group's lanes shared between its patches.
+ */
+static inline bool
+pvr_tess_emit_lane(constant struct poly_tess_params *p, private uint *patch,
+                   private uint *lane, private uint *nr_lanes)
+{
+   uint first = cl_group_id.x * PVR_TESS_WG_SIZE;
+   if (first >= p->nr_patches)
+      return false;
+
+   uint patches = min(p->nr_patches - first, (uint)PVR_TESS_WG_SIZE);
+   uint i;
+   if (!poly_tess_lane_split(cl_local_id.x, PVR_TESS_WG_SIZE, patches, &i,
+                             lane, nr_lanes))
+      return false;
+
+   *patch = first + i;
+   return true;
+}
+
 KERNEL(PVR_TESS_WG_SIZE)
 cs_tess_isoline(constant struct poly_tess_params *p,
                 enum poly_tess_mode tess_mode)
 {
-   uint patch = cl_global_id.x;
-   if (patch < p->nr_patches)
-      poly_tess_isoline_process(p, patch, tess_mode);
+   if (tess_mode == POLY_TESS_MODE_COUNT) {
+      uint patch = cl_global_id.x;
+      if (patch < p->nr_patches)
+         poly_tess_isoline_lanes(p, patch, POLY_TESS_MODE_COUNT, true, 0, 1);
+   } else {
+      uint patch, lane, nr_lanes;
+      if (pvr_tess_emit_lane(p, &patch, &lane, &nr_lanes))
+         poly_tess_isoline_lanes(p, patch, POLY_TESS_MODE_WITH_COUNTS, true,
+                                 lane, nr_lanes);
+   }
 }
 
 KERNEL(PVR_TESS_WG_SIZE)
 cs_tess_tri(constant struct poly_tess_params *p, enum poly_tess_mode tess_mode)
 {
-   uint patch = cl_global_id.x;
-   if (patch < p->nr_patches)
-      poly_tess_tri_process(p, patch, tess_mode);
+   if (tess_mode == POLY_TESS_MODE_COUNT) {
+      uint patch = cl_global_id.x;
+      if (patch < p->nr_patches)
+         poly_tess_tri_lanes(p, patch, POLY_TESS_MODE_COUNT, true, 0, 1);
+   } else {
+      uint patch, lane, nr_lanes;
+      if (pvr_tess_emit_lane(p, &patch, &lane, &nr_lanes))
+         poly_tess_tri_lanes(p, patch, POLY_TESS_MODE_WITH_COUNTS, true,
+                             lane, nr_lanes);
+   }
 }
 
 KERNEL(PVR_TESS_WG_SIZE)
 cs_tess_quad(constant struct poly_tess_params *p, enum poly_tess_mode tess_mode)
 {
-   uint patch = cl_global_id.x;
-   if (patch < p->nr_patches)
-      poly_tess_quad_process(p, patch, tess_mode);
+   if (tess_mode == POLY_TESS_MODE_COUNT) {
+      uint patch = cl_global_id.x;
+      if (patch < p->nr_patches)
+         poly_tess_quad_lanes(p, patch, POLY_TESS_MODE_COUNT, true, 0, 1);
+   } else {
+      uint patch, lane, nr_lanes;
+      if (pvr_tess_emit_lane(p, &patch, &lane, &nr_lanes))
+         poly_tess_quad_lanes(p, patch, POLY_TESS_MODE_WITH_COUNTS, true,
+                              lane, nr_lanes);
+   }
 }
 
 /* Prefix sums the per-patch index counts, then emits the indexed draw. One
