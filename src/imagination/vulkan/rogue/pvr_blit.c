@@ -1182,29 +1182,58 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                  region->imageSubresource.aspectMask);
 
       for (uint32_t j = region->imageOffset.z; j < max_depth_slice; j++) {
-         struct pvr_transfer_cmd *transfer_cmd;
-         VkResult result;
+         const uint32_t row_pitch =
+            dst_surface.stride * vk_format_get_blocksize(dst_format);
+         uint32_t rows = 1;
+         uint32_t row_count;
 
-         /* TODO: See if we can allocate all the transfer cmds in one go. */
-         transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
-         if (!transfer_cmd)
-            return vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         /* The texel unwind for addresses off 4 bytes only keeps the first
+          * row in place, so such copies go one row per transfer.
+          */
+         if (((dst_surface.dev_addr.addr | row_pitch) & 3U) == 0)
+            rows = dst_rect.extent.height;
 
-         transfer_cmd->sources[0].mappings[0].src_rect = src_rect;
-         transfer_cmd->sources[0].mappings[0].dst_rect = dst_rect;
-         transfer_cmd->sources[0].mapping_count++;
+         row_count = DIV_ROUND_UP(dst_rect.extent.height, rows);
 
-         transfer_cmd->sources[0].surface = src_surface;
-         transfer_cmd->source_count = 1;
+         for (uint32_t r = 0; r < row_count; r++) {
+            struct pvr_transfer_cmd *transfer_cmd;
+            VkResult result;
 
-         transfer_cmd->dst = dst_surface;
-         transfer_cmd->scissor = dst_rect;
+            /* TODO: See if we can allocate all the transfer cmds in one go. */
+            transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+            if (!transfer_cmd)
+               return vk_error(cmd_buffer->device,
+                               VK_ERROR_OUT_OF_HOST_MEMORY);
 
-         result =
-            pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
-         if (result != VK_SUCCESS) {
-            vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
-            return result;
+            transfer_cmd->sources[0].mappings[0].src_rect = src_rect;
+            transfer_cmd->sources[0].mappings[0].dst_rect = dst_rect;
+            transfer_cmd->sources[0].mapping_count++;
+
+            transfer_cmd->sources[0].surface = src_surface;
+            transfer_cmd->source_count = 1;
+
+            transfer_cmd->dst = dst_surface;
+            transfer_cmd->scissor = dst_rect;
+
+            if (rows < dst_rect.extent.height) {
+               struct pvr_rect_mapping *m =
+                  &transfer_cmd->sources[0].mappings[0];
+
+               m->src_rect.offset.y += r * rows;
+               m->src_rect.extent.height = rows;
+               m->dst_rect.offset.y = 0;
+               m->dst_rect.extent.height = rows;
+               transfer_cmd->scissor = m->dst_rect;
+               transfer_cmd->dst.dev_addr.addr += (uint64_t)r * rows * row_pitch;
+               transfer_cmd->dst.height = rows;
+            }
+
+            result =
+               pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
+            if (result != VK_SUCCESS) {
+               vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+               return result;
+            }
          }
 
          dst_surface.dev_addr.addr += buffer_slice_size;
