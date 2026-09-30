@@ -948,6 +948,12 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                               .skip_disk_cache = true },
       NULL);
 
+   simple_mtx_init(&device->pcache_shared_mtx, mtx_plain);
+   device->pcache_shared = NULL;
+   device->pcache_shared_count = 0;
+   device->pcache_shared_max =
+      debug_get_num_option("PVR_PCACHE_SHARED_MAX", 4096);
+
    *pDevice = pvr_device_to_handle(device);
 
    return VK_SUCCESS;
@@ -1075,6 +1081,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    p_atomic_dec(&device->instance->active_device_count);
    if (device->vk.mem_cache)
       vk_pipeline_cache_destroy(device->vk.mem_cache, &device->vk.alloc);
+   if (device->pcache_shared)
+      vk_pipeline_cache_destroy(device->pcache_shared, &device->vk.alloc);
+   simple_mtx_destroy(&device->pcache_shared_mtx);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
 }

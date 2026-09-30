@@ -238,6 +238,16 @@ struct pvr_device {
     */
    uint32_t cache_disable;
 
+   /* Compiled pipelines by key, across VkPipelineCache objects: an
+    * application (Zink) creating a fresh cache per program otherwise
+    * recompiles every pipeline it re-creates. Strong references, so
+    * destroyed pipelines stay; recreated past pcache_shared_max objects.
+    */
+   simple_mtx_t pcache_shared_mtx;
+   struct vk_pipeline_cache *pcache_shared;
+   uint32_t pcache_shared_count;
+   uint32_t pcache_shared_max;
+
    /* Freed CPU-mapped BOs, kept with their mappings; command buffers
     * would otherwise create and map a fresh set for every frame.
     */

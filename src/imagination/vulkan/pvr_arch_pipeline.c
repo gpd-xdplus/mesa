@@ -4313,6 +4313,71 @@ err_free_tess_vs:
    return result;
 }
 
+/* The device-wide cache behind every VkPipelineCache: a pipeline built once
+ * in this process is found again whichever cache object the caller passes.
+ */
+static struct vk_pipeline_cache *
+pvr_pcache_shared_get(struct pvr_device *device, bool for_add)
+{
+   simple_mtx_assert_locked(&device->pcache_shared_mtx);
+
+   if (device->pcache_shared_max == 0)
+      return NULL;
+
+   if (for_add && device->pcache_shared &&
+       device->pcache_shared_count >= device->pcache_shared_max) {
+      vk_pipeline_cache_destroy(device->pcache_shared, &device->vk.alloc);
+      device->pcache_shared = NULL;
+      device->pcache_shared_count = 0;
+   }
+
+   if (!device->pcache_shared) {
+      device->pcache_shared = vk_pipeline_cache_create(
+         &device->vk,
+         &(struct vk_pipeline_cache_create_info){ .skip_disk_cache = true },
+         NULL);
+   }
+
+   return device->pcache_shared;
+}
+
+static struct pvr_pcache_obj *
+pvr_pcache_shared_lookup(struct pvr_device *device,
+                         const blake3_hash key)
+{
+   struct vk_pipeline_cache_object *object = NULL;
+
+   simple_mtx_lock(&device->pcache_shared_mtx);
+   struct vk_pipeline_cache *cache = pvr_pcache_shared_get(device, false);
+   if (cache) {
+      object = vk_pipeline_cache_lookup_object(cache,
+                                               key,
+                                               sizeof(blake3_hash),
+                                               &pvr_pcache_obj_ops,
+                                               NULL);
+   }
+   simple_mtx_unlock(&device->pcache_shared_mtx);
+
+   return object ? container_of(object, struct pvr_pcache_obj, base) : NULL;
+}
+
+/* Takes obj's reference; returns the object the cache holds. */
+static struct pvr_pcache_obj *
+pvr_pcache_shared_add(struct pvr_device *device, struct pvr_pcache_obj *obj)
+{
+   simple_mtx_lock(&device->pcache_shared_mtx);
+   struct vk_pipeline_cache *cache = pvr_pcache_shared_get(device, true);
+   if (cache) {
+      obj = container_of(vk_pipeline_cache_add_object(cache, &obj->base),
+                         struct pvr_pcache_obj,
+                         base);
+      device->pcache_shared_count++;
+   }
+   simple_mtx_unlock(&device->pcache_shared_mtx);
+
+   return obj;
+}
+
 /* Compiled shaders come from the pipeline cache when an identical pipeline
  * was built before, in this process or (through the cache's data) earlier.
  */
@@ -4359,6 +4424,16 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       }
    }
 
+   if (!obj && cache) {
+      obj = pvr_pcache_shared_lookup(device, key);
+      if (obj) {
+         gfx_pipeline->base.cache_hit = true;
+         obj = container_of(vk_pipeline_cache_add_object(cache, &obj->base),
+                            struct pvr_pcache_obj,
+                            base);
+      }
+   }
+
    if (!obj) {
       obj = pvr_pcache_obj_create(device, key);
       if (!obj)
@@ -4376,6 +4451,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       }
 
       if (cache) {
+         obj = pvr_pcache_shared_add(device, obj);
          obj = container_of(vk_pipeline_cache_add_object(cache, &obj->base),
                             struct pvr_pcache_obj,
                             base);
@@ -4601,6 +4677,16 @@ pvr_compute_pipeline_compile(struct pvr_device *const device,
       }
    }
 
+   if (!obj && cache) {
+      obj = pvr_pcache_shared_lookup(device, key);
+      if (obj) {
+         compute_pipeline->base.cache_hit = true;
+         obj = container_of(vk_pipeline_cache_add_object(cache, &obj->base),
+                            struct pvr_pcache_obj,
+                            base);
+      }
+   }
+
    if (!obj) {
       obj = pvr_pcache_obj_create(device, key);
       if (!obj)
@@ -4617,6 +4703,7 @@ pvr_compute_pipeline_compile(struct pvr_device *const device,
       }
 
       if (cache) {
+         obj = pvr_pcache_shared_add(device, obj);
          obj = container_of(vk_pipeline_cache_add_object(cache, &obj->base),
                             struct pvr_pcache_obj,
                             base);
