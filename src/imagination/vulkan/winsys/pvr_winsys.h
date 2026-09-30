@@ -118,6 +118,8 @@ enum pvr_winsys_bo_type {
 struct pvr_winsys_bo {
    struct pvr_winsys *ws;
    void *map;
+   /* Host mappings of this bo; a dma-buf imported twice shares one bo. */
+   uint32_t map_count;
    uint64_t size;
 
    bool is_imported;

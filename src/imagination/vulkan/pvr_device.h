@@ -276,6 +276,8 @@ struct pvr_device {
 struct pvr_device_memory {
    struct vk_device_memory vk;
    struct pvr_winsys_bo *bo;
+   /* This object's host mapping; the bo's map may belong to another import. */
+   void *map;
 
    /* Whole-allocation GPU mapping that buffers bind into, made on first use. */
    simple_mtx_t vma_mtx;

@@ -519,6 +519,9 @@ pvr_GetMemoryFdPropertiesKHR(VkDevice _device,
    }
 }
 
+/* Imports of one dma-buf share a bo, so its map count spans memory objects. */
+static simple_mtx_t pvr_host_map_mtx = SIMPLE_MTX_INITIALIZER;
+
 void pvr_FreeMemory(VkDevice _device,
                     VkDeviceMemory _mem,
                     const VkAllocationCallbacks *pAllocator)
@@ -542,8 +545,11 @@ void pvr_FreeMemory(VkDevice _device,
     *   If a memory object is mapped at the time it is freed, it is implicitly
     *   unmapped.
     */
-   if (mem->bo->map)
+   if (mem->map) {
+      simple_mtx_lock(&pvr_host_map_mtx);
       device->ws->ops->buffer_unmap(mem->bo, false);
+      simple_mtx_unlock(&pvr_host_map_mtx);
+   }
 
    vk_memory_budget_sub(device->pdevice->heaps_budget,
                         mem_type->heapIndex,
@@ -600,7 +606,7 @@ VkResult pvr_MapMemory2(VkDevice _device,
     *
     *    "memory must not be currently host mapped"
     */
-   if (mem->bo->map != NULL) {
+   if (mem->map != NULL) {
       return vk_errorf(device,
                        VK_ERROR_MEMORY_MAP_FAILED,
                        "Memory object already mapped.");
@@ -611,11 +617,15 @@ VkResult pvr_MapMemory2(VkDevice _device,
    }
 
    /* Map it all at once */
+   simple_mtx_lock(&pvr_host_map_mtx);
    result = device->ws->ops->buffer_map(mem->bo, addr);
+   if (result == VK_SUCCESS)
+      mem->map = mem->bo->map;
+   simple_mtx_unlock(&pvr_host_map_mtx);
    if (result != VK_SUCCESS)
       return result;
 
-   *ppData = (uint8_t *)mem->bo->map + offset;
+   *ppData = (uint8_t *)mem->map + offset;
 
    return VK_SUCCESS;
 }
@@ -626,10 +636,16 @@ VkResult pvr_UnmapMemory2(VkDevice _device,
    VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_device_memory, mem, pMemoryUnmapInfo->memory);
 
-   if (mem && mem->bo->map) {
+   if (mem && mem->map) {
       bool reserve =
          !!(pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT);
-      return device->ws->ops->buffer_unmap(mem->bo, reserve);
+      VkResult result;
+
+      mem->map = NULL;
+      simple_mtx_lock(&pvr_host_map_mtx);
+      result = device->ws->ops->buffer_unmap(mem->bo, reserve);
+      simple_mtx_unlock(&pvr_host_map_mtx);
+      return result;
    }
 
    return VK_SUCCESS;
