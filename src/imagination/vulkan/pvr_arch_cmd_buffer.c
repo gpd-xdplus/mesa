@@ -12999,6 +12999,15 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                        pDependencyInfo->imageMemoryBarrierCount,
                                        pDependencyInfo->pImageMemoryBarriers);
 
+   /* A barrier splits the render; the second part must reload the first
+    * part's tiles, not rerun the load ops.
+    */
+   if (is_barrier_needed && render_pass && state->current_sub_cmd &&
+       state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+       !state->current_sub_cmd->gfx.multiview_enabled) {
+      is_stencil_store_load_needed = true;
+   }
+
    if (is_stencil_store_load_needed) {
       assert(render_pass);
       result = pvr_arch_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
