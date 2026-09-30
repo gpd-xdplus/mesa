@@ -642,6 +642,10 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
       if (list_is_empty(&intr->def.uses)) {
          nir_instr_remove(&intr->instr);
          return true;
@@ -649,7 +653,15 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
 
       return false;
 
+   case nir_intrinsic_store_deref:
+      /* Only memory stores; outputs stay. */
+      if (!nir_deref_mode_is_in_set(nir_src_as_deref(intr->src[0]),
+                                    nir_var_mem_ssbo | nir_var_mem_global))
+         return false;
+      FALLTHROUGH;
+
    case nir_intrinsic_store_global:
+   case nir_intrinsic_store_ssbo:
    case nir_intrinsic_image_store:
    case nir_intrinsic_bindless_image_store:
    case nir_intrinsic_fence_pbe_to_tex_agx:
