@@ -18,6 +18,7 @@
 #include "vk_queue.h"
 
 #include "pvr_common.h"
+#include "pvr_winsys.h"
 
 struct vk_sync;
 
@@ -27,6 +28,16 @@ struct pvr_compute_ctx;
 struct pvr_transfer_ctx;
 
 #define PVR_QUEUE_MAX_SUBMIT_DEPTH 4
+
+/* Syncs that together stand for one dependency. A sync can be in several
+ * sets and is destroyed when the last one drops it.
+ */
+struct pvr_queue_sync_set {
+   struct vk_sync *syncs[PVR_WINSYS_JOB_MAX_WAITS];
+   /* Job signals: submit order << 3 | job type. 0 for any other sync. */
+   uint64_t tags[PVR_WINSYS_JOB_MAX_WAITS];
+   uint32_t count;
+};
 
 struct pvr_queue {
    struct vk_queue vk;
@@ -38,8 +49,11 @@ struct pvr_queue {
    struct pvr_compute_ctx *query_ctx;
    struct pvr_transfer_ctx *transfer_ctx;
 
-   struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
-   struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
+   /* Completion of each job type's latest work. */
+   struct pvr_queue_sync_set last_job_signal[PVR_JOB_TYPE_MAX];
+   /* What the next job of each type waits for. */
+   struct pvr_queue_sync_set next_job_wait[PVR_JOB_TYPE_MAX];
+   uint64_t job_seq;
 
    /* Completion of the most recent submits, oldest first. A submit waits
     * for the oldest, which bounds how far the CPU runs ahead of the GPU.
