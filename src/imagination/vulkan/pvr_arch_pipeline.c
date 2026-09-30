@@ -2777,6 +2777,25 @@ static void pvr_tess_lower_vs(struct pvr_graphics_pipeline *gfx_pipeline,
    memset(&data->cs, 0, sizeof(data->cs));
 }
 
+/* A posted store is not ordered before another instance's load; reading
+ * it back from the storing instance waits until it has landed.
+ */
+static bool pvr_tcs_flush_output_store(nir_builder *b,
+                                       nir_intrinsic_instr *intr,
+                                       UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_global)
+      return false;
+
+   unsigned first = ffs(nir_intrinsic_write_mask(intr)) - 1;
+   unsigned offset = first * intr->src[0].ssa->bit_size / 8;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *addr = nir_iadd_imm(b, intr->src[1].ssa, offset);
+   nir_dma_flush_pco(b, nir_unpack_64_2x32(b, addr));
+   return true;
+}
+
 static void pvr_tess_lower_tcs(struct pvr_graphics_pipeline *gfx_pipeline,
                                nir_shader *nir)
 {
@@ -2785,7 +2804,20 @@ static void pvr_tess_lower_tcs(struct pvr_graphics_pipeline *gfx_pipeline,
 
    pvr_tess_merge_info(&gfx_pipeline->tess.info, &nir->info);
 
+   /* The patch's invocations share one task, so pco drops their barrier. */
+   const bool reads_outputs =
+      nir->info.outputs_read || nir->info.patch_outputs_read;
+
    NIR_PASS(_, nir, poly_nir_lower_tcs, false);
+
+   if (reads_outputs) {
+      NIR_PASS(_,
+               nir,
+               nir_shader_intrinsics_pass,
+               pvr_tcs_flush_output_store,
+               nir_metadata_control_flow,
+               NULL);
+   }
 
    gfx_pipeline->tess.tcs_output_patch_size = nir->info.tess.tcs_vertices_out;
    gfx_pipeline->tess.tcs_per_vertex_outputs = poly_tcs_per_vertex_outputs(nir);
