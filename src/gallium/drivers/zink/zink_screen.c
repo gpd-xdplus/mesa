@@ -942,6 +942,9 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->vertex_input_alignment =
       screen->info.have_EXT_legacy_vertex_attributes ?
       PIPE_VERTEX_INPUT_ALIGNMENT_NONE : PIPE_VERTEX_INPUT_ALIGNMENT_ELEMENT;
+   /* pvr's vertex DMA does not cross a dword from an unaligned address. */
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA)
+      caps->vertex_input_alignment = PIPE_VERTEX_INPUT_ALIGNMENT_4BYTE;
 
    caps->gl_clamp = false;
 
