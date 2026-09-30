@@ -714,6 +714,16 @@ err_pvr_finish_pdsc_precomp_programs:
    return result;
 }
 
+static VkResult pvr_device_check_status(struct vk_device *vk_device)
+{
+   struct pvr_device *device = container_of(vk_device, struct pvr_device, vk);
+
+   if (device->ws->ops->reset_guilty(device->ws))
+      return vk_device_set_lost(vk_device, "GPU reset blamed on this device");
+
+   return VK_SUCCESS;
+}
+
 VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      const VkDeviceCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -777,6 +787,11 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->ws = ws;
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
+
+   /* Opt-in: by default a guilty reset glitches and recovers. */
+   if (ws->ops->reset_guilty &&
+       debug_get_bool_option("PVR_REPORT_RESETS", false))
+      device->vk.check_status = pvr_device_check_status;
 
    if (ws->features.supports_threaded_submit) {
       /* Queue submission can be blocked if the kernel CCBs become full,
