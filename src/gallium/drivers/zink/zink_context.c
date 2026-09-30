@@ -170,6 +170,9 @@ zink_context_destroy(struct pipe_context *pctx)
       }
    }
 
+   /* Retained shaders may own programs in this context's cache. */
+   util_live_shader_cache_flush(pctx, &screen->shaders);
+
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->program_cache); i++) {
       simple_mtx_lock((&ctx->program_lock[i]));
       hash_table_foreach(&ctx->program_cache[i], entry) {
