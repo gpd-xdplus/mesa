@@ -91,6 +91,10 @@ struct CHWTessellator {
    enum poly_tess_mode mode;
    uint index_bias;
 
+   // this invocation emits every nr_lanes-th point, index and stitch
+   uint lane;
+   uint nr_lanes;
+
    // array where we will store u/v's for the points we generate
    global struct poly_tess_point *Point;
 
@@ -162,7 +166,7 @@ poly_draw_points(private struct CHWTessellator *ctx,
    if (ctx->mode == POLY_TESS_MODE_COUNT)
       return;
 
-   for (int i = 0; i < count; ++i) {
+   for (uint i = ctx->lane; i < count; i += ctx->nr_lanes) {
       indices[i] = ctx->index_bias + i;
    }
 }
@@ -199,6 +203,59 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
    p->coord_allocs[patch] = alloc_el;
    return (global struct poly_tess_point *)(((uintptr_t)p->heap->base) +
                                             alloc_B);
+}
+
+/*
+ * Domain points of a patch. With prealloc, the count pass allocates them and
+ * the emitting pass, whose lanes share one patch, looks the allocation up.
+ */
+static inline global struct poly_tess_point *
+poly_tess_points(constant struct poly_tess_params *p, uint patch,
+                 enum poly_tess_mode mode, bool prealloc, uint count)
+{
+   if (mode == POLY_TESS_MODE_COUNT) {
+      if (prealloc)
+         poly_heap_alloc_points(p, patch, count);
+      return NULL;
+   }
+
+   if (!prealloc)
+      return poly_heap_alloc_points(p, patch, count);
+
+   return (global struct poly_tess_point *)(((uintptr_t)p->heap->base) +
+                                            p->coord_allocs[patch] *
+                                               sizeof(struct poly_tess_point));
+}
+
+/* First k >= 0 such that element offset + k belongs to this lane. */
+static inline int
+poly_lane_first(int offset, uint lane, uint nr_lanes)
+{
+   return (lane + nr_lanes - ((uint)offset % nr_lanes)) % nr_lanes;
+}
+
+/* Shares a workgroup of wg_lanes between its patches, the first `patches`
+ * of the group. False for a lane left over.
+ */
+static inline bool
+poly_tess_lane_split(uint local_id, uint wg_lanes, uint patches,
+                     private uint *patch_in_group, private uint *lane,
+                     private uint *nr_lanes)
+{
+   uint share = wg_lanes / patches;
+   *patch_in_group = local_id / share;
+   *lane = local_id % share;
+   *nr_lanes = share;
+   return *patch_in_group < patches;
+}
+
+/* Round-robin owner of the next stitch unit. */
+static inline bool
+poly_lane_take(private uint *slot, uint lane, uint nr_lanes)
+{
+   bool mine = *slot == lane;
+   *slot = (*slot + 1 == nr_lanes) ? 0 : *slot + 1;
+   return mine;
 }
 
 // Microsoft D3D11 Fixed Function Tessellator Reference - May 7, 2012
@@ -431,99 +488,76 @@ StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
               DIAGONALS diagonals, int baseIndexOffset, int numInsideEdgePoints,
               int insideEdgePointBaseOffset, int outsideEdgePointBaseOffset)
 {
-   int insidePoint = insideEdgePointBaseOffset;
-   int outsidePoint = outsideEdgePointBaseOffset;
-   if (bTrapezoid) {
-      DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
-                     baseIndexOffset);
-      baseIndexOffset += 3;
-      outsidePoint++;
-   }
-   int p;
-   switch (diagonals) {
-   case DIAGONALS_INSIDE_TO_OUTSIDE:
-      // Diagonals pointing from inside edge forward towards outside edge
-      for (p = 0; p < numInsideEdgePoints - 1; p++) {
+   // Each step p of the walk is two triangles at a known offset, so the lanes
+   // take steps; the trapezoid's end triangles are the first and last slots.
+   int trap = bTrapezoid ? 1 : 0;
+   int steps = max(numInsideEdgePoints - 1, 0);
+   int slots = steps + 2 * trap;
+   int halfSteps = numInsideEdgePoints / 2;
+
+   for (int s = poly_lane_first(baseIndexOffset / 3, ctx->lane, ctx->nr_lanes);
+        s < slots; s += ctx->nr_lanes) {
+      if (trap && s == 0) {
+         DefineTriangle(ctx, outsideEdgePointBaseOffset,
+                        outsideEdgePointBaseOffset + 1,
+                        insideEdgePointBaseOffset, baseIndexOffset);
+         continue;
+      }
+
+      if (trap && s == slots - 1) {
+         int outsidePoint = outsideEdgePointBaseOffset + 1 + steps;
+         DefineTriangle(ctx, outsidePoint, outsidePoint + 1,
+                        insideEdgePointBaseOffset + steps,
+                        baseIndexOffset + 3 + 6 * steps);
+         continue;
+      }
+
+      int p = s - trap;
+      int insidePoint = insideEdgePointBaseOffset + p;
+      int outsidePoint = outsideEdgePointBaseOffset + trap + p;
+      int offset = baseIndexOffset + 3 * trap + 6 * p;
+
+      switch (diagonals) {
+      case DIAGONALS_INSIDE_TO_OUTSIDE:
+         // Diagonals pointing from inside edge forward towards outside edge
          DefineTriangle(ctx, insidePoint, outsidePoint, outsidePoint + 1,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-
+                        offset);
          DefineTriangle(ctx, insidePoint, outsidePoint + 1, insidePoint + 1,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-         insidePoint++;
-         outsidePoint++;
+                        offset + 3);
+         break;
+      case DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE: // Assumes ODD tessellation
+         // Diagonals pointing from outside edge forward towards inside edge,
+         // except the middle step
+         if (p == halfSteps - 1) {
+            DefineTriangle(ctx, outsidePoint, insidePoint + 1, insidePoint,
+                           offset);
+            DefineTriangle(ctx, outsidePoint, outsidePoint + 1,
+                           insidePoint + 1, offset + 3);
+         } else {
+            DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
+                           offset);
+            DefineTriangle(ctx, insidePoint, outsidePoint + 1,
+                           insidePoint + 1, offset + 3);
+         }
+         break;
+      case DIAGONALS_MIRRORED:
+         if (p < halfSteps) {
+            // First half, diagonals pointing from outside of outside edge to
+            // inside of inside edge
+            DefineTriangle(ctx, outsidePoint, insidePoint + 1, insidePoint,
+                           offset);
+            DefineTriangle(ctx, outsidePoint, outsidePoint + 1,
+                           insidePoint + 1, offset + 3);
+         } else {
+            // Second half, diagonals pointing from inside of inside edge to
+            // outside of outside edge
+            DefineTriangle(ctx, insidePoint, outsidePoint, outsidePoint + 1,
+                           offset);
+            DefineTriangle(ctx, insidePoint, outsidePoint + 1,
+                           insidePoint + 1, offset + 3);
+         }
+         break;
       }
-      break;
-   case DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE: // Assumes ODD tessellation
-      // Diagonals pointing from outside edge forward towards inside edge
-
-      // First half
-      for (p = 0; p < numInsideEdgePoints / 2 - 1; p++) {
-         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-         DefineTriangle(ctx, insidePoint, outsidePoint + 1, insidePoint + 1,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-         insidePoint++;
-         outsidePoint++;
-      }
-
-      // Middle
-      DefineTriangle(ctx, outsidePoint, insidePoint + 1, insidePoint,
-                     baseIndexOffset);
-      baseIndexOffset += 3;
-      DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint + 1,
-                     baseIndexOffset);
-      baseIndexOffset += 3;
-      insidePoint++;
-      outsidePoint++;
-      p += 2;
-
-      // Second half
-      for (; p < numInsideEdgePoints; p++) {
-         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-         DefineTriangle(ctx, insidePoint, outsidePoint + 1, insidePoint + 1,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-         insidePoint++;
-         outsidePoint++;
-      }
-      break;
-   case DIAGONALS_MIRRORED:
-      // First half, diagonals pointing from outside of outside edge to inside of
-      // inside edge
-      for (p = 0; p < numInsideEdgePoints / 2; p++) {
-         DefineTriangle(ctx, outsidePoint, insidePoint + 1, insidePoint,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint + 1,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-         insidePoint++;
-         outsidePoint++;
-      }
-      // Second half, diagonals pointing from inside of inside edge to outside of
-      // outside edge
-      for (; p < numInsideEdgePoints - 1; p++) {
-         DefineTriangle(ctx, insidePoint, outsidePoint, outsidePoint + 1,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-         DefineTriangle(ctx, insidePoint, outsidePoint + 1, insidePoint + 1,
-                        baseIndexOffset);
-         baseIndexOffset += 3;
-         insidePoint++;
-         outsidePoint++;
-      }
-      break;
-   }
-   if (bTrapezoid) {
-      DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
-                     baseIndexOffset);
-      baseIndexOffset += 3;
    }
 }
 
@@ -616,8 +650,11 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
                  int insideEdgePointBaseOffset,
                  int insideNumHalfTessFactorPoints,
                  bool insideEdgeTessFactorOdd, int outsideEdgePointBaseOffset,
-                 int outsideNumHalfTessFactorPoints, bool outsideTessFactorOdd)
+                 int outsideNumHalfTessFactorPoints, bool outsideTessFactorOdd,
+                 bool emitFirst, bool emitSecond)
 {
+   // emitFirst: the walk up to the middle; emitSecond: the rest. A lane
+   // doing only the second half replays the first without storing.
    if (insideEdgeTessFactorOdd) {
       insideNumHalfTessFactorPoints -= 1;
    }
@@ -638,8 +675,9 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
    // since we don't start the loop at 0 below, we need a special case.
    if (0 < outsideNumHalfTessFactorPoints) {
       // Advance outside
-      DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
-                     baseIndexOffset);
+      if (emitFirst)
+         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
+                        baseIndexOffset);
       baseIndexOffset += 3;
       outsidePoint++;
    }
@@ -649,19 +687,24 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
 
       if (bound < insideNumHalfTessFactorPoints) {
          // Advance inside
-         DefineTriangle(ctx, insidePoint, outsidePoint, insidePoint + 1,
-                        baseIndexOffset);
+         if (emitFirst)
+            DefineTriangle(ctx, insidePoint, outsidePoint, insidePoint + 1,
+                           baseIndexOffset);
          baseIndexOffset += 3;
          insidePoint++;
       }
       if (bound < outsideNumHalfTessFactorPoints) {
          // Advance outside
-         DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
-                        baseIndexOffset);
+         if (emitFirst)
+            DefineTriangle(ctx, outsidePoint, outsidePoint + 1, insidePoint,
+                           baseIndexOffset);
          baseIndexOffset += 3;
          outsidePoint++;
       }
    }
+
+   if (!emitSecond)
+      return;
 
    if ((insideEdgeTessFactorOdd != outsideTessFactorOdd) ||
        insideEdgeTessFactorOdd) {
@@ -720,8 +763,9 @@ StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
 }
 
 static inline void
-poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
-                          enum poly_tess_mode mode)
+poly_tess_isoline_lanes(constant struct poly_tess_params *p, uint32_t patch,
+                        enum poly_tess_mode mode, bool prealloc, uint lane,
+                        uint nr_lanes)
 {
    enum poly_tess_partitioning partitioning = p->partitioning;
 
@@ -774,19 +818,24 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
 
    /* Points */
    uint num_points = numPointsPerLine * numLines;
-   if (mode != POLY_TESS_MODE_COUNT) {
-      global struct poly_tess_point *points =
-         poly_heap_alloc_points(p, patch, num_points);
+   global struct poly_tess_point *points =
+      poly_tess_points(p, patch, mode, prealloc, num_points);
 
-      for (int line = 0, pointOffset = 0; line < numLines; line++) {
+   if (mode != POLY_TESS_MODE_COUNT) {
+      for (int line = 0; line < numLines; line++) {
+         int pointOffset = line * numPointsPerLine;
+         int point = poly_lane_first(pointOffset, lane, nr_lanes);
+         if (point >= numPointsPerLine)
+            continue;
+
          FXP fxpV =
             PlacePointIn1D(&lineDensityTessFactorCtx, lineDensityOdd, line);
 
-         for (int point = 0; point < numPointsPerLine; point++) {
+         for (; point < numPointsPerLine; point += nr_lanes) {
             FXP fxpU =
                PlacePointIn1D(&lineDetailTessFactorCtx, lineDetailOdd, point);
 
-            DefinePoint(&points[pointOffset++], fxpU, fxpV);
+            DefinePoint(&points[pointOffset + point], fxpU, fxpV);
          }
       }
    }
@@ -794,6 +843,8 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
    struct CHWTessellator ctx = {
       .mode = mode,
       .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+      .lane = lane,
+      .nr_lanes = nr_lanes,
    };
 
    /* Connectivity */
@@ -804,14 +855,16 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
       if (mode == POLY_TESS_MODE_COUNT)
          return;
 
-      for (int line = 0, pointOffset = 0, indexOffset = 0; line < numLines;
-           line++) {
-         pointOffset++;
+      // segment k of a line joins its points k and k + 1
+      int numSegments = numPointsPerLine - 1;
+      for (int line = 0; line < numLines; line++) {
+         int pointOffset = line * numPointsPerLine;
+         int segmentOffset = line * numSegments;
 
-         for (int point = 1; point < numPointsPerLine; point++) {
-            DefineIndex(&ctx, pointOffset - 1, indexOffset++);
-            DefineIndex(&ctx, pointOffset, indexOffset++);
-            pointOffset++;
+         for (int k = poly_lane_first(segmentOffset, lane, nr_lanes);
+              k < numSegments; k += nr_lanes) {
+            DefineIndex(&ctx, pointOffset + k, (segmentOffset + k) * 2);
+            DefineIndex(&ctx, pointOffset + k + 1, (segmentOffset + k) * 2 + 1);
          }
       }
    } else {
@@ -820,8 +873,16 @@ poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
 }
 
 static inline void
-poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
-                      enum poly_tess_mode mode)
+poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
+                          enum poly_tess_mode mode)
+{
+   poly_tess_isoline_lanes(p, patch, mode, false, 0, 1);
+}
+
+static inline void
+poly_tess_tri_lanes(constant struct poly_tess_params *p, uint32_t patch,
+                    enum poly_tess_mode mode, bool prealloc, uint lane,
+                    uint nr_lanes)
 {
    enum poly_tess_partitioning partitioning = p->partitioning;
 
@@ -834,6 +895,8 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
    struct CHWTessellator ctx = {
       .mode = mode,
       .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+      .lane = lane,
+      .nr_lanes = nr_lanes,
    };
 
    // Is the patch culled? NaN will pass.
@@ -898,25 +961,28 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
           (FXP_ONE == outsideTessFactor[Weq0])) {
 
          /* Just do minimum tess factor */
+         global struct poly_tess_point *points =
+            poly_tess_points(p, patch, mode, prealloc, 3);
+
          if (mode == POLY_TESS_MODE_COUNT) {
             p->counts[patch] = 3;
             return;
          }
 
-         global struct poly_tess_point *points =
-            poly_heap_alloc_points(p, patch, 3);
-
-         DefinePoint(&points[0], 0,
-                     FXP_ONE);          // V=1 (beginning of Ueq0 edge VW)
-         DefinePoint(&points[1], 0, 0); // W=1 (beginning of Veq0 edge WU)
-         DefinePoint(&points[2], FXP_ONE,
-                     0); // U=1 (beginning of Weq0 edge UV)
+         if (lane == 0) {
+            DefinePoint(&points[0], 0,
+                        FXP_ONE);          // V=1 (beginning of Ueq0 edge VW)
+            DefinePoint(&points[1], 0, 0); // W=1 (beginning of Veq0 edge WU)
+            DefinePoint(&points[2], FXP_ONE,
+                        0); // U=1 (beginning of Weq0 edge UV)
+         }
 
          if (!p->points_mode) {
             ctx.Index = poly_draw(p, mode, false, patch, 3);
 
-            DefineTriangle(&ctx, 0, 1, 2,
-                           /*indexStorageBaseOffset*/ 0);
+            if (lane == 0)
+               DefineTriangle(&ctx, 0, 1, 2,
+                              /*indexStorageBaseOffset*/ 0);
          } else {
             poly_draw_points(&ctx, p, patch, 3);
          }
@@ -964,9 +1030,9 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
    }
 
    /* GENERATE POINTS */
-   if (mode != POLY_TESS_MODE_COUNT) {
-      ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
+   ctx.Point = poly_tess_points(p, patch, mode, prealloc, NumPoints);
 
+   if (mode != POLY_TESS_MODE_COUNT) {
       // Generate exterior ring edge points, clockwise starting from point V
       // (VW, the U==0 edge)
       int pointOffset = 0;
@@ -974,20 +1040,23 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
          int odd = edge & 0x1;
          int endPoint = numPointsForOutsideEdge[edge] - 1;
          // don't include end, since next edge starts with it.
-         for (int p = 0; p < endPoint; p++, pointOffset++) {
+         for (int k = poly_lane_first(pointOffset, lane, nr_lanes);
+              k < endPoint; k += nr_lanes) {
             // whether to reverse point order given we are defining V or U (W
             // implicit): edge0, VW, has V decreasing, so reverse 1D points
             // below edge1, WU, has U increasing, so don't reverse 1D points
             // below edge2, UV, has U decreasing, so reverse 1D points below
-            int q = odd ? p : endPoint - p;
+            int q = odd ? k : endPoint - k;
 
             FXP fxpParam = PlacePointIn1D(&outsideTessFactorCtx[edge],
                                           outsideTessFactorOdd[edge], q);
-            DefinePoint(&ctx.Point[pointOffset], (edge == 0) ? 0 : fxpParam,
+            DefinePoint(&ctx.Point[pointOffset + k],
+                        (edge == 0) ? 0 : fxpParam,
                         (edge == 0)   ? fxpParam
                         : (edge == 2) ? FXP_ONE - fxpParam
                                       : 0);
          }
+         pointOffset += max(endPoint, 0);
       }
 
       // Generate interior ring points, clockwise spiralling in
@@ -995,6 +1064,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
       for (int ring = 1; ring < numRings; ring++) {
          int startPoint = ring;
          int endPoint = numPointsForInsideTessFactor - 1 - startPoint;
+         int edgePoints = max(endPoint - startPoint, 0);
 
          int perpendicularAxisPoint = startPoint;
          FXP fxpPerpParam = PlacePointIn1D(
@@ -1011,12 +1081,13 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
             int odd = edge & 0x1;
 
             // don't include end: next edge starts with it.
-            for (int p = startPoint; p < endPoint; p++, pointOffset++) {
+            for (int k = poly_lane_first(pointOffset, lane, nr_lanes);
+                 k < edgePoints; k += nr_lanes) {
                // whether to reverse point given we are defining V or U (W
                // implicit): edge0, VW, has V decreasing, so reverse 1D points
                // below edge1, WU, has U increasing, so don't reverse 1D points
                // below edge2, UV, has U decreasing, so reverse 1D points below
-               int q = odd ? p : endPoint - (p - startPoint);
+               int q = odd ? startPoint + k : endPoint - k;
 
                FXP fxpParam =
                   PlacePointIn1D(&insideTessFactorCtx, insideTessFactorOdd, q);
@@ -1030,15 +1101,17 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
                // we know this fixed point math won't over/underflow
                FXP tmp = fxpParam - (fxpPerpParam + 1 /*round*/) / deriv;
 
-               DefinePoint(&ctx.Point[pointOffset],
+               DefinePoint(&ctx.Point[pointOffset + k],
                            edge > 0 ? tmp : fxpPerpParam,
                            edge == 0   ? tmp
                            : edge == 1 ? fxpPerpParam
                                        : FXP_ONE - tmp - fxpPerpParam);
             }
+            pointOffset += edgePoints;
          }
       }
-      if (!insideTessFactorOdd) {
+      if (!insideTessFactorOdd &&
+          poly_lane_first(pointOffset, lane, nr_lanes) == 0) {
          // Last point is the point at the center.
          DefinePoint(&ctx.Point[pointOffset], FXP_ONE_THIRD, FXP_ONE_THIRD);
       }
@@ -1075,6 +1148,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
 
       int insideOffset = insideEdgePointBaseOffset;
       int outsideEdgePointBaseOffset = 0;
+      uint slot = 0;
 
       NumIndices = 0;
       for (int ring = 1; ring < numRings; ring++) {
@@ -1114,18 +1188,23 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
                insideBaseOffset = insideOffset;
                outsideBaseOffset = outsideEdgePointBaseOffset;
             }
-            if (ring == 1) {
-               StitchTransition(
-                  &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
-                  insideTessFactorCtx.numHalfTessFactorPoints,
-                  insideTessFactorOdd, outsideBaseOffset,
-                  outsideTessFactorCtx[edge].numHalfTessFactorPoints,
-                  outsideTessFactorOdd[edge]);
-            } else {
+            if (ring != 1) {
                StitchRegular(&ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
                              /*baseIndexOffset: */ NumIndices,
                              numPointsForInsideEdge, insideBaseOffset,
                              outsideBaseOffset);
+            } else {
+               // the transition walk is serial: one lane per half
+               bool first = poly_lane_take(&slot, lane, nr_lanes);
+               bool second = poly_lane_take(&slot, lane, nr_lanes);
+               if (first || second) {
+                  StitchTransition(
+                     &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
+                     insideTessFactorCtx.numHalfTessFactorPoints,
+                     insideTessFactorOdd, outsideBaseOffset,
+                     outsideTessFactorCtx[edge].numHalfTessFactorPoints,
+                     outsideTessFactorOdd[edge], first, second);
+               }
             }
             if (2 == edge) {
                ctx.bUsingPatchedIndices = false;
@@ -1135,7 +1214,7 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
             insideOffset += numPointsForInsideEdge - 1;
          }
       }
-      if (insideTessFactorOdd) {
+      if (insideTessFactorOdd && poly_lane_take(&slot, lane, nr_lanes)) {
          // Triangulate center (a single triangle)
          DefineTriangle(&ctx, outsideEdgePointBaseOffset,
                         outsideEdgePointBaseOffset + 1,
@@ -1146,8 +1225,16 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
 }
 
 static inline void
-poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
-                       enum poly_tess_mode mode)
+poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+                      enum poly_tess_mode mode)
+{
+   poly_tess_tri_lanes(p, patch, mode, false, 0, 1);
+}
+
+static inline void
+poly_tess_quad_lanes(constant struct poly_tess_params *p, uint32_t patch,
+                     enum poly_tess_mode mode, bool prealloc, uint lane,
+                     uint nr_lanes)
 {
    enum poly_tess_partitioning partitioning = p->partitioning;
    global float *factors = tess_factors(p, patch);
@@ -1163,6 +1250,8 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
    struct CHWTessellator ctx = {
       .mode = mode,
       .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+      .lane = lane,
+      .nr_lanes = nr_lanes,
    };
 
    // Is the patch culled?
@@ -1239,21 +1328,26 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
           (FXP_ONE == outsideTessFactor[Veq1])) {
 
          /* Just do minimum tess factor */
+         global struct poly_tess_point *points =
+            poly_tess_points(p, patch, mode, prealloc, 4);
+
          if (!p->points_mode) {
             ctx.Index = poly_draw(p, mode, false, patch, 6);
             if (mode == POLY_TESS_MODE_COUNT)
                return;
 
-            DefineTriangle(&ctx, 0, 1, 3, /*indexStorageOffset*/ 0);
-            DefineTriangle(&ctx, 1, 2, 3, /*indexStorageOffset*/ 3);
+            if (lane == 0) {
+               DefineTriangle(&ctx, 0, 1, 3, /*indexStorageOffset*/ 0);
+               DefineTriangle(&ctx, 1, 2, 3, /*indexStorageOffset*/ 3);
+            }
          } else {
             poly_draw_points(&ctx, p, patch, 4);
             if (mode == POLY_TESS_MODE_COUNT)
                return;
          }
 
-         global struct poly_tess_point *points =
-            poly_heap_alloc_points(p, patch, 4);
+         if (lane != 0)
+            return;
 
          DefinePoint(&points[0], 0, 0);
          DefinePoint(&points[1], FXP_ONE, 0);
@@ -1301,25 +1395,27 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
                            (numPointsForInsideTessFactor[V] - 2);
    NumPoints += numInteriorPoints;
 
-   if (mode != POLY_TESS_MODE_COUNT) {
-      ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
+   ctx.Point = poly_tess_points(p, patch, mode, prealloc, NumPoints);
 
+   if (mode != POLY_TESS_MODE_COUNT) {
       // Generate exterior ring edge points, clockwise from top-left
       int pointOffset = 0;
       for (int edge = 0; edge < QUAD_EDGES; edge++) {
          int odd = edge & 0x1;
          // don't include end, since next edge starts with it.
          int endPoint = numPointsForOutsideEdge[edge] - 1;
-         for (int p = 0; p < endPoint; p++, pointOffset++) {
+         for (int k = poly_lane_first(pointOffset, lane, nr_lanes);
+              k < endPoint; k += nr_lanes) {
             int q =
-               ((edge == 1) || (edge == 2)) ? p : endPoint - p; // reverse order
+               ((edge == 1) || (edge == 2)) ? k : endPoint - k; // reverse order
             FXP fxpParam = PlacePointIn1D(&outsideTessFactorCtx[edge],
                                           outsideTessFactorOdd[edge], q);
 
             FXP u = odd ? fxpParam : ((edge == 2) ? FXP_ONE : 0);
             FXP v = odd ? ((edge == 3) ? FXP_ONE : 0) : fxpParam;
-            DefinePoint(&ctx.Point[pointOffset], u, v);
+            DefinePoint(&ctx.Point[pointOffset + k], u, v);
          }
+         pointOffset += max(endPoint, 0);
       }
 
       // Generate interior ring points, clockwise from (U==0,V==1) (bottom-left)
@@ -1338,26 +1434,30 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
 
          for (int edge = 0; edge < QUAD_EDGES; edge++) {
             int odd[QUAD_AXES] = {edge & 0x1, ((edge + 1) & 0x1)};
-            int perpendicularAxisPoint =
-               (edge < 2) ? startPoint : endPoint[odd[0]];
-            FXP fxpPerpParam = PlacePointIn1D(&insideTessFactorCtx[odd[0]],
-                                              insideTessFactorOdd[odd[0]],
-                                              perpendicularAxisPoint);
+            // don't include end: next edge starts with it.
+            int edgePoints = max(endPoint[odd[1]] - startPoint, 0);
+            int k = poly_lane_first(pointOffset, lane, nr_lanes);
 
-            for (int p = startPoint; p < endPoint[odd[1]]; p++,
-                     pointOffset++) // don't include end: next edge starts with
-                                    // it.
-            {
-               bool odd_ = odd[1];
-               int q = ((edge == 1) || (edge == 2))
-                          ? p
-                          : endPoint[odd_] - (p - startPoint);
-               FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[odd_],
-                                             insideTessFactorOdd[odd_], q);
-               DefinePoint(&ctx.Point[pointOffset],
-                           odd_ ? fxpPerpParam : fxpParam,
-                           odd_ ? fxpParam : fxpPerpParam);
+            if (k < edgePoints) {
+               int perpendicularAxisPoint =
+                  (edge < 2) ? startPoint : endPoint[odd[0]];
+               FXP fxpPerpParam = PlacePointIn1D(&insideTessFactorCtx[odd[0]],
+                                                 insideTessFactorOdd[odd[0]],
+                                                 perpendicularAxisPoint);
+
+               for (; k < edgePoints; k += nr_lanes) {
+                  bool odd_ = odd[1];
+                  int q = ((edge == 1) || (edge == 2))
+                             ? startPoint + k
+                             : endPoint[odd_] - k;
+                  FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[odd_],
+                                                insideTessFactorOdd[odd_], q);
+                  DefinePoint(&ctx.Point[pointOffset + k],
+                              odd_ ? fxpPerpParam : fxpParam,
+                              odd_ ? fxpParam : fxpPerpParam);
+               }
             }
+            pointOffset += edgePoints;
          }
       }
       // For even tessellation, the inner "ring" is degenerate - a row of points
@@ -1365,20 +1465,24 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
           !insideTessFactorOdd[V]) {
          int startPoint = numRings;
          int endPoint = numPointsForInsideTessFactor[U] - 1 - startPoint;
-         for (int p = startPoint; p <= endPoint; p++, pointOffset++) {
+         for (int k = poly_lane_first(pointOffset, lane, nr_lanes);
+              startPoint + k <= endPoint; k += nr_lanes) {
             FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[U],
-                                          insideTessFactorOdd[U], p);
-            DefinePoint(&ctx.Point[pointOffset], fxpParam, FXP_ONE_HALF);
+                                          insideTessFactorOdd[U],
+                                          startPoint + k);
+            DefinePoint(&ctx.Point[pointOffset + k], fxpParam, FXP_ONE_HALF);
          }
       } else if ((numPointsForInsideTessFactor[V] >=
                   numPointsForInsideTessFactor[U]) &&
                  !insideTessFactorOdd[U]) {
          int startPoint = numRings;
          int endPoint = numPointsForInsideTessFactor[V] - 1 - startPoint;
-         for (int p = endPoint; p >= startPoint; p--, pointOffset++) {
+         for (int k = poly_lane_first(pointOffset, lane, nr_lanes);
+              endPoint - k >= startPoint; k += nr_lanes) {
             FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[V],
-                                          insideTessFactorOdd[V], p);
-            DefinePoint(&ctx.Point[pointOffset], FXP_ONE_HALF, fxpParam);
+                                          insideTessFactorOdd[V],
+                                          endPoint - k);
+            DefinePoint(&ctx.Point[pointOffset + k], FXP_ONE_HALF, fxpParam);
          }
       }
    }
@@ -1449,6 +1553,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
 
       int insideEdgePointBaseOffset_ = insideEdgePointBaseOffset;
       int outsideEdgePointBaseOffset = 0;
+      uint slot = 0;
 
       int NumIndices = 0;
 
@@ -1526,18 +1631,23 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
                insideBaseOffset = insideEdgePointBaseOffset_;
                outsideBaseOffset = outsideEdgePointBaseOffset;
             }
-            if (ring == 1) {
-               StitchTransition(
-                  &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
-                  insideTessFactorCtx[odd].numHalfTessFactorPoints,
-                  insideTessFactorOdd[odd], outsideBaseOffset,
-                  outsideTessFactorCtx[edge].numHalfTessFactorPoints,
-                  outsideTessFactorOdd[edge]);
-            } else {
+            if (ring != 1) {
                StitchRegular(&ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
                              /*baseIndexOffset: */ NumIndices,
                              numPointsForInsideEdge[odd], insideBaseOffset,
                              outsideBaseOffset);
+            } else {
+               // the transition walk is serial: one lane per half
+               bool first = poly_lane_take(&slot, lane, nr_lanes);
+               bool second = poly_lane_take(&slot, lane, nr_lanes);
+               if (first || second) {
+                  StitchTransition(
+                     &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
+                     insideTessFactorCtx[odd].numHalfTessFactorPoints,
+                     insideTessFactorOdd[odd], outsideBaseOffset,
+                     outsideTessFactorCtx[edge].numHalfTessFactorPoints,
+                     outsideTessFactorOdd[edge], first, second);
+               }
             }
             ctx.bUsingPatchedIndices = false;
             ctx.bUsingPatchedIndices2 = false;
@@ -1606,4 +1716,11 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
          NumIndices += stripNumQuads * 6;
       }
    }
+}
+
+static inline void
+poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+                       enum poly_tess_mode mode)
+{
+   poly_tess_quad_lanes(p, patch, mode, false, 0, 1);
 }
