@@ -20,6 +20,7 @@
 #include "pco_internal.h"
 #include "pco_usclib.h"
 #include "pvr_iface.h"
+#include "util/u_dynarray.h"
 #include "util/macros.h"
 
 #include <assert.h>
@@ -29,6 +30,8 @@
 struct state {
    pco_data *data;
    pco_ctx *ctx;
+   /* (desc_set << 16) | binding of every image with atomics. */
+   struct util_dynarray atomic_descs;
 };
 
 static inline nir_def *get_src_def(nir_tex_instr *tex,
@@ -1097,6 +1100,52 @@ image_desc_has_nonatomic_io(nir_shader *shader, unsigned desc_set, unsigned bind
    return ctx.has_nonatomic_io;
 }
 
+static bool collect_atomic_descs(nir_builder *b,
+                                 nir_intrinsic_instr *intr,
+                                 void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_image_deref_atomic &&
+       intr->intrinsic != nir_intrinsic_image_deref_atomic_swap)
+      return false;
+
+   struct util_dynarray *descs = cb_data;
+   unsigned desc_set =
+      nir_scalar_as_uint(nir_scalar_resolved(intr->src[0].ssa, 0));
+   unsigned binding =
+      nir_scalar_as_uint(nir_scalar_resolved(intr->src[0].ssa, 1));
+
+   util_dynarray_append(descs, (desc_set << 16) | binding);
+
+   return false;
+}
+
+/* Image atomics run in the MCU, and a coherent TPU load bypasses it, so it
+ * misses other invocations' atomics; read such texels with a DMA load.
+ */
+static bool load_needs_dma(const struct state *state,
+                           nir_intrinsic_instr *intr,
+                           enum pipe_format format,
+                           unsigned desc_set,
+                           unsigned binding)
+{
+   if (!(nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+      return false;
+
+   if (format != PIPE_FORMAT_R32_UINT && format != PIPE_FORMAT_R32_SINT &&
+       format != PIPE_FORMAT_R32_FLOAT)
+      return false;
+
+   if (intr->def.bit_size != 32)
+      return false;
+
+   util_dynarray_foreach (&state->atomic_descs, uint32_t, key) {
+      if (*key == ((desc_set << 16) | binding))
+         return true;
+   }
+
+   return false;
+}
+
 static bool
 lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -1422,6 +1471,47 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned num_coord_comps = nir_image_intrinsic_coord_components(intr);
    if (coords)
       coords = nir_trim_vector(b, coords, num_coord_comps);
+
+   if (intr->intrinsic == nir_intrinsic_image_deref_load &&
+       image_dim == GLSL_SAMPLER_DIM_BUF &&
+       load_needs_dma(state, intr, format, desc_set, binding)) {
+      nir_def *tex_meta = nir_load_tex_meta_pco(b,
+                                                PCO_IMAGE_META_COUNT,
+                                                elem,
+                                                .desc_set = desc_set,
+                                                .binding = binding);
+      nir_def *buf_elems =
+         nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+      nir_def *texel = nir_channel(b, coords, 0);
+      nir_def *in_bounds = nir_ult(b, texel, buf_elems);
+      nir_def *zero = nir_imm_int(b, 0);
+
+      nir_def *value;
+      nir_push_if(b, in_bounds);
+      {
+         nir_def *base_addr = usclib_tex_state_address(b, tex_state);
+         data->common.uses.usclib = true;
+
+         nir_def *addr = nir_uadd64_32(b,
+                                       nir_channel(b, base_addr, 0),
+                                       nir_channel(b, base_addr, 1),
+                                       nir_imul_imm(b, texel, 4));
+         value = nir_dma_ld_pco(b, 1, addr);
+      }
+      nir_pop_if(b, NULL);
+      value = nir_if_phi(b, value, zero);
+
+      nir_def *one = nir_alu_type_get_base_type(type) == nir_type_float
+                        ? nir_imm_float(b, 1.0f)
+                        : nir_imm_int(b, 1);
+      nir_def *texel_value = nir_vec4(b, value, zero, zero, one);
+      nir_def_rewrite_uses(&intr->def,
+                           nir_trim_vector(b,
+                                           texel_value,
+                                           intr->def.num_components));
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
 
    if (intr->intrinsic == nir_intrinsic_image_deref_atomic ||
        intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
@@ -1761,8 +1851,18 @@ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx)
       .ctx = ctx,
    };
 
-   return nir_shader_intrinsics_pass(shader,
-                                     lower_image,
-                                     nir_metadata_none,
-                                     &state);
+   util_dynarray_init(&state.atomic_descs, NULL);
+   nir_shader_intrinsics_pass(shader,
+                              collect_atomic_descs,
+                              nir_metadata_all,
+                              &state.atomic_descs);
+
+   bool progress = nir_shader_intrinsics_pass(shader,
+                                              lower_image,
+                                              nir_metadata_none,
+                                              &state);
+
+   util_dynarray_fini(&state.atomic_descs);
+
+   return progress;
 }
