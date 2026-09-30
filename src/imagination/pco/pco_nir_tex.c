@@ -1276,7 +1276,8 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                pco_pipe_to_pck_format(format, &scale, &roundzero, &split);
 
             if (pck_format != ~0) {
-               if (split) {
+               /* A scaled 16-bit pair pack puts channel 0 in both words. */
+               if (split && !scale) {
                   nir_def *lower =
                      nir_pck_prog_pco(b,
                                       nir_channels(b, write_data, 0b0011),
@@ -1358,23 +1359,6 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          nir_def *write_data_scale = nir_vec(b, chan_scale, 4);
          nir_def *write_data_noscale = nir_vec(b, chan_noscale, 4);
 
-         nir_def *split_lower_scale =
-            nir_pck_prog_pco(b,
-                             nir_channels(b, write_data, 0b0011),
-                             pck_format,
-                             .scale = true);
-         nir_def *split_upper_scale =
-            nir_pck_prog_pco(b,
-                             nir_channels(b, write_data, 0b1100),
-                             pck_format,
-                             .scale = true);
-         nir_def *write_data_split_scale =
-            nir_vec4(b,
-                     nir_channel(b, split_lower_scale, 0),
-                     nir_channel(b, split_lower_scale, 1),
-                     nir_channel(b, split_upper_scale, 0),
-                     nir_channel(b, split_upper_scale, 1));
-
          nir_def *split_lower_noscale =
             nir_pck_prog_pco(b,
                              nir_channels(b, write_data, 0b0011),
@@ -1392,19 +1376,17 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                      nir_channel(b, split_upper_noscale, 0),
                      nir_channel(b, split_upper_noscale, 1));
 
-         nir_def *write_data_split = nir_bcsel(b,
-                                               pck_scale,
-                                               write_data_split_scale,
-                                               write_data_split_noscale);
-
          nir_def *write_data_unsplit =
             nir_bcsel(b, pck_scale, write_data_scale, write_data_noscale);
+
+         /* Scaled 16-bit formats go one channel per word, as above. */
+         nir_def *use_split = nir_iand(b, pck_split, nir_inot(b, pck_scale));
 
          write_data = nir_bcsel(
             b,
             pck_skip,
             write_data,
-            nir_bcsel(b, pck_split, write_data_split, write_data_unsplit));
+            nir_bcsel(b, use_split, write_data_split_noscale, write_data_unsplit));
       }
    }
 
