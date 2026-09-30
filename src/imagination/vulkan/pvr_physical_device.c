@@ -1215,6 +1215,11 @@ pvr_get_cache_uuid(const struct pvr_physical_device *const pdevice,
                      instance->driver_build_sha,
                      sizeof(instance->driver_build_sha));
 
+   /* Shaders embed the lock words' address. */
+   _mesa_blake3_update(&blake3_ctx,
+                       &pdevice->ws->cas_lock_addr,
+                       sizeof(pdevice->ws->cas_lock_addr));
+
    /* Settings that change the generated code invalidate cached pipelines. */
    const uint32_t pvr_debug = PVR_DEBUG & ~PVR_DEBUG_PCACHE;
    _mesa_blake3_update(&blake3_ctx, &pvr_debug, sizeof(pvr_debug));
@@ -1451,6 +1456,10 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    pco_ctx_setup_usclib(pdevice->pco_ctx,
                         pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));
+
+   static_assert(PVR_CAS_LOCK_SIZE >= PCO_CAS_LOCK_COUNT * sizeof(uint32_t),
+                 "lock words exceed the lock page");
+   pco_ctx_set_cas_lock_addr(pdevice->pco_ctx, ws->cas_lock_addr.addr);
 
    result = pvr_wsi_init(pdevice);
    if (result != VK_SUCCESS) {

@@ -58,6 +58,12 @@ struct pvr_winsys_heaps {
    struct pvr_winsys_heap *vis_test_heap;
 };
 
+/* One 4 KiB page of compare-and-swap lock words, at the start of a 2 MiB
+ * block that the general heap's allocator never hands out.
+ */
+#define PVR_CAS_LOCK_SIZE 4096U
+#define PVR_CAS_LOCK_RESERVE (2U * 1024U * 1024U)
+
 struct pvr_winsys_static_data_offsets {
    uint64_t eot;
    uint64_t fence;
@@ -475,6 +481,11 @@ struct pvr_winsys {
    int display_fd;
 
    const VkAllocationCallbacks *alloc;
+
+   /* One zeroed page of lock words for emulated compare-and-swap, at the same
+    * address in every VM of this device; 0 if the winsys has none.
+    */
+   pvr_dev_addr_t cas_lock_addr;
 
    struct {
       bool supports_threaded_submit : 1;

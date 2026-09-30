@@ -71,6 +71,13 @@ VkResult pvr_winsys_helper_allocate_static_memory(
    struct pvr_winsys_vma **const general_vma_out,
    struct pvr_winsys_vma **const pds_vma_out,
    struct pvr_winsys_vma **const usc_vma_out);
+VkResult pvr_winsys_helper_allocate_cas_lock_memory(
+   struct pvr_winsys *const ws,
+   heap_alloc_carveout_func heap_alloc_carveout,
+   struct pvr_winsys_heap *const general_heap,
+   struct pvr_winsys_vma **const vma_out);
+void pvr_winsys_helper_free_cas_lock_memory(struct pvr_winsys_vma *const vma);
+
 void pvr_winsys_helper_free_static_memory(
    struct pvr_winsys_vma *const general_vma,
    struct pvr_winsys_vma *const pds_vma,

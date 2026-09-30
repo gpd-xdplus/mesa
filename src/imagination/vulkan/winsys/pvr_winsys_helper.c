@@ -24,6 +24,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 #include <xf86drm.h>
 
@@ -152,6 +153,7 @@ pvr_buffer_create_and_map(struct pvr_winsys *const ws,
                           pvr_dev_addr_t dev_addr,
                           uint64_t size,
                           uint64_t alignment,
+                          uint32_t flags,
                           struct pvr_winsys_vma **const vma_out)
 {
    struct pvr_winsys_vma *vma;
@@ -167,7 +169,7 @@ pvr_buffer_create_and_map(struct pvr_winsys *const ws,
                                    size,
                                    alignment,
                                    PVR_WINSYS_BO_TYPE_GPU,
-                                   PVR_WINSYS_BO_FLAG_CPU_ACCESS,
+                                   flags,
                                    &bo);
    if (result != VK_SUCCESS)
       goto err_out;
@@ -231,6 +233,7 @@ VkResult pvr_winsys_helper_allocate_static_memory(
                                       general_heap->static_data_carveout_addr,
                                       general_heap->static_data_carveout_size,
                                       general_heap->page_size,
+                                      PVR_WINSYS_BO_FLAG_CPU_ACCESS,
                                       &general_vma);
    if (result != VK_SUCCESS)
       goto err_out;
@@ -241,6 +244,7 @@ VkResult pvr_winsys_helper_allocate_static_memory(
                                       pds_heap->static_data_carveout_addr,
                                       pds_heap->static_data_carveout_size,
                                       pds_heap->page_size,
+                                      PVR_WINSYS_BO_FLAG_CPU_ACCESS,
                                       &pds_vma);
    if (result != VK_SUCCESS)
       goto err_pvr_buffer_destroy_and_unmap_general;
@@ -251,6 +255,7 @@ VkResult pvr_winsys_helper_allocate_static_memory(
                                       usc_heap->static_data_carveout_addr,
                                       pds_heap->static_data_carveout_size,
                                       usc_heap->page_size,
+                                      PVR_WINSYS_BO_FLAG_CPU_ACCESS,
                                       &usc_vma);
    if (result != VK_SUCCESS)
       goto err_pvr_buffer_destroy_and_unmap_pds;
@@ -269,6 +274,69 @@ err_pvr_buffer_destroy_and_unmap_general:
 
 err_out:
    return result;
+}
+
+/* The lock words are only touched by MCU atomics: keep them out of the SLC. */
+VkResult pvr_winsys_helper_allocate_cas_lock_memory(
+   struct pvr_winsys *const ws,
+   heap_alloc_carveout_func heap_alloc_carveout,
+   struct pvr_winsys_heap *const general_heap,
+   struct pvr_winsys_vma **const vma_out)
+{
+   const uint64_t addr = ws->cas_lock_addr.addr;
+   const uint64_t heap_end = general_heap->base_addr.addr + general_heap->size;
+   struct pvr_winsys_vma *vma;
+   VkResult result;
+
+   /* Exactly one page, inside the heap, clear of its end and of any 1 GiB
+    * page-directory boundary. Asserts are compiled out in release builds.
+    */
+   if (general_heap->page_size != PVR_CAS_LOCK_SIZE ||
+       addr % PVR_CAS_LOCK_RESERVE ||
+       addr < general_heap->base_addr.addr +
+                 general_heap->static_data_carveout_size ||
+       addr + PVR_CAS_LOCK_RESERVE != heap_end ||
+       (addr >> 30) != ((addr + PVR_CAS_LOCK_SIZE) >> 30)) {
+      return vk_errorf(NULL,
+                       VK_ERROR_INITIALIZATION_FAILED,
+                       "Bad compare-and-swap lock page 0x%" PRIx64,
+                       addr);
+   }
+
+   result = pvr_buffer_create_and_map(ws,
+                                      heap_alloc_carveout,
+                                      general_heap,
+                                      ws->cas_lock_addr,
+                                      PVR_CAS_LOCK_SIZE,
+                                      PVR_CAS_LOCK_SIZE,
+                                      PVR_WINSYS_BO_FLAG_CPU_ACCESS |
+                                         PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
+                                      &vma);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (vma->size != PVR_CAS_LOCK_SIZE) {
+      pvr_buffer_destroy_and_unmap(vma);
+      return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
+   }
+
+   result = ws->ops->buffer_map(vma->bo, NULL);
+   if (result != VK_SUCCESS) {
+      pvr_buffer_destroy_and_unmap(vma);
+      return result;
+   }
+
+   memset(vma->bo->map, 0, PVR_CAS_LOCK_SIZE);
+   ws->ops->buffer_unmap(vma->bo, false);
+
+   *vma_out = vma;
+
+   return VK_SUCCESS;
+}
+
+void pvr_winsys_helper_free_cas_lock_memory(struct pvr_winsys_vma *const vma)
+{
+   pvr_buffer_destroy_and_unmap(vma);
 }
 
 void pvr_winsys_helper_free_static_memory(
