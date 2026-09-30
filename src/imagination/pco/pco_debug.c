@@ -47,6 +47,9 @@ static const struct debug_named_value pco_debug_options[] = {
      PCO_DEBUG_NO_UBO_PROMOTE,
      "Read uniform buffers from memory, never from the common store." },
    { "no_sop", PCO_DEBUG_NO_SOP, "Blend 8-bit targets in F32, not with F16SOP." },
+   { "cas_mutex",
+     PCO_DEBUG_CAS_MUTEX,
+     "Emulate compare-and-swap under the USC mutex, not the lock words." },
    DEBUG_NAMED_VALUE_END,
 };
 

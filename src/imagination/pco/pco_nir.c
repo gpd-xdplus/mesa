@@ -1379,7 +1379,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       pco_nir_lower_clip_cull_vars(nir);
 
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
-   NIR_PASS(_, nir, pco_nir_lower_atomics, data);
+   NIR_PASS(_, nir, pco_nir_lower_atomics, data, ctx);
    NIR_PASS(_,
             nir,
             nir_lower_tex,
