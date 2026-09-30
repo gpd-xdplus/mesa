@@ -511,6 +511,101 @@ static nir_def *lower_tex_shadow(nir_builder *b,
    return nir_vec(b, result_comps, data->num_components);
 }
 
+/* Sample with the black-border sampler state instead of the white one. */
+#define PCO_TEX_FLAG_BORDER0 (1u << 31)
+
+static inline enum gl_access_qualifier tex_access(const nir_tex_instr *tex)
+{
+   return (enum gl_access_qualifier)(tex->backend_flags & ~PCO_TEX_FLAG_BORDER0);
+}
+
+static nir_tex_instr *clone_tex(nir_builder *b, nir_tex_instr *tex, bool border0)
+{
+   nir_tex_instr *clone = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   if (border0)
+      clone->backend_flags |= PCO_TEX_FLAG_BORDER0;
+   nir_builder_instr_insert(b, &clone->instr);
+   return clone;
+}
+
+/* A custom border colour of a compressed texture is sampled twice, with an
+ * exact white and an exact black border, and the true border is blended in
+ * from their difference; filtering is linear, so this is exact.
+ */
+static bool lower_tex_border(nir_builder *b, nir_tex_instr *tex, void *cb_data)
+{
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+   case nir_texop_tg4:
+      break;
+   default:
+      return false;
+   }
+
+   if (tex->is_shadow || tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
+       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+      return false;
+
+   unsigned smp_desc_set;
+   unsigned smp_binding;
+   pco_unpack_desc(tex->sampler_index, &smp_desc_set, &smp_binding);
+
+   nir_def *smp_elem = get_src_def(tex, nir_tex_src_backend2);
+   if (!smp_elem)
+      smp_elem = nir_imm_int(b, 0);
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *meta = nir_load_smp_meta_pco(b,
+                                         2,
+                                         smp_elem,
+                                         .desc_set = smp_desc_set,
+                                         .binding = smp_binding,
+                                         .component = PCO_SAMPLER_META_BORDER_RG);
+   nir_def *blend = nir_ine_imm(b, nir_ior(b, nir_channel(b, meta, 0),
+                                           nir_channel(b, meta, 1)), 0);
+
+   nir_push_if(b, blend);
+   nir_def *blended;
+   {
+      nir_def *border = nir_vec4(b,
+                                 nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, meta, 0)), 0),
+                                 nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, meta, 0)), 1),
+                                 nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, meta, 1)), 0),
+                                 nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, meta, 1)), 1));
+      nir_def *white = &clone_tex(b, tex, false)->def;
+      nir_def *black = &clone_tex(b, tex, true)->def;
+
+      if (tex->op == nir_texop_tg4) {
+         /* Four texels of one component: a border texel differs between the
+          * two samples.
+          */
+         nir_def *comp = nir_channel(b, border, tex->component);
+         blended = nir_bcsel(b, nir_feq(b, white, black), white,
+                             nir_replicate(b, comp, white->num_components));
+      } else {
+         /* flrp is already lowered at this point. */
+         blended = nir_ffma(b,
+                            nir_trim_vector(b, border, white->num_components),
+                            nir_fsub(b, white, black), black);
+      }
+   }
+   nir_push_else(b, NULL);
+   nir_def *plain = &clone_tex(b, tex, false)->def;
+   nir_pop_if(b, NULL);
+
+   nir_def_rewrite_uses(&tex->def, nir_if_phi(b, blended, plain));
+   nir_instr_remove(&tex->instr);
+   return true;
+}
+
+bool pco_nir_lower_tex_border(nir_shader *shader)
+{
+   return nir_shader_tex_pass(shader, lower_tex_border, nir_metadata_none, NULL);
+}
+
 /**
  * \brief Lowers a texture instruction.
  *
@@ -587,7 +682,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                              smp_elem,
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
-                             .flags = tex->op == nir_texop_tg4);
+                             .flags = (tex->op == nir_texop_tg4) |
+                                      ((tex->backend_flags &
+                                        PCO_TEX_FLAG_BORDER0) ? 2 : 0));
 
    params.tex_state = tex_state;
    params.smp_state = smp_state;
@@ -843,8 +940,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          lower_tex_gather_mirror(b, &mirror_params, mirror_uv, size, gather_swap);
 
          nir_intrinsic_instr *mirror_smp = pco_emit_nir_smp(b, &mirror_params);
-         nir_intrinsic_set_access(mirror_smp,
-                                  (enum gl_access_qualifier)tex->backend_flags);
+         nir_intrinsic_set_access(mirror_smp, tex_access(tex));
          result = lower_tex_gather(b, tex, &mirror_smp->def);
          result = swap_tex_gather_pairs(b, result, gather_swap);
       }
@@ -862,7 +958,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       UNREACHABLE("");
    }
 
-   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)tex->backend_flags);
+   nir_intrinsic_set_access(smp, tex_access(tex));
 
    if (tex->is_shadow) {
       nir_def *compare_op =

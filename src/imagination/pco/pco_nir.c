@@ -1387,6 +1387,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                .lower_txd_cube_map = true,
                .lower_tg4_offsets = true,
             });
+   NIR_PASS(_, nir, pco_nir_lower_tex_border);
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
