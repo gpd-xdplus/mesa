@@ -69,9 +69,32 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
       return VK_SUCCESS;
    }
 
-   ret = drmSyncobjCreate(drm_ws->base.render_fd,
-                          wait_count == 0 ? DRM_SYNCOBJ_CREATE_SIGNALED : 0,
-                          &tmp_syncobj);
+   /* Nothing to wait for: signal in place. */
+   if (wait_count == 0) {
+      struct vk_sync *dst_sync = signal_sync->sync;
+      uint32_t handle = vk_sync_as_drm_syncobj(dst_sync)->syncobj;
+      uint64_t point = signal_sync->signal_value;
+
+      if (dst_sync->flags & VK_SYNC_IS_TIMELINE)
+         ret = drmSyncobjTimelineSignal(drm_ws->base.render_fd,
+                                        &handle,
+                                        &point,
+                                        1);
+      else
+         ret = drmSyncobjSignal(drm_ws->base.render_fd, &handle, 1);
+
+      if (ret) {
+         return vk_errorf(NULL,
+                          VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Failed to signal syncobj. Errno: %d - %s.",
+                          errno,
+                          strerror(errno));
+      }
+
+      return VK_SUCCESS;
+   }
+
+   ret = drmSyncobjCreate(drm_ws->base.render_fd, 0, &tmp_syncobj);
    if (ret) {
       return vk_errorf(NULL,
                        VK_ERROR_OUT_OF_DEVICE_MEMORY,
