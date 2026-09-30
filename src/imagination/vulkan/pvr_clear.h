@@ -109,6 +109,8 @@ struct pvr_device_static_clear_state {
 
    /* Only valid if PVR_HAS_FEATURE(dev_info, gs_rta_support). */
    struct pvr_suballoc_bo *usc_multi_layer_vertex_shader_bo;
+   /* Full-screen object over every layer: render target = instance id. */
+   struct pvr_pds_upload rta_pds;
 
    struct pvr_static_clear_ppp_base ppp_base;
    /* Indexable using VkImageAspectFlags. */

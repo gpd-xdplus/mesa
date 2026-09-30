@@ -179,6 +179,7 @@ enum pvr_event_state {
 enum pvr_deferred_cs_command_type {
    PVR_DEFERRED_CS_COMMAND_TYPE_DBSC,
    PVR_DEFERRED_CS_COMMAND_TYPE_DBSC2,
+   PVR_DEFERRED_CS_COMMAND_TYPE_RTA_LAYERS,
 };
 
 enum pvr_query_type {
