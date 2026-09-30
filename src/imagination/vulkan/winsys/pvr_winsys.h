@@ -284,11 +284,19 @@ struct pvr_winsys_transfer_cmd {
    } flags;
 };
 
+#define PVR_WINSYS_JOB_MAX_WAITS 8U
+
+/* Syncs a job waits on before it runs. */
+struct pvr_winsys_waits {
+   struct vk_sync *const *syncs;
+   uint32_t count;
+};
+
 struct pvr_winsys_transfer_submit_info {
    uint32_t frame_num;
    uint32_t job_num;
 
-   struct vk_sync *wait;
+   struct pvr_winsys_waits waits;
 
    uint32_t cmd_count;
    struct pvr_winsys_transfer_cmd cmds[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT];
@@ -298,7 +306,7 @@ struct pvr_winsys_compute_submit_info {
    uint32_t frame_num;
    uint32_t job_num;
 
-   struct vk_sync *wait;
+   struct pvr_winsys_waits waits;
 
    /* Firmware stream buffer. This is the maximum possible size taking into
     * consideration all HW features, quirks and enhancements.
@@ -333,7 +341,7 @@ struct pvr_winsys_render_submit_info {
          bool use_single_core : 1;
       } flags;
 
-      struct vk_sync *wait;
+      struct pvr_winsys_waits waits;
    } geometry;
 
    struct pvr_winsys_fragment_state {
@@ -353,7 +361,7 @@ struct pvr_winsys_render_submit_info {
          bool disable_pixel_merging : 1;
       } flags;
 
-      struct vk_sync *wait;
+      struct pvr_winsys_waits waits;
    } fragment, fragment_pr;
 };
 
@@ -470,6 +478,8 @@ struct pvr_winsys {
 
    struct {
       bool supports_threaded_submit : 1;
+      /* Most waits one job takes, at least 1. */
+      uint32_t max_job_waits;
    } features;
 
    const struct pvr_winsys_ops *ops;

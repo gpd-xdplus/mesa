@@ -841,13 +841,14 @@ pvr_geom_state_flags_init(const struct pvr_render_job *const job,
 static void
 pvr_render_job_ws_geometry_state_init(struct pvr_render_ctx *ctx,
                                       struct pvr_render_job *job,
-                                      struct vk_sync *wait,
+                                      const struct pvr_winsys_waits *waits,
                                       struct pvr_winsys_geometry_state *state)
 {
    pvr_geom_state_stream_init(ctx, job, state);
    pvr_geom_state_stream_ext_init(ctx, job, state);
 
-   state->wait = wait;
+   if (waits)
+      state->waits = *waits;
    pvr_geom_state_flags_init(job, &state->flags);
 }
 
@@ -1344,13 +1345,14 @@ pvr_frag_state_flags_init(const struct pvr_render_job *const job,
 static void
 pvr_render_job_ws_fragment_state_init(struct pvr_render_ctx *ctx,
                                       struct pvr_render_job *job,
-                                      struct vk_sync *wait,
+                                      const struct pvr_winsys_waits *waits,
                                       struct pvr_winsys_fragment_state *state)
 {
    pvr_frag_state_stream_init(ctx, job, state);
    pvr_frag_state_stream_ext_init(ctx, job, state);
 
-   state->wait = wait;
+   if (waits)
+      state->waits = *waits;
    pvr_frag_state_flags_init(job, &state->flags);
 }
 
@@ -1370,7 +1372,6 @@ pvr_render_job_ws_fragment_state_init(struct pvr_render_ctx *ctx,
 static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
    const struct pvr_render_ctx *ctx,
    struct pvr_render_job *job,
-   struct vk_sync *wait,
    struct pvr_winsys_fragment_state *frag,
    struct pvr_winsys_fragment_state *state)
 {
@@ -1413,8 +1414,8 @@ static void pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
 static void pvr_render_job_ws_submit_info_init(
    struct pvr_render_ctx *ctx,
    struct pvr_render_job *job,
-   struct vk_sync *wait_geom,
-   struct vk_sync *wait_frag,
+   const struct pvr_winsys_waits *geom_waits,
+   const struct pvr_winsys_waits *frag_waits,
    struct pvr_winsys_render_submit_info *submit_info)
 {
    memset(submit_info, 0, sizeof(*submit_info));
@@ -1429,7 +1430,7 @@ static void pvr_render_job_ws_submit_info_init(
 
    pvr_render_job_ws_geometry_state_init(ctx,
                                          job,
-                                         wait_geom,
+                                         geom_waits,
                                          &submit_info->geometry);
 
    submit_info->has_fragment_job = job->run_frag;
@@ -1441,7 +1442,7 @@ static void pvr_render_job_ws_submit_info_init(
     */
    pvr_render_job_ws_fragment_state_init(ctx,
                                          job,
-                                         wait_frag,
+                                         frag_waits,
                                          &submit_info->fragment);
 
    /* TODO: In some cases we could eliminate the pr and use the frag directly in
@@ -1451,15 +1452,14 @@ static void pvr_render_job_ws_submit_info_init(
    pvr_render_job_ws_fragment_pr_init_based_on_fragment_state(
       ctx,
       job,
-      wait_frag,
       &submit_info->fragment,
       &submit_info->fragment_pr);
 }
 
 VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
                                     struct pvr_render_job *job,
-                                    struct vk_sync *wait_geom,
-                                    struct vk_sync *wait_frag,
+                                    const struct pvr_winsys_waits *geom_waits,
+                                    const struct pvr_winsys_waits *frag_waits,
                                     struct vk_sync *signal_sync_geom,
                                     struct vk_sync *signal_sync_frag)
 {
@@ -1471,8 +1471,8 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
 
    pvr_render_job_ws_submit_info_init(ctx,
                                       job,
-                                      wait_geom,
-                                      wait_frag,
+                                      geom_waits,
+                                      frag_waits,
                                       &submit_info);
 
 #ifdef PVR_BUILD_ARCH_ROGUE

@@ -186,8 +186,11 @@ VkResult PVR_PER_ARCH(srv_winsys_transfer_submit)(
       cmds_ptr_arr[i] = &transfer_cmds[i];
    }
 
-   if (submit_info->wait) {
-      struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
+   /* One wait per job: see max_job_waits. */
+   assert(submit_info->waits.count <= 1);
+   if (submit_info->waits.count) {
+      struct pvr_srv_sync *srv_wait_sync =
+         to_srv_sync(submit_info->waits.syncs[0]);
 
       if (srv_wait_sync->fd >= 0) {
          in_fd = os_dupfd_cloexec(srv_wait_sync->fd);
