@@ -1066,6 +1066,7 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
 
    map = pvr_bo_suballoc_get_map_addr(suballoc_bo);
    memcpy(map, code, code_size);
+   memset((uint8_t *)map + code_size, 0, ROGUE_MAX_INSTR_BYTES);
 
    *pvr_bo_out = suballoc_bo;
 

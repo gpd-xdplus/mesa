@@ -86,7 +86,7 @@ static VkResult pvr_occlusion_query_pool_setup(struct pvr_device *device,
    return pvr_bo_suballoc(&device->suballoc_vis_test,
                           alloc_size,
                           ROGUE_OQUERY_ALIGN,
-                          false,
+                          true,
                           &pool->result_buffer);
 }
 
@@ -200,7 +200,7 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
    result = pvr_bo_suballoc(&device->suballoc_general,
                             query_size,
                             sizeof(uint32_t),
-                            false,
+                            true,
                             &pool->availability_buffer);
    if (result != VK_SUCCESS)
       goto err_query_pool_cleanup;

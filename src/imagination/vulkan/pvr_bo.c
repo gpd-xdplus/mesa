@@ -330,7 +330,8 @@ static struct pvr_bo *pvr_bo_cache_get(struct pvr_device *device,
                                        struct pvr_winsys_heap *heap,
                                        uint64_t size,
                                        uint64_t alignment,
-                                       uint64_t flags)
+                                       uint64_t flags,
+                                       bool zero)
 {
    struct pvr_bo *found = NULL;
 
@@ -352,7 +353,8 @@ static struct pvr_bo *pvr_bo_cache_get(struct pvr_device *device,
 
    if (found) {
       /* A fresh BO comes zeroed from the kernel; keep that contract. */
-      memset(found->bo->map, 0, found->size);
+      if (zero)
+         memset(found->bo->map, 0, found->size);
       found->ref_count = 1;
    }
 
@@ -415,10 +417,13 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
                       uint64_t flags,
                       struct pvr_bo **const pvr_bo_out)
 {
+   const bool zero = !(flags & PVR_BO_ALLOC_FLAG_NO_ZERO);
    struct pvr_bo *pvr_bo;
    VkResult result;
 
-   pvr_bo = pvr_bo_cache_get(device, heap, size, alignment, flags);
+   flags &= ~PVR_BO_ALLOC_FLAG_NO_ZERO;
+
+   pvr_bo = pvr_bo_cache_get(device, heap, size, alignment, flags, zero);
    if (pvr_bo) {
       *pvr_bo_out = pvr_bo;
       return VK_SUCCESS;
@@ -714,7 +719,8 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
                             allocator->heap,
                             alloc_size,
                             align,
-                            PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                            PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                               PVR_BO_ALLOC_FLAG_NO_ZERO,
                             &allocator->bo);
       if (result != VK_SUCCESS) {
          vk_free(&allocator->device->vk.alloc, suballoc_bo);
