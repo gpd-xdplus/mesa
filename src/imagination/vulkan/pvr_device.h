@@ -267,6 +267,17 @@ struct pvr_device {
    struct list_head bo_cache;
    uint64_t bo_cache_size;
 
+   /* Spill and scratch memory, indexed by hardware instance number, so one
+    * buffer per device serves every draw; it grows only with the stride.
+    */
+   struct pvr_local_arena {
+      simple_mtx_t mtx;
+      struct pvr_bo *bo;
+      struct pvr_bo *info_bo;
+      uint32_t stride;
+      struct util_dynarray retired;
+   } spill_arena, scratch_arena;
+
    /* RT datasets by size: dynamic renders share up to rt_pool_ways of a
     * size; at most PVR_RT_DATASET_POOL_SIZE idle ones are kept.
     */
@@ -387,5 +398,13 @@ uint32_t PVR_PER_ARCH(calc_fscommon_size_and_tiles_in_flight)(
       PVR_PER_ARCH(calc_fscommon_size_and_tiles_in_flight)
 
 #endif /* PVR_PER_ARCH */
+
+void pvr_local_arena_init(struct pvr_local_arena *arena);
+void pvr_local_arena_finish(struct pvr_device *device,
+                            struct pvr_local_arena *arena);
+VkResult pvr_local_arena_get(struct pvr_device *device,
+                             struct pvr_local_arena *arena,
+                             uint32_t block_size,
+                             pvr_dev_addr_t *info_addr_out);
 
 #endif /* PVR_DEVICE_H */

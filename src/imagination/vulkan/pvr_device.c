@@ -1344,3 +1344,82 @@ void pvr_GetImageMemoryRequirements2(VkDevice _device,
       }
    }
 }
+
+void pvr_local_arena_init(struct pvr_local_arena *arena)
+{
+   memset(arena, 0, sizeof(*arena));
+   simple_mtx_init(&arena->mtx, mtx_plain);
+   util_dynarray_init(&arena->retired, NULL);
+}
+
+void pvr_local_arena_finish(struct pvr_device *device,
+                            struct pvr_local_arena *arena)
+{
+   util_dynarray_foreach (&arena->retired, struct pvr_bo *, bo)
+      pvr_bo_free(device, *bo);
+   util_dynarray_fini(&arena->retired);
+   pvr_bo_free(device, arena->info_bo);
+   pvr_bo_free(device, arena->bo);
+   simple_mtx_destroy(&arena->mtx);
+}
+
+/* Returns the address of the {base lo, base hi, stride} block the shader
+ * reads. Superseded buffers stay alive until the device goes: work already
+ * submitted may still use them.
+ */
+VkResult pvr_local_arena_get(struct pvr_device *device,
+                             struct pvr_local_arena *arena,
+                             uint32_t block_size,
+                             pvr_dev_addr_t *info_addr_out)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&arena->mtx);
+
+   if (!arena->bo || block_size > arena->stride) {
+      const uint32_t stride = util_next_power_of_two(MAX2(block_size, 16));
+      const uint64_t size =
+         (uint64_t)stride * rogue_get_total_instance_count(dev_info);
+      struct pvr_bo *bo, *info_bo;
+
+      result = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            size,
+                            pvr_get_slc_cache_line_size(dev_info),
+                            PVR_BO_ALLOC_FLAG_NO_ZERO,
+                            &bo);
+      if (result != VK_SUCCESS)
+         goto out;
+
+      result = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            16,
+                            pvr_get_slc_cache_line_size(dev_info),
+                            PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                            &info_bo);
+      if (result != VK_SUCCESS) {
+         pvr_bo_free(device, bo);
+         goto out;
+      }
+
+      uint32_t *info = info_bo->bo->map;
+      info[0] = bo->vma->dev_addr.addr & 0xffffffff;
+      info[1] = bo->vma->dev_addr.addr >> 32;
+      info[2] = stride;
+
+      if (arena->bo) {
+         util_dynarray_append_typed(&arena->retired, struct pvr_bo *, arena->bo);
+         util_dynarray_append_typed(&arena->retired, struct pvr_bo *, arena->info_bo);
+      }
+      arena->bo = bo;
+      arena->info_bo = info_bo;
+      arena->stride = stride;
+   }
+
+   *info_addr_out = arena->info_bo->vma->dev_addr;
+
+out:
+   simple_mtx_unlock(&arena->mtx);
+   return result;
+}
