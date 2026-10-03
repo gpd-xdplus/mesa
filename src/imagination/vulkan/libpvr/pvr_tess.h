@@ -10,6 +10,15 @@
 #define PVR_TESS_VS_WG_SIZE 64
 #define PVR_TESS_WG_SIZE 32
 
+/* Tessellator workgroups for a number of patches: a single workgroup runs
+ * latency-bound, so a few patches still spread over several.
+ */
+#define PVR_TESS_MIN_GROUPS 8
+#define PVR_TESS_GROUPS(patches)                                               \
+   ((patches) ? MAX2(DIV_ROUND_UP(patches, PVR_TESS_WG_SIZE),                  \
+                     PVR_TESS_MIN_GROUPS)                                      \
+              : 0)
+
 /* Words of the grid written by cs_tess_setup_indirect: VS, TCS, tessellator. */
 #define PVR_TESS_GRIDS_DWORDS 9
 
