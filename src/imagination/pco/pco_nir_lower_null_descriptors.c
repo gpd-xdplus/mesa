@@ -15,7 +15,9 @@ struct lower_null_descriptors_state {
    const pco_common_data *common;
 };
 
-/* A null combined image sampler holds a state that samples zeros. */
+/* A null combined image sampler holds a state that samples zeros; a fetch
+ * clamps into the same zero image.
+ */
 static bool samples_null_state(nir_tex_instr *tex)
 {
    switch (tex->op) {
@@ -23,6 +25,7 @@ static bool samples_null_state(nir_tex_instr *tex)
    case nir_texop_txb:
    case nir_texop_txl:
    case nir_texop_txd:
+   case nir_texop_txf:
    case nir_texop_tg4:
       break;
    default:
