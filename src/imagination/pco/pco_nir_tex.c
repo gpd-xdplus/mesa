@@ -268,6 +268,14 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
 
       smp_flags.pplod = true;
       smp_flags.lod_mode = PCO_LOD_MODE_BIAS;
+   } else if (params->lod_zero) {
+      /* LOD zero from a constant register, exact through the LOD-pinned
+       * sampler state; the per-pixel LOD path is several times slower.
+       */
+      assert(!params->addr_lo && !params->offset && !params->ms_index);
+      lod_present = true;
+      smp_flags.lod_zero = true;
+      smp_flags.lod_mode = PCO_LOD_MODE_REPLACE;
    } else if (params->lod_replace) {
       lod_present = true;
       comps[count++] = params->lod_replace;
@@ -681,15 +689,38 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
       return lower_tex_query_basic(b, tex, tex_state, tex_meta, data);
 
+   /* An explicit LOD of zero or a fetch from level zero samples through a
+    * sampler state that pins the LOD, without the per-pixel LOD word.
+    */
+   int lod_src = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   bool lod_zero =
+      !PCO_DEBUG(PPLOD) &&
+      (tex->op == nir_texop_txl || tex->op == nir_texop_txf) &&
+      lod_src >= 0 && nir_src_is_const(tex->src[lod_src].src) &&
+      nir_src_as_uint(tex->src[lod_src].src) == 0 &&
+      nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0 &&
+      nir_tex_instr_src_index(tex, nir_tex_src_ms_index) < 0 &&
+      !tex->is_array && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
+      !(data->common.sampler_2d_view_of_3d &&
+        tex->sampler_dim == GLSL_SAMPLER_DIM_2D) &&
+      !(tex->backend_flags & PCO_TEX_FLAG_BORDER0) &&
+      smp_desc_set != PCO_POINT_SAMPLER && smp_desc_set != PCO_IA_SAMPLER;
+
+   unsigned smp_variant = (tex->op == nir_texop_tg4) |
+                          ((tex->backend_flags & PCO_TEX_FLAG_BORDER0) ? 2 : 0);
+   if (lod_zero)
+      smp_variant = tex->op == nir_texop_txf ? 5 : 4;
+   else if (tex->op == nir_texop_txf && smp_desc_set != PCO_POINT_SAMPLER &&
+            smp_desc_set != PCO_IA_SAMPLER)
+      smp_variant = 6;
+
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
                              ROGUE_NUM_TEXSTATE_DWORDS,
                              smp_elem,
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
-                             .flags = (tex->op == nir_texop_tg4) |
-                                      ((tex->backend_flags &
-                                        PCO_TEX_FLAG_BORDER0) ? 2 : 0));
+                             .flags = smp_variant);
 
    params.tex_state = tex_state;
    params.smp_state = smp_state;
@@ -749,6 +780,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       params.lod_replace = tex_src_is_float(tex, nir_tex_src_lod)
                               ? tex_srcs[nir_tex_src_lod]
                               : nir_i2f32(b, tex_srcs[nir_tex_src_lod]);
+      params.lod_zero = lod_zero;
 
       lod_set = true;
       BITSET_CLEAR(tex_src_set, nir_tex_src_lod);

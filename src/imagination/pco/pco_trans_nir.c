@@ -2280,7 +2280,7 @@ static pco_instr *lower_smp(trans_ctx *tctx,
                                             &smp_state_stride);
    }
 
-   pco_ref shared_lod = pco_ref_null();
+   pco_ref shared_lod = smp_flags.lod_zero ? pco_zero : pco_ref_null();
 
    bool is_dyn = is_dynidx_tex_state || is_dynidx_smp_state;
    assert(!is_dyn || (nir_tex_state->intrinsic != nir_intrinsic_load_preamble));

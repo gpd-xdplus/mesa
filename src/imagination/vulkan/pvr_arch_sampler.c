@@ -305,6 +305,51 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       &word0);
    sampler->descriptor.border0_gather_words[1] = sampler->descriptor.words[1];
 
+   /* Explicit LOD of zero: the LOD range pinned to clamp(bias, minLod,
+    * maxLod), one filter for both cases, no anisotropy.
+    */
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.words[0], &word0);
+   {
+      const float lod_clamp_max = (float)ROGUE_TEXSTATE_CLAMP_MAX /
+                                  (1 << ROGUE_TEXSTATE_CLAMP_FRACTIONAL_BITS);
+      const float lod0 = CLAMP(pCreateInfo->mipLodBias, pCreateInfo->minLod,
+                               pCreateInfo->maxLod);
+      const uint32_t pinned =
+         util_unsigned_fixed(CLAMP(lod0 + lod_rounding_bias, 0.0f,
+                                   lod_clamp_max),
+                             ROGUE_TEXSTATE_CLAMP_FRACTIONAL_BITS);
+
+      if (lod0 > 0.0f)
+         word0.magfilter = word0.minfilter;
+      else
+         word0.minfilter = word0.magfilter;
+      word0.minlod = pinned;
+      word0.maxlod = pinned;
+      word0.dadjust = ROGUE_TEXSTATE_DADJUST_ZERO_UINT;
+      word0.anisoctl = ROGUE_TEXSTATE_ANISOCTL_DISABLED;
+   }
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&sampler->descriptor.lod0_words[0],
+                                     &word0);
+   sampler->descriptor.lod0_words[1] = sampler->descriptor.words[1];
+
+   /* Texel fetches: the sampler's filters, LOD range and bias do not apply. */
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(&sampler->descriptor.words[0], &word0);
+   word0.minfilter = ROGUE_TEXSTATE_FILTER_POINT;
+   word0.magfilter = ROGUE_TEXSTATE_FILTER_POINT;
+   word0.mipfilter = false;
+   word0.minlod = ROGUE_TEXSTATE_CLAMP_MIN;
+   word0.maxlod = ROGUE_TEXSTATE_CLAMP_MIN;
+   word0.dadjust = ROGUE_TEXSTATE_DADJUST_ZERO_UINT;
+   word0.anisoctl = ROGUE_TEXSTATE_ANISOCTL_DISABLED;
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&sampler->descriptor.fetch0_words[0],
+                                     &word0);
+   sampler->descriptor.fetch0_words[1] = sampler->descriptor.words[1];
+
+   word0.maxlod = ROGUE_TEXSTATE_CLAMP_MAX;
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&sampler->descriptor.fetch_words[0],
+                                     &word0);
+   sampler->descriptor.fetch_words[1] = sampler->descriptor.words[1];
+
    *pSampler = pvr_sampler_to_handle(sampler);
 
    return VK_SUCCESS;
