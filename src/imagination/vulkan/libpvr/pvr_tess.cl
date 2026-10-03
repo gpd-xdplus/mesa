@@ -75,30 +75,26 @@ cs_tess_setup_indirect(global struct poly_tess_params *p,
    grids[4] = instance_count;
    grids[5] = 1;
 
-   grids[6] = DIV_ROUND_UP(unrolled_patches, PVR_TESS_WG_SIZE);
+   grids[6] = PVR_TESS_GROUPS(unrolled_patches);
    grids[7] = 1;
    grids[8] = 1;
 }
 
-/* Both passes take 32 patches per workgroup. Count: an invocation per patch,
- * allocating its points. Emit: the group's lanes shared between its patches.
+/* Count: an invocation per patch. Emit: all the dispatch's lanes shared
+ * between the patches.
  */
 static inline bool
 pvr_tess_emit_lane(constant struct poly_tess_params *p, private uint *patch,
                    private uint *lane, private uint *nr_lanes)
 {
-   uint first = cl_group_id.x * PVR_TESS_WG_SIZE;
-   if (first >= p->nr_patches)
+   if (!p->nr_patches)
       return false;
 
-   uint patches = min(p->nr_patches - first, (uint)PVR_TESS_WG_SIZE);
-   uint i;
-   if (!poly_tess_lane_split(cl_local_id.x, PVR_TESS_WG_SIZE, patches, &i,
-                             lane, nr_lanes))
-      return false;
+   uint lanes = PVR_TESS_GROUPS(p->nr_patches) * PVR_TESS_WG_SIZE;
+   uint id = cl_group_id.x * PVR_TESS_WG_SIZE + cl_local_id.x;
 
-   *patch = first + i;
-   return true;
+   return poly_tess_lane_split(id, lanes, p->nr_patches, patch, lane,
+                               nr_lanes);
 }
 
 /* Count and emit are separate kernels: the emit pass carries only its own
