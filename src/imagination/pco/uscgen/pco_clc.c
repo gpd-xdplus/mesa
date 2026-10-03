@@ -158,7 +158,8 @@ static void optimize(nir_shader *nir)
 /* OpenCL arrays reach NIR decayed to casts of their element pointer; index
  * the array itself so the variable can become SSA instead of scratch.
  */
-static bool decay_array_cast(nir_builder *b, nir_instr *instr, void *data)
+static bool
+decay_array_cast(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
    if (instr->type != nir_instr_type_deref)
       return false;
@@ -213,7 +214,9 @@ static bool decay_array_cast(nir_builder *b, nir_instr *instr, void *data)
  * elements, so it stays in registers.
  */
 static bool
-select_small_indirect(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+select_small_indirect(nir_builder *b,
+                      nir_intrinsic_instr *intr,
+                      UNUSED void *data)
 {
    bool is_load = intr->intrinsic == nir_intrinsic_load_deref;
    if (!is_load && intr->intrinsic != nir_intrinsic_store_deref)
@@ -259,6 +262,20 @@ select_small_indirect(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    return true;
+}
+
+/* Adjacent dword stores become one: every store is a fenced round trip. */
+static bool vectorize_global_cb(unsigned align_mul,
+                                unsigned align_offset,
+                                unsigned bit_size,
+                                unsigned num_components,
+                                int64_t hole_size,
+                                UNUSED nir_intrinsic_instr *low,
+                                UNUSED nir_intrinsic_instr *high,
+                                UNUSED void *data)
+{
+   return bit_size == 32 && num_components <= 4 && hole_size <= 0 &&
+          align_mul >= 4 && !(align_offset % 4);
 }
 
 /* Keeps a kernel's private variables out of scratch memory. */
@@ -761,6 +778,15 @@ int main(int argc, char *argv[argc])
                   nir_var_shader_temp | nir_var_function_temp |
                      nir_var_mem_shared | nir_var_mem_global,
                   nir_address_format_62bit_generic);
+
+         NIR_PASS(_, s, nir_opt_constant_folding);
+         NIR_PASS(_,
+                  s,
+                  nir_opt_load_store_vectorize,
+                  &(nir_load_store_vectorize_options){
+                     .modes = nir_var_mem_global,
+                     .callback = vectorize_global_cb,
+                  });
 
          for (unsigned d = 0; d < num_devices; ++d) {
             if (is_common && d != (num_devices - 1))
