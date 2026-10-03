@@ -77,6 +77,9 @@
     (((minor) & ~(PVR_DRM_VERSION_MINOR_MASK >> PVR_DRM_VERSION_MINOR_SHIFT)) == 0) && \
     (((patch) & ~(PVR_DRM_VERSION_PATCH_MASK >> PVR_DRM_VERSION_PATCH_SHIFT)) == 0))
 
+/* Largest compute common store allocation (dwords) the CDM runs here. */
+#define PVR_DRM_MAX_CDM_LOCAL_MEM_REGS 2048U
+
 static void pvr_drm_finish_heaps(struct pvr_drm_winsys *const drm_ws)
 {
    if (!pvr_winsys_helper_winsys_heap_finish(
@@ -530,8 +533,13 @@ pvr_drm_winsys_device_info_init(struct pvr_winsys *ws,
    runtime_info->total_reserved_partition_size =
       kmd_runtime_info.common_store_partition_space_size;
    runtime_info->max_coeffs = kmd_runtime_info.max_coeffs;
+   /* A compute task's common store allocation over 128 lines of 64 B faults
+    * on this core, whatever budget the KMD computes; larger shared memory
+    * goes to global memory instead.
+    */
    runtime_info->cdm_max_local_mem_size_regs =
-      kmd_runtime_info.cdm_max_local_mem_size_regs;
+      MIN2(kmd_runtime_info.cdm_max_local_mem_size_regs,
+           PVR_DRM_MAX_CDM_LOCAL_MEM_REGS);
 
    return VK_SUCCESS;
 
