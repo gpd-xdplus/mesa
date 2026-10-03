@@ -11033,14 +11033,15 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       info->mode == TESS_PRIMITIVE_QUADS       ? CS_TESS_QUAD
       : info->mode == TESS_PRIMITIVE_TRIANGLES ? CS_TESS_TRI
                                                : CS_TESS_ISOLINE;
+   const enum pvr_libpoly_program tess_count =
+      info->mode == TESS_PRIMITIVE_QUADS       ? CS_TESS_QUAD_COUNT
+      : info->mode == TESS_PRIMITIVE_TRIANGLES ? CS_TESS_TRI_COUNT
+                                               : CS_TESS_ISOLINE_COUNT;
 
-   const struct cs_tess_tri_args count_args = {
-      .p = tp_addr.addr,
-      .tess_mode = POLY_TESS_MODE_COUNT,
-   };
+   const struct cs_tess_tri_count_args count_args = { .p = tp_addr.addr };
    pvr_tess_dispatch_kernel(cmd_buffer,
                             pre,
-                            tessellator,
+                            tess_count,
                             &count_args,
                             sizeof(count_args),
                             tess_grid,
@@ -11072,10 +11073,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
                                PVR_DEV_ADDR_INVALID);
    }
 
-   const struct cs_tess_tri_args write_args = {
-      .p = tp_addr.addr,
-      .tess_mode = POLY_TESS_MODE_WITH_COUNTS,
-   };
+   const struct cs_tess_tri_args write_args = { .p = tp_addr.addr };
    pvr_tess_dispatch_kernel(cmd_buffer,
                             pre,
                             tessellator,
