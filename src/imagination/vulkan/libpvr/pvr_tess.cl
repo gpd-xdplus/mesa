@@ -101,51 +101,29 @@ pvr_tess_emit_lane(constant struct poly_tess_params *p, private uint *patch,
    return true;
 }
 
-KERNEL(PVR_TESS_WG_SIZE)
-cs_tess_isoline(constant struct poly_tess_params *p,
-                enum poly_tess_mode tess_mode)
-{
-   if (tess_mode == POLY_TESS_MODE_COUNT) {
-      uint patch = cl_global_id.x;
-      if (patch < p->nr_patches)
-         poly_tess_isoline_lanes(p, patch, POLY_TESS_MODE_COUNT, true, 0, 1);
-   } else {
-      uint patch, lane, nr_lanes;
-      if (pvr_tess_emit_lane(p, &patch, &lane, &nr_lanes))
-         poly_tess_isoline_lanes(p, patch, POLY_TESS_MODE_WITH_COUNTS, true,
-                                 lane, nr_lanes);
+/* Count and emit are separate kernels: the emit pass carries only its own
+ * code.
+ */
+#define PVR_TESS_KERNELS(name, fn)                                             \
+   KERNEL(PVR_TESS_WG_SIZE)                                                    \
+   cs_tess_##name##_count(constant struct poly_tess_params *p)                 \
+   {                                                                           \
+      uint patch = cl_global_id.x;                                             \
+      if (patch < p->nr_patches)                                               \
+         fn(p, patch, POLY_TESS_MODE_COUNT, true, 0, 1);                       \
+   }                                                                           \
+                                                                               \
+   KERNEL(PVR_TESS_WG_SIZE)                                                    \
+   cs_tess_##name(constant struct poly_tess_params *p)                         \
+   {                                                                           \
+      uint patch, lane, nr_lanes;                                              \
+      if (pvr_tess_emit_lane(p, &patch, &lane, &nr_lanes))                     \
+         fn(p, patch, POLY_TESS_MODE_WITH_COUNTS, true, lane, nr_lanes);       \
    }
-}
 
-KERNEL(PVR_TESS_WG_SIZE)
-cs_tess_tri(constant struct poly_tess_params *p, enum poly_tess_mode tess_mode)
-{
-   if (tess_mode == POLY_TESS_MODE_COUNT) {
-      uint patch = cl_global_id.x;
-      if (patch < p->nr_patches)
-         poly_tess_tri_lanes(p, patch, POLY_TESS_MODE_COUNT, true, 0, 1);
-   } else {
-      uint patch, lane, nr_lanes;
-      if (pvr_tess_emit_lane(p, &patch, &lane, &nr_lanes))
-         poly_tess_tri_lanes(p, patch, POLY_TESS_MODE_WITH_COUNTS, true,
-                             lane, nr_lanes);
-   }
-}
-
-KERNEL(PVR_TESS_WG_SIZE)
-cs_tess_quad(constant struct poly_tess_params *p, enum poly_tess_mode tess_mode)
-{
-   if (tess_mode == POLY_TESS_MODE_COUNT) {
-      uint patch = cl_global_id.x;
-      if (patch < p->nr_patches)
-         poly_tess_quad_lanes(p, patch, POLY_TESS_MODE_COUNT, true, 0, 1);
-   } else {
-      uint patch, lane, nr_lanes;
-      if (pvr_tess_emit_lane(p, &patch, &lane, &nr_lanes))
-         poly_tess_quad_lanes(p, patch, POLY_TESS_MODE_WITH_COUNTS, true,
-                              lane, nr_lanes);
-   }
-}
+PVR_TESS_KERNELS(isoline, poly_tess_isoline_lanes)
+PVR_TESS_KERNELS(tri, poly_tess_tri_lanes)
+PVR_TESS_KERNELS(quad, poly_tess_quad_lanes)
 
 /* Prefix sums the per-patch index counts, then emits the indexed draw. One
  * invocation: subgroup scans are emulated through memory on this GPU.
