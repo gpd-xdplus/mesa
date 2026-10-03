@@ -143,6 +143,27 @@ struct pvr_renderpass_hwsetup_render *pvr_arch_pass_info_get_hw_render(
    return &render_pass_info->pass->hw_setup->renders[idx];
 }
 
+#define PVR_CMD_ARENA_GENERAL_SIZE (128 * 1024)
+#define PVR_CMD_ARENA_SIZE (64 * 1024)
+
+static struct pvr_bo_arena *
+pvr_cmd_buffer_arena(struct pvr_cmd_buffer *cmd_buffer,
+                     const struct pvr_winsys_heap *heap)
+{
+   const struct pvr_device *device = cmd_buffer->device;
+
+   if (heap == device->heaps.general_heap)
+      return &cmd_buffer->arena_general;
+   if (heap == device->heaps.pds_heap)
+      return &cmd_buffer->arena_pds;
+   if (heap == device->heaps.usc_heap)
+      return &cmd_buffer->arena_usc;
+   if (heap == device->heaps.transfer_frag_heap)
+      return &cmd_buffer->arena_transfer;
+
+   UNREACHABLE("Unknown heap type");
+}
+
 static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd *sub_cmd)
 {
@@ -248,6 +269,12 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
       pvr_bo_suballoc_free(suballoc_bo);
    }
 
+   pvr_bo_arena_reset(&cmd_buffer->arena_general);
+   pvr_bo_arena_reset(&cmd_buffer->arena_pds);
+   pvr_bo_arena_reset(&cmd_buffer->arena_usc);
+   pvr_bo_arena_reset(&cmd_buffer->arena_transfer);
+   pvr_bo_arena_recs_reset(&cmd_buffer->arena_recs);
+
    /* At the end of any graphics job, all of these get moved elsewhere */
    assert(list_is_empty(&cmd_buffer->deferred_clears));
 
@@ -284,6 +311,11 @@ static void pvr_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    pvr_cmd_buffer_utrace_fini(cmd_buffer);
 
    pvr_cmd_buffer_free_resources(cmd_buffer);
+   pvr_bo_arena_finish(&cmd_buffer->arena_general);
+   pvr_bo_arena_finish(&cmd_buffer->arena_pds);
+   pvr_bo_arena_finish(&cmd_buffer->arena_usc);
+   pvr_bo_arena_finish(&cmd_buffer->arena_transfer);
+   pvr_bo_arena_recs_finish(&cmd_buffer->arena_recs);
    vk_command_buffer_finish(&cmd_buffer->vk);
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
 }
@@ -330,6 +362,28 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
 
    cmd_buffer->state.cond_render_buffer_addr = 0;
    cmd_buffer->state.cond_render_invert = true;
+
+   pvr_bo_arena_recs_init(&cmd_buffer->arena_recs, &pool->alloc);
+   pvr_bo_arena_init(&cmd_buffer->arena_general,
+                     device,
+                     device->heaps.general_heap,
+                     &cmd_buffer->arena_recs,
+                     PVR_CMD_ARENA_GENERAL_SIZE);
+   pvr_bo_arena_init(&cmd_buffer->arena_pds,
+                     device,
+                     device->heaps.pds_heap,
+                     &cmd_buffer->arena_recs,
+                     PVR_CMD_ARENA_SIZE);
+   pvr_bo_arena_init(&cmd_buffer->arena_usc,
+                     device,
+                     device->heaps.usc_heap,
+                     &cmd_buffer->arena_recs,
+                     PVR_CMD_ARENA_SIZE);
+   pvr_bo_arena_init(&cmd_buffer->arena_transfer,
+                     device,
+                     device->heaps.transfer_frag_heap,
+                     &cmd_buffer->arena_recs,
+                     PVR_CMD_ARENA_SIZE);
 
    *pCommandBuffer = pvr_cmd_buffer_to_handle(cmd_buffer);
 
@@ -404,6 +458,25 @@ static void pvr_cmd_buffer_update_barriers(struct pvr_cmd_buffer *cmd_buffer,
       state->barriers_needed[i] |= barriers;
 }
 
+static VkResult pvr_cmd_buffer_arena_upload(struct pvr_bo_arena *arena,
+                                            const void *data,
+                                            size_t size,
+                                            uint32_t alignment,
+                                            struct pvr_suballoc_bo **bo_out)
+{
+   VkResult result;
+
+   result = pvr_bo_arena_alloc(arena, size, alignment, false, bo_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* NULL data asks for space only. */
+   if (data)
+      memcpy(pvr_bo_suballoc_get_map_addr(*bo_out), data, size);
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_cmd_buffer_upload_tables(struct pvr_device *device,
                              struct pvr_cmd_buffer *cmd_buffer,
@@ -417,23 +490,22 @@ pvr_cmd_buffer_upload_tables(struct pvr_device *device,
 
    if (cmd_buffer->depth_bias_array.size > 0) {
       result =
-         pvr_gpu_upload(device,
-                        device->heaps.general_heap,
-                        util_dynarray_begin(&cmd_buffer->depth_bias_array),
-                        cmd_buffer->depth_bias_array.size,
-                        cache_line_size,
-                        &sub_cmd->depth_bias_bo);
+         pvr_cmd_buffer_arena_upload(&cmd_buffer->arena_general,
+                                     util_dynarray_begin(&cmd_buffer->depth_bias_array),
+                                     cmd_buffer->depth_bias_array.size,
+                                     cache_line_size,
+                                     &sub_cmd->depth_bias_bo);
       if (result != VK_SUCCESS)
          return result;
    }
 
    if (cmd_buffer->scissor_array.size > 0) {
-      result = pvr_gpu_upload(device,
-                              device->heaps.general_heap,
-                              util_dynarray_begin(&cmd_buffer->scissor_array),
-                              cmd_buffer->scissor_array.size,
-                              cache_line_size,
-                              &sub_cmd->scissor_bo);
+      result =
+         pvr_cmd_buffer_arena_upload(&cmd_buffer->arena_general,
+                                     util_dynarray_begin(&cmd_buffer->scissor_array),
+                                     cmd_buffer->scissor_array.size,
+                                     cache_line_size,
+                                     &sub_cmd->scissor_bo);
       if (result != VK_SUCCESS)
          goto err_free_depth_bias_bo;
    }
@@ -505,16 +577,15 @@ pvr_arch_cmd_buffer_upload_general(struct pvr_cmd_buffer *const cmd_buffer,
    struct pvr_suballoc_bo *suballoc_bo;
    VkResult result;
 
-   result = pvr_gpu_upload(device,
-                           device->heaps.general_heap,
-                           data,
-                           size,
-                           cache_line_size,
-                           &suballoc_bo);
+   assert(size > 0);
+
+   result = pvr_cmd_buffer_arena_upload(&cmd_buffer->arena_general,
+                                        data,
+                                        size,
+                                        cache_line_size,
+                                        &suballoc_bo);
    if (result != VK_SUCCESS)
       return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-
-   list_add(&suballoc_bo->link, &cmd_buffer->bo_list);
 
    *pvr_bo_out = suballoc_bo;
 
@@ -536,12 +607,14 @@ pvr_cmd_buffer_upload_usc(struct pvr_cmd_buffer *const cmd_buffer,
 
    code_alignment = MAX2(code_alignment, cache_line_size);
 
-   result =
-      pvr_gpu_upload_usc(device, code, code_size, code_alignment, &suballoc_bo);
+   result = pvr_gpu_upload_usc_arena(device,
+                                     &cmd_buffer->arena_usc,
+                                     code,
+                                     code_size,
+                                     code_alignment,
+                                     &suballoc_bo);
    if (result != VK_SUCCESS)
       return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-
-   list_add(&suballoc_bo->link, &cmd_buffer->bo_list);
 
    *pvr_bo_out = suballoc_bo;
 
@@ -562,19 +635,18 @@ pvr_arch_cmd_buffer_upload_pds(struct pvr_cmd_buffer *const cmd_buffer,
    struct pvr_device *const device = cmd_buffer->device;
    VkResult result;
 
-   result = pvr_gpu_upload_pds(device,
-                               data,
-                               data_size_dwords,
-                               data_alignment,
-                               code,
-                               code_size_dwords,
-                               code_alignment,
-                               min_alignment,
-                               pds_upload_out);
+   result = pvr_gpu_upload_pds_arena(device,
+                                     &cmd_buffer->arena_pds,
+                                     data,
+                                     data_size_dwords,
+                                     data_alignment,
+                                     code,
+                                     code_size_dwords,
+                                     code_alignment,
+                                     min_alignment,
+                                     pds_upload_out);
    if (result != VK_SUCCESS)
       return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-
-   list_add(&pds_upload_out->pvr_bo->link, &cmd_buffer->bo_list);
 
    return VK_SUCCESS;
 }
@@ -3068,26 +3140,15 @@ pvr_arch_cmd_buffer_alloc_mem(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&cmd_buffer->device->pdevice->dev_info);
    struct pvr_suballoc_bo *suballoc_bo;
-   struct pvr_suballocator *allocator;
    VkResult result;
 
-   if (heap == cmd_buffer->device->heaps.general_heap)
-      allocator = &cmd_buffer->device->suballoc_general;
-   else if (heap == cmd_buffer->device->heaps.pds_heap)
-      allocator = &cmd_buffer->device->suballoc_pds;
-   else if (heap == cmd_buffer->device->heaps.transfer_frag_heap)
-      allocator = &cmd_buffer->device->suballoc_transfer;
-   else if (heap == cmd_buffer->device->heaps.usc_heap)
-      allocator = &cmd_buffer->device->suballoc_usc;
-   else
-      UNREACHABLE("Unknown heap type");
-
-   result =
-      pvr_bo_suballoc(allocator, size, cache_line_size, false, &suballoc_bo);
+   result = pvr_bo_arena_alloc(pvr_cmd_buffer_arena(cmd_buffer, heap),
+                               size,
+                               cache_line_size,
+                               false,
+                               &suballoc_bo);
    if (result != VK_SUCCESS)
       return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-
-   list_add(&suballoc_bo->link, &cmd_buffer->bo_list);
 
    *pvr_bo_out = suballoc_bo;
 

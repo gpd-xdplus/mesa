@@ -755,7 +755,7 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
  */
 void pvr_bo_suballoc_free(struct pvr_suballoc_bo *suballoc_bo)
 {
-   if (!suballoc_bo)
+   if (!suballoc_bo || !suballoc_bo->allocator)
       return;
 
    simple_mtx_lock(&suballoc_bo->allocator->mtx);
@@ -790,6 +790,209 @@ void *pvr_bo_suballoc_get_map_addr(const struct pvr_suballoc_bo *suballoc_bo)
           (uint8_t *)pvr_bo->bo->map + pvr_bo->bo->size);
 
    return (uint8_t *)pvr_bo->bo->map + suballoc_bo->offset;
+}
+
+#define PVR_BO_ARENA_BLOCK_RECS 256U
+#define PVR_BO_ARENA_MAX_SPARE 8U
+
+struct pvr_bo_arena_block {
+   struct list_head link;
+   struct pvr_suballoc_bo recs[PVR_BO_ARENA_BLOCK_RECS];
+};
+
+void pvr_bo_arena_recs_init(struct pvr_bo_arena_recs *recs,
+                            const VkAllocationCallbacks *alloc)
+{
+   *recs = (struct pvr_bo_arena_recs){ .alloc = alloc };
+   list_inithead(&recs->blocks);
+}
+
+/* Blocks are kept; the next recording reuses them from the first. */
+void pvr_bo_arena_recs_reset(struct pvr_bo_arena_recs *recs)
+{
+   recs->cur = NULL;
+   recs->used = 0;
+}
+
+void pvr_bo_arena_recs_finish(struct pvr_bo_arena_recs *recs)
+{
+   list_for_each_entry_safe (struct pvr_bo_arena_block,
+                             block,
+                             &recs->blocks,
+                             link) {
+      list_del(&block->link);
+      vk_free(recs->alloc, block);
+   }
+
+   pvr_bo_arena_recs_reset(recs);
+}
+
+static struct pvr_suballoc_bo *
+pvr_bo_arena_recs_get(struct pvr_bo_arena_recs *recs)
+{
+   if (!recs->cur || recs->used == PVR_BO_ARENA_BLOCK_RECS) {
+      struct list_head *next = recs->cur ? recs->cur->link.next
+                                         : recs->blocks.next;
+
+      if (next != &recs->blocks) {
+         recs->cur = list_entry(next, struct pvr_bo_arena_block, link);
+      } else {
+         struct pvr_bo_arena_block *block =
+            vk_alloc(recs->alloc,
+                     sizeof(*block),
+                     8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (!block)
+            return NULL;
+
+         list_addtail(&block->link, &recs->blocks);
+         recs->cur = block;
+      }
+
+      recs->used = 0;
+   }
+
+   return &recs->cur->recs[recs->used++];
+}
+
+void pvr_bo_arena_init(struct pvr_bo_arena *arena,
+                       struct pvr_device *device,
+                       struct pvr_winsys_heap *heap,
+                       struct pvr_bo_arena_recs *recs,
+                       uint32_t chunk_size)
+{
+   *arena = (struct pvr_bo_arena){
+      .device = device,
+      .heap = heap,
+      .recs = recs,
+      .chunk_size = ALIGN_POT(chunk_size, heap->page_size),
+   };
+
+   list_inithead(&arena->used);
+   list_inithead(&arena->spare);
+}
+
+/* Only legal once the device is done with the memory, as for a command
+ * buffer reset.
+ */
+void pvr_bo_arena_reset(struct pvr_bo_arena *arena)
+{
+   if (arena->bo) {
+      list_add(&arena->bo->link, &arena->used);
+      arena->bo = NULL;
+   }
+
+   list_for_each_entry_safe (struct pvr_bo, bo, &arena->used, link) {
+      list_del(&bo->link);
+
+      if (bo->size == arena->chunk_size &&
+          arena->spare_count < PVR_BO_ARENA_MAX_SPARE) {
+         list_add(&bo->link, &arena->spare);
+         arena->spare_count++;
+      } else {
+         pvr_bo_free(arena->device, bo);
+      }
+   }
+
+   arena->next_offset = 0;
+}
+
+void pvr_bo_arena_finish(struct pvr_bo_arena *arena)
+{
+   pvr_bo_arena_reset(arena);
+
+   list_for_each_entry_safe (struct pvr_bo, bo, &arena->spare, link) {
+      list_del(&bo->link);
+      pvr_bo_free(arena->device, bo);
+   }
+
+   arena->spare_count = 0;
+}
+
+VkResult pvr_bo_arena_alloc(struct pvr_bo_arena *arena,
+                            uint32_t size,
+                            uint32_t align,
+                            bool zero_on_alloc,
+                            struct pvr_suballoc_bo **const suballoc_bo_out)
+{
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&arena->device->pdevice->dev_info);
+   const uint32_t page_size = arena->heap->page_size;
+   struct pvr_suballoc_bo *suballoc_bo;
+   uint32_t aligned_size, offset;
+   struct pvr_bo *bo;
+   VkResult result;
+
+   align = MAX2(align, cache_line_size);
+   assert(util_is_power_of_two_nonzero(align));
+   aligned_size = ALIGN_POT(size, align);
+
+   suballoc_bo = pvr_bo_arena_recs_get(arena->recs);
+   if (!suballoc_bo)
+      return vk_error(arena->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   offset = ALIGN_POT(arena->next_offset, align);
+
+   if (arena->bo && align <= page_size &&
+       offset + aligned_size <= arena->chunk_size) {
+      bo = arena->bo;
+      arena->next_offset = offset + aligned_size;
+   } else if (align > page_size || aligned_size > arena->chunk_size / 2) {
+      /* Too big or too aligned for a chunk: a buffer of its own. */
+      result = pvr_bo_alloc(arena->device,
+                            arena->heap,
+                            ALIGN_POT(aligned_size, page_size),
+                            MAX2(align, page_size),
+                            PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                               PVR_BO_ALLOC_FLAG_NO_ZERO,
+                            &bo);
+      if (result != VK_SUCCESS) {
+         arena->recs->used--;
+         return result;
+      }
+
+      list_add(&bo->link, &arena->used);
+      offset = 0;
+   } else {
+      if (!list_is_empty(&arena->spare)) {
+         bo = list_first_entry(&arena->spare, struct pvr_bo, link);
+         list_del(&bo->link);
+         arena->spare_count--;
+      } else {
+         result = pvr_bo_alloc(arena->device,
+                               arena->heap,
+                               arena->chunk_size,
+                               page_size,
+                               PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                                  PVR_BO_ALLOC_FLAG_NO_ZERO,
+                               &bo);
+         if (result != VK_SUCCESS) {
+            arena->recs->used--;
+            return result;
+         }
+      }
+
+      if (arena->bo)
+         list_add(&arena->bo->link, &arena->used);
+
+      arena->bo = bo;
+      offset = 0;
+      arena->next_offset = aligned_size;
+   }
+
+   list_inithead(&suballoc_bo->link);
+   suballoc_bo->allocator = NULL;
+   suballoc_bo->bo = bo;
+   suballoc_bo->dev_addr = PVR_DEV_ADDR_OFFSET(bo->vma->dev_addr, offset);
+   suballoc_bo->offset = offset;
+   suballoc_bo->size = aligned_size;
+
+   if (zero_on_alloc)
+      memset((uint8_t *)bo->bo->map + offset, 0, aligned_size);
+
+   *suballoc_bo_out = suballoc_bo;
+
+   return VK_SUCCESS;
 }
 
 #if defined(HAVE_VALGRIND)
