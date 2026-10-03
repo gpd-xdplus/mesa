@@ -274,13 +274,19 @@ static pco_cursor wait_cursor(pco_instr *instr, pco_ref drc)
 {
    pco_block *block = instr->parent_block;
    bool vreg_dests = instr->num_dests > 0;
+   bool has_value = false;
 
    pco_foreach_instr_dest (pdest, instr) {
       if (!pco_ref_is_null(*pdest) && !ref_is_value(*pdest))
          vreg_dests = false;
+      if (ref_is_value(*pdest))
+         has_value = true;
    }
 
-   if (!vreg_dests)
+   /* Feedback and stores (alphaf, depthf, st) have no result to wait for:
+    * their wait orders them, so it stays right behind them.
+    */
+   if (!vreg_dests || !has_value || instr_is_barrier(instr))
       return pco_cursor_after_instr(instr);
 
    pco_instr *last = instr;
