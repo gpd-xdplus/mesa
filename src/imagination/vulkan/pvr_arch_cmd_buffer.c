@@ -1675,6 +1675,31 @@ static VkResult pvr_render_targets_dataset_init(
    const struct pvr_renderpass_hwsetup_render *hw_render,
    bool share);
 
+/* Whether the render's tiles that no primitive reaches end up as they began:
+ * nothing clears or resolves at the start or end of the render.
+ */
+static bool
+pvr_render_preserves_empty_tiles(const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   if (hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+       hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+       hw_render->ds_attach_resolve_idx != VK_ATTACHMENT_UNUSED) {
+      return false;
+   }
+
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      if (hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         return false;
+   }
+
+   for (uint32_t i = 0; i < hw_render->eot_surface_count; i++) {
+      if (hw_render->eot_surfaces[i].need_resolve)
+         return false;
+   }
+
+   return true;
+}
+
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -2090,6 +2115,16 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
              PVR_SUB_CMD_TYPE_GRAPHICS);
       job->geometry_terminate = true;
       job->run_frag = true;
+   }
+
+   /* Nothing rasterized: tiles without primitives keep their contents, so
+    * the fragment job need not load and store them.
+    */
+   if (!sub_cmd->rasterizes && !sub_cmd->barrier_load &&
+       !sub_cmd->barrier_store && !sub_cmd->query_pool &&
+       !cmd_buffer->state.current_sub_cmd->is_resume &&
+       pvr_render_preserves_empty_tiles(hw_render)) {
+      job->process_empty_tiles = false;
    }
 
    /* TODO: Enable pixel merging when it's safe to do. */
@@ -9426,6 +9461,8 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 
    sub_cmd = &state->current_sub_cmd->gfx;
    sub_cmd->empty_cmd = false;
+   if (!dynamic_state->rs.rasterizer_discard_enable)
+      sub_cmd->rasterizes = true;
 
    if (pvr_cmd_needs_geom_split(cmd_buffer))
       pvr_cmd_split_geom_kick(cmd_buffer, NULL);
@@ -12481,6 +12518,9 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
       if (!sec_sub_cmd->gfx.empty_cmd)
          primary_sub_cmd->gfx.empty_cmd = false;
 
+      if (sec_sub_cmd->gfx.rasterizes)
+         primary_sub_cmd->gfx.rasterizes = true;
+
       if (sec_sub_cmd->gfx.query_pool) {
          primary_sub_cmd->gfx.query_pool = sec_sub_cmd->gfx.query_pool;
 
@@ -12571,6 +12611,7 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          /* Kick render to store stencil. */
          state->current_sub_cmd->gfx.barrier_store = true;
          state->current_sub_cmd->gfx.empty_cmd = false;
+         state->current_sub_cmd->gfx.rasterizes = true;
 
          result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
          if (result != VK_SUCCESS)
@@ -12589,6 +12630,7 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          primary_sub_cmd->gfx.barrier_load = sec_next->gfx.barrier_load;
          primary_sub_cmd->gfx.barrier_store = sec_next->gfx.barrier_store;
          primary_sub_cmd->gfx.empty_cmd = false;
+         primary_sub_cmd->gfx.rasterizes = true;
       }
 
       if (!PVR_HAS_FEATURE(dev_info, gs_rta_support)) {
@@ -12947,6 +12989,7 @@ PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cm
    assert(cmd_buffer->state.current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
    cmd_buffer->state.current_sub_cmd->gfx.empty_cmd = false;
+   cmd_buffer->state.current_sub_cmd->gfx.rasterizes = true;
 
    cmd_buffer->state.current_sub_cmd->gfx.barrier_store = true;
 
@@ -12983,6 +13026,7 @@ PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cm
    cmd_buffer->state.current_sub_cmd->gfx.barrier_load = true;
    cmd_buffer->state.current_sub_cmd->gfx.barrier_store = false;
    cmd_buffer->state.current_sub_cmd->gfx.empty_cmd = false;
+   cmd_buffer->state.current_sub_cmd->gfx.rasterizes = true;
 
    cmd_buffer->state.current_sub_cmd->is_dynamic_render =
       prev_sub_cmd->is_dynamic_render;

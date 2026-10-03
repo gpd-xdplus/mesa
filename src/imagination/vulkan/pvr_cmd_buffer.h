@@ -225,6 +225,11 @@ struct pvr_sub_cmd_gfx {
 
    bool empty_cmd;
 
+   /* True once anything in this sub command can reach the rasterizer: a draw
+    * without rasterizer discard, a clear, or a merged secondary's work.
+    */
+   bool rasterizes;
+
    /* True if any fragment shader used in this sub command uses atomic
     * operations.
     */
