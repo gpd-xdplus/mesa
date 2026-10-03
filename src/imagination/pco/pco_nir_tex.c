@@ -642,7 +642,10 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    unsigned smp_binding;
    pco_unpack_desc(tex->sampler_index, &smp_desc_set, &smp_binding);
 
-   bool hw_array_support = false;
+   /* 2D arrays index layers in the TPU; others add the layer to the address. */
+   bool hw_array_support = PVR_HAS_FEATURE(dev_info, tpu_array_textures) &&
+                           tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+                           !PCO_DEBUG(TAO_ARRAY);
    bool hw_int_support =
       PCO_DEBUG(INT_SMP)
          ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
@@ -700,7 +703,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_src_as_uint(tex->src[lod_src].src) == 0 &&
       nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0 &&
       nir_tex_instr_src_index(tex, nir_tex_src_ms_index) < 0 &&
-      !tex->is_array && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
+      (!tex->is_array || hw_array_support) &&
+      tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
       !(data->common.sampler_2d_view_of_3d &&
         tex->sampler_dim == GLSL_SAMPLER_DIM_2D) &&
       !(tex->backend_flags & PCO_TEX_FLAG_BORDER0) &&
@@ -858,8 +862,12 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    if (tex->is_array && tex->op != nir_texop_lod) {
       if (hw_array_support) {
-         params.array_index = int_array_index;
-         UNREACHABLE("Hardware support for array indexing not implemented");
+         /* The TPU takes the layer as a float. */
+         nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
+         nir_def *array_index =
+            nir_iclamp(b, int_array_index, nir_imm_int(b, 0), array_max);
+         params.array_index = nir_i2f32(b, array_index);
+         data->common.uses.usclib = true;
       } else {
          nir_def *array_index = int_array_index;
          assert(array_index);
