@@ -2301,6 +2301,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
 
    /* We'll be emitting to the control stream. */
    sub_cmd->empty_cmd = false;
+   sub_cmd->rasterizes = true;
 
    vs_has_rt_id_output = pvr_clear_needs_rt_id_output(dev_info,
                                                       multiview_enabled,
