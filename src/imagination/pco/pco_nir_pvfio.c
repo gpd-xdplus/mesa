@@ -402,6 +402,7 @@ static bool lower_pfo_load(nir_builder *b,
    if (format == PIPE_FORMAT_NONE)
       repl = nir_undef(b, intr->def.num_components, intr->def.bit_size);
    else {
+      enum pipe_format mem_format = format;
       format = to_pbe_format(b, format, NULL);
 
       nir_def *packed_comps[4];
@@ -426,6 +427,22 @@ static bool lower_pfo_load(nir_builder *b,
                                 dest_type,
                                 format,
                                 intr->def.num_components);
+
+      /* The F16 tile can hold what the stored format cannot; a blend or
+       * input attachment must see the value the store would keep.
+       */
+      switch (mem_format) {
+      case PIPE_FORMAT_R11G11B10_FLOAT:
+         repl = nir_fmax(b, repl, nir_imm_float(b, 0.0f));
+         break;
+
+      case PIPE_FORMAT_R10G10B10A2_UNORM:
+         repl = nir_fsat(b, repl);
+         break;
+
+      default:
+         break;
+      }
    }
 
    nir_def_rewrite_uses(&intr->def, repl);
