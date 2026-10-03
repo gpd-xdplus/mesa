@@ -155,6 +155,143 @@ static void optimize(nir_shader *nir)
    } while (progress);
 }
 
+/* OpenCL arrays reach NIR decayed to casts of their element pointer; index
+ * the array itself so the variable can become SSA instead of scratch.
+ */
+static bool decay_array_cast(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_deref)
+      return false;
+
+   nir_deref_instr *cast = nir_instr_as_deref(instr);
+   if (cast->deref_type != nir_deref_type_cast ||
+       !nir_deref_mode_is(cast, nir_var_function_temp))
+      return false;
+
+   nir_deref_instr *parent = nir_src_as_deref(cast->parent);
+   if (!parent || !glsl_type_is_array(parent->type) ||
+       !nir_deref_mode_is(parent, nir_var_function_temp))
+      return false;
+
+   const glsl_type *elem = glsl_get_array_element(parent->type);
+   if (glsl_get_bare_type(elem) != glsl_get_bare_type(cast->type) ||
+       glsl_get_explicit_stride(parent->type) != cast->cast.ptr_stride)
+      return false;
+
+   bool progress = false;
+   nir_foreach_use_safe (use, &cast->def) {
+      nir_instr *user = nir_src_use_instr(use);
+      b->cursor = nir_before_instr(user);
+
+      if (user->type == nir_instr_type_deref) {
+         nir_deref_instr *d = nir_instr_as_deref(user);
+         if (d->deref_type != nir_deref_type_ptr_as_array)
+            continue;
+
+         nir_deref_instr *a = nir_build_deref_array(b, parent, d->arr.index.ssa);
+         nir_def_replace(&d->def, &a->def);
+         progress = true;
+      } else if (user->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(user);
+         if ((intr->intrinsic != nir_intrinsic_load_deref &&
+              intr->intrinsic != nir_intrinsic_store_deref) ||
+             use != &intr->src[0])
+            continue;
+
+         nir_src_rewrite(use, &nir_build_deref_array_imm(b, parent, 0)->def);
+         progress = true;
+      }
+   }
+
+   nir_deref_instr_remove_if_unused(cast);
+   return progress;
+}
+
+#define PCO_CLC_SELECT_MAX_LEN 8
+
+/* Dynamic indexing of a small private array becomes selects over its
+ * elements, so it stays in registers.
+ */
+static bool
+select_small_indirect(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   bool is_load = intr->intrinsic == nir_intrinsic_load_deref;
+   if (!is_load && intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
+   nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+   if (d->deref_type != nir_deref_type_array || nir_src_is_const(d->arr.index))
+      return false;
+
+   nir_deref_instr *p = nir_deref_instr_parent(d);
+   if (p->deref_type != nir_deref_type_var ||
+       !nir_deref_mode_is(p, nir_var_function_temp) ||
+       !glsl_type_is_vector_or_scalar(d->type))
+      return false;
+
+   unsigned len = glsl_get_length(p->type);
+   if (!len || len > PCO_CLC_SELECT_MAX_LEN)
+      return false;
+
+   unsigned comps = glsl_get_vector_elements(d->type);
+   if (!is_load && nir_intrinsic_write_mask(intr) != nir_component_mask(comps))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *idx = d->arr.index.ssa;
+
+   if (is_load) {
+      nir_def *v = nir_load_deref(b, nir_build_deref_array_imm(b, p, len - 1));
+      for (int e = len - 2; e >= 0; --e) {
+         nir_def *el = nir_load_deref(b, nir_build_deref_array_imm(b, p, e));
+         v = nir_bcsel(b, nir_ieq_imm(b, idx, e), el, v);
+      }
+      nir_def_replace(&intr->def, v);
+   } else {
+      nir_def *value = intr->src[1].ssa;
+      for (unsigned e = 0; e < len; ++e) {
+         nir_deref_instr *el = nir_build_deref_array_imm(b, p, e);
+         nir_def *old = nir_load_deref(b, el);
+         nir_store_deref(b, el, nir_bcsel(b, nir_ieq_imm(b, idx, e), value, old),
+                         nir_component_mask(comps));
+      }
+      nir_instr_remove(&intr->instr);
+   }
+
+   return true;
+}
+
+/* Keeps a kernel's private variables out of scratch memory. */
+static void lower_private_to_ssa(nir_shader *nir)
+{
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress,
+               nir,
+               nir_shader_instructions_pass,
+               decay_array_cast,
+               nir_metadata_control_flow,
+               NULL);
+      NIR_PASS(progress, nir, nir_opt_deref);
+      NIR_PASS(progress, nir, nir_split_struct_vars, nir_var_function_temp);
+      NIR_PASS(progress,
+               nir,
+               nir_shader_intrinsics_pass,
+               select_small_indirect,
+               nir_metadata_control_flow,
+               NULL);
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+   } while (progress);
+
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+}
+
 static nir_shader *
 spv_to_nir(void *mem_ctx, uint32_t *spirv_map, unsigned spirv_len)
 {
@@ -605,6 +742,7 @@ int main(int argc, char *argv[argc])
                   nir_remove_dead_variables,
                   nir_var_function_temp | nir_var_shader_temp,
                   NULL);
+         lower_private_to_ssa(s);
          NIR_PASS(_,
                   s,
                   nir_lower_vars_to_explicit_types,
