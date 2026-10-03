@@ -205,8 +205,16 @@ struct pvr_sampler_descriptor {
     */
    uint64_t border0_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
    uint64_t border0_gather_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+   /* The state with its LOD pinned to that of an explicit LOD of zero, and
+    * the state of a texel fetch at level zero: the hardware's shared LOD
+    * only raises the computed LOD, the pinned range makes it exact.
+    */
+   uint64_t lod0_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+   uint64_t fetch0_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+   /* Texel fetches at any level: point filtering, no LOD clamp or bias. */
+   uint64_t fetch_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
 } PACKED;
-#define PVR_SAMPLER_DESCRIPTOR_NR_STATES 4
+#define PVR_SAMPLER_DESCRIPTOR_NR_STATES 7
 static_assert(sizeof(struct pvr_sampler_descriptor) ==
                  ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t) *
                        PVR_SAMPLER_DESCRIPTOR_NR_STATES +
