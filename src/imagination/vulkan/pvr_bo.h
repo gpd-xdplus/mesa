@@ -102,6 +102,34 @@ struct pvr_suballoc_bo {
    uint32_t size;
 };
 
+/* Bump allocator owned by one command buffer. Its records have a NULL
+ * allocator: pvr_bo_suballoc_free() ignores them and reset reclaims them.
+ */
+struct pvr_bo_arena_block;
+
+struct pvr_bo_arena_recs {
+   const VkAllocationCallbacks *alloc;
+   struct list_head blocks;
+   struct pvr_bo_arena_block *cur;
+   uint32_t used;
+};
+
+struct pvr_bo_arena {
+   struct pvr_device *device;
+   struct pvr_winsys_heap *heap;
+   struct pvr_bo_arena_recs *recs;
+   uint32_t chunk_size;
+
+   /* Chunk being bump-allocated from. */
+   struct pvr_bo *bo;
+   uint32_t next_offset;
+
+   /* Retired chunks of this recording, and chunks kept for the next. */
+   struct list_head used;
+   struct list_head spare;
+   uint32_t spare_count;
+};
+
 /**
  * \brief Flag passed to #pvr_bo_alloc() to indicate that the buffer should be
  * CPU accessible. This is required in order to map a buffer with
@@ -152,6 +180,23 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
                          struct pvr_suballoc_bo **const suballoc_bo_out);
 void pvr_bo_suballoc_free(struct pvr_suballoc_bo *suballoc_bo);
 void *pvr_bo_suballoc_get_map_addr(const struct pvr_suballoc_bo *suballoc_bo);
+
+void pvr_bo_arena_recs_init(struct pvr_bo_arena_recs *recs,
+                            const VkAllocationCallbacks *alloc);
+void pvr_bo_arena_recs_reset(struct pvr_bo_arena_recs *recs);
+void pvr_bo_arena_recs_finish(struct pvr_bo_arena_recs *recs);
+void pvr_bo_arena_init(struct pvr_bo_arena *arena,
+                       struct pvr_device *device,
+                       struct pvr_winsys_heap *heap,
+                       struct pvr_bo_arena_recs *recs,
+                       uint32_t chunk_size);
+void pvr_bo_arena_reset(struct pvr_bo_arena *arena);
+void pvr_bo_arena_finish(struct pvr_bo_arena *arena);
+VkResult pvr_bo_arena_alloc(struct pvr_bo_arena *arena,
+                            uint32_t size,
+                            uint32_t alignment,
+                            bool zero_on_alloc,
+                            struct pvr_suballoc_bo **const suballoc_bo_out);
 
 #if defined(HAVE_VALGRIND)
 VkResult pvr_bo_cpu_map_unchanged(struct pvr_device *device,

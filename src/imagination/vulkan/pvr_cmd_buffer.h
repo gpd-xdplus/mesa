@@ -691,6 +691,13 @@ struct pvr_cmd_buffer {
    /* List of pvr_bo structs associated with this cmd buffer. */
    struct list_head bo_list;
 
+   /* Upload memory of the recording, reclaimed in bulk at reset. */
+   struct pvr_bo_arena_recs arena_recs;
+   struct pvr_bo_arena arena_general;
+   struct pvr_bo_arena arena_pds;
+   struct pvr_bo_arena arena_usc;
+   struct pvr_bo_arena arena_transfer;
+
    struct list_head sub_cmds;
 
    /* U-trace integration */

@@ -369,6 +369,24 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
                             uint64_t code_alignment,
                             struct pvr_suballoc_bo **const pvr_bo_out);
 
+/* As above, but from a command buffer arena when one is given. */
+VkResult pvr_gpu_upload_pds_arena(struct pvr_device *device,
+                                  struct pvr_bo_arena *arena,
+                                  const uint32_t *data,
+                                  uint32_t data_size_dwords,
+                                  uint32_t data_alignment,
+                                  const uint32_t *code,
+                                  uint32_t code_size_dwords,
+                                  uint32_t code_alignment,
+                                  uint64_t min_alignment,
+                                  struct pvr_pds_upload *const pds_upload_out);
+VkResult pvr_gpu_upload_usc_arena(struct pvr_device *device,
+                                  struct pvr_bo_arena *arena,
+                                  const void *code,
+                                  size_t code_size,
+                                  uint64_t code_alignment,
+                                  struct pvr_suballoc_bo **const pvr_bo_out);
+
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate);
 
