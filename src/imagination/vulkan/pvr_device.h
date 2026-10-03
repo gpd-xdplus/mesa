@@ -248,6 +248,16 @@ struct pvr_device {
    uint32_t pcache_shared_count;
    uint32_t pcache_shared_max;
 
+   /* Compiled pipeline slots by the hash of their NIR and the rest of the
+    * state, so pipelines differing in one stage reuse the other stages.
+    * Cleared past scache_max entries; scache_verify compiles anyway and
+    * compares.
+    */
+   simple_mtx_t scache_mtx;
+   struct hash_table *scache;
+   uint32_t scache_max;
+   bool scache_verify;
+
    /* Freed CPU-mapped BOs, kept with their mappings; command buffers
     * would otherwise create and map a fresh set for every frame.
     */
