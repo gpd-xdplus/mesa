@@ -225,6 +225,13 @@ static bool hoist_samples(pco_func *func)
                ok = false;
                break;
             }
+            /* Only value writes are tracked; a hardware destination pins it. */
+            pco_foreach_instr_dest (pdest, it) {
+               if (!pco_ref_is_null(*pdest) && !ref_is_value(*pdest))
+                  ok = false;
+            }
+            if (!ok)
+               break;
             count++;
             pco_foreach_instr_src (psrc, it) {
                if (!ref_is_value(*psrc))
