@@ -309,10 +309,11 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
       }
    }
 
+   /* Sets never written in full still read as zero, as null descriptors. */
    result = pvr_bo_suballoc(&device->suballoc_general,
                             bo_size,
                             cache_line_size,
-                            false,
+                            true,
                             &pool->pvr_bo);
 
    if (result != VK_SUCCESS)
