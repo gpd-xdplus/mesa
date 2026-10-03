@@ -736,6 +736,46 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
+   /* An asynchronous instruction (sample, load) reads its sources after
+    * issue: keep them live until the wait on its data return counter.
+    */
+   {
+      pco_instr *pending[_PCO_DRC_COUNT][32];
+      unsigned num_pending[_PCO_DRC_COUNT] = { 0 };
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_WDF) {
+            enum pco_drc drc = pco_ref_get_drc(instr->src[0]);
+            for (unsigned i = 0; i < num_pending[drc]; i++) {
+               pco_foreach_instr_src_ssa (psrc, pending[drc][i]) {
+                  pco_ref src = *psrc;
+                  struct vec_override *override =
+                     _mesa_hash_table_u64_search(overrides, src.val);
+                  if (override)
+                     src = override->ref;
+                  live_ranges[src.val].end =
+                     MAX2(live_ranges[src.val].end, instr->index);
+               }
+               pco_foreach_instr_src_vreg (psrc, pending[drc][i]) {
+                  unsigned v = psrc->val + num_ssas;
+                  live_ranges[v].end = MAX2(live_ranges[v].end, instr->index);
+               }
+            }
+            num_pending[drc] = 0;
+            continue;
+         }
+
+         pco_foreach_instr_src (psrc, instr) {
+            if (!pco_ref_is_drc(*psrc))
+               continue;
+            enum pco_drc drc = pco_ref_get_drc(*psrc);
+            if (num_pending[drc] < ARRAY_SIZE(pending[drc]))
+               pending[drc][num_pending[drc]++] = instr;
+            break;
+         }
+      }
+   }
+
    /* Extend lifetimes of non-overriden vecs that have comp instructions. */
    pco_foreach_instr_in_func (instr, func) {
       if (instr->op != PCO_OP_COMP)
