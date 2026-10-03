@@ -795,11 +795,13 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
    if (!internal) {
-      /* TODO: test with different size_threshold values. */
+      /* Scratch is a memory round trip per invocation; small arrays are far
+       * cheaper as if-else trees of selects, so only large ones move.
+       */
       NIR_PASS(_,
                nir,
                nir_lower_vars_to_scratch,
-               8,
+               256,
                glsl_get_natural_size_align_bytes,
                glsl_get_word_size_align_bytes);
    }
