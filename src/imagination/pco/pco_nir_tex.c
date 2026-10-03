@@ -570,6 +570,11 @@ static bool lower_tex_border(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    nir_def *blend = nir_ine_imm(b, nir_ior(b, nir_channel(b, meta, 0),
                                            nir_channel(b, meta, 1)), 0);
 
+   /* The plain sample stays unconditional so the common path is one
+    * straight-line sample; only the blend path adds the black-border one.
+    */
+   nir_def *white = &clone_tex(b, tex, false)->def;
+
    nir_push_if(b, blend);
    nir_def *blended;
    {
@@ -578,7 +583,6 @@ static bool lower_tex_border(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                  nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, meta, 0)), 1),
                                  nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, meta, 1)), 0),
                                  nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, meta, 1)), 1));
-      nir_def *white = &clone_tex(b, tex, false)->def;
       nir_def *black = &clone_tex(b, tex, true)->def;
 
       if (tex->op == nir_texop_tg4) {
@@ -595,11 +599,9 @@ static bool lower_tex_border(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                             nir_fsub(b, white, black), black);
       }
    }
-   nir_push_else(b, NULL);
-   nir_def *plain = &clone_tex(b, tex, false)->def;
    nir_pop_if(b, NULL);
 
-   nir_def_rewrite_uses(&tex->def, nir_if_phi(b, blended, plain));
+   nir_def_rewrite_uses(&tex->def, nir_if_phi(b, blended, white));
    nir_instr_remove(&tex->instr);
    return true;
 }
