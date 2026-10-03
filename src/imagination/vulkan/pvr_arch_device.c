@@ -844,6 +844,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.vis_test_heap,
                             device,
                             PVR_SUBALLOCATOR_VIS_TEST_SIZE);
+   pvr_local_arena_init(&device->spill_arena);
+   pvr_local_arena_init(&device->scratch_arena);
 
    if (p_atomic_inc_return(&instance->active_device_count) >
        PVR_SECONDARY_DEVICE_THRESHOLD) {
@@ -1023,6 +1025,8 @@ err_pvr_finish_null_pages:
 err_dec_device_count:
    p_atomic_dec(&device->instance->active_device_count);
 
+   pvr_local_arena_finish(device, &device->scratch_arena);
+   pvr_local_arena_finish(device, &device->spill_arena);
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
@@ -1097,6 +1101,8 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_device_finish_pdsc_precomp_programs(device);
    pvr_free_list_destroy(device->global_free_list);
    pvr_finish_null_pages(device);
+   pvr_local_arena_finish(device, &device->scratch_arena);
+   pvr_local_arena_finish(device, &device->spill_arena);
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);

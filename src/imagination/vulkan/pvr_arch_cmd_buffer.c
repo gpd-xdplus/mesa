@@ -6367,37 +6367,18 @@ static VkResult pvr_setup_descriptor_mappings_for(
    }
 
    if (data->common.spill_info.count) {
-      unsigned spill_block_size = data->common.spilled_temps * sizeof(uint32_t);
-      spill_block_size = spill_block_size ? spill_block_size : sizeof(uint32_t);
+      const uint32_t spill_block_size =
+         MAX2(data->common.spilled_temps * sizeof(uint32_t), sizeof(uint32_t));
+      pvr_dev_addr_t info_addr;
 
-      size_t total_spill_mem_size =
-         spill_block_size *
-         rogue_get_total_instance_count(&cmd_buffer->device->pdevice->dev_info);
-      struct pvr_suballoc_bo *spill_buffer_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  NULL,
-                                                  total_spill_mem_size,
-                                                  &spill_buffer_bo);
-
+      result = pvr_local_arena_get(cmd_buffer->device,
+                                   &cmd_buffer->device->spill_arena,
+                                   spill_block_size,
+                                   &info_addr);
       if (result != VK_SUCCESS)
          return result;
 
-      uint32_t spill_info[3] = {
-         [0] = spill_buffer_bo->dev_addr.addr & 0xffffffff,
-         [1] = spill_buffer_bo->dev_addr.addr >> 32,
-         [2] = spill_block_size,
-      };
-
-      struct pvr_suballoc_bo *spill_info_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  spill_info,
-                                                  sizeof(spill_info),
-                                                  &spill_info_bo);
-
-      if (result != VK_SUCCESS)
-         return result;
-
-      args.buffer[buffer].addr = spill_info_bo->dev_addr.addr;
+      args.buffer[buffer].addr = info_addr.addr;
       args.buffer[buffer].start = data->common.spill_info.start;
       args.buffer[buffer].count = data->common.spill_info.count;
       buffer++;
@@ -6405,36 +6386,16 @@ static VkResult pvr_setup_descriptor_mappings_for(
 
    if (data->common.scratch_info.count) {
       assert(data->common.scratch);
-      unsigned scratch_block_size = data->common.scratch;
+      pvr_dev_addr_t info_addr;
 
-      size_t total_scratch_mem_size =
-         scratch_block_size *
-         rogue_get_total_instance_count(&cmd_buffer->device->pdevice->dev_info);
-      struct pvr_suballoc_bo *scratch_buffer_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  NULL,
-                                                  total_scratch_mem_size,
-                                                  &scratch_buffer_bo);
-
+      result = pvr_local_arena_get(cmd_buffer->device,
+                                   &cmd_buffer->device->scratch_arena,
+                                   data->common.scratch,
+                                   &info_addr);
       if (result != VK_SUCCESS)
          return result;
 
-      uint32_t scratch_info[3] = {
-         [0] = scratch_buffer_bo->dev_addr.addr & 0xffffffff,
-         [1] = scratch_buffer_bo->dev_addr.addr >> 32,
-         [2] = scratch_block_size,
-      };
-
-      struct pvr_suballoc_bo *scratch_info_bo;
-      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
-                                                  scratch_info,
-                                                  sizeof(scratch_info),
-                                                  &scratch_info_bo);
-
-      if (result != VK_SUCCESS)
-         return result;
-
-      args.buffer[buffer].addr = scratch_info_bo->dev_addr.addr;
+      args.buffer[buffer].addr = info_addr.addr;
       args.buffer[buffer].start = data->common.scratch_info.start;
       args.buffer[buffer].count = data->common.scratch_info.count;
       buffer++;
