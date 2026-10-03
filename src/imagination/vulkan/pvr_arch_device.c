@@ -12,6 +12,7 @@
 
 #include "pvr_device.h"
 #include "pvr_tess.h"
+#include "util/hash_table.h"
 #include "util/os_misc.h"
 #include "util/u_debug.h"
 #include "pvr_mrt.h"
@@ -969,6 +970,11 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->pcache_shared_max =
       debug_get_num_option("PVR_PCACHE_SHARED_MAX", 4096);
 
+   simple_mtx_init(&device->scache_mtx, mtx_plain);
+   device->scache = NULL;
+   device->scache_max = debug_get_num_option("PVR_SCACHE_MAX", 1024);
+   device->scache_verify = debug_get_bool_option("PVR_SCACHE_VERIFY", false);
+
    *pDevice = pvr_device_to_handle(device);
 
    return VK_SUCCESS;
@@ -1038,6 +1044,11 @@ err_out:
    return result;
 }
 
+static void pvr_scache_entry_free(struct hash_entry *entry)
+{
+   free(entry->data);
+}
+
 void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
                                   const VkAllocationCallbacks *pAllocator)
 {
@@ -1099,6 +1110,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    if (device->pcache_shared)
       vk_pipeline_cache_destroy(device->pcache_shared, &device->vk.alloc);
    simple_mtx_destroy(&device->pcache_shared_mtx);
+   if (device->scache)
+      _mesa_hash_table_destroy(device->scache, pvr_scache_entry_free);
+   simple_mtx_destroy(&device->scache_mtx);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
 }

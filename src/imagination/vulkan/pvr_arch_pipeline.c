@@ -38,6 +38,7 @@
 #include "nir/nir.h"
 #include "nir/nir_deref.h"
 #include "nir/nir_lower_blend.h"
+#include "nir/nir_serialize.h"
 #include "pco/pco.h"
 #include "pco/pco_data.h"
 
@@ -60,6 +61,8 @@
 #include "pvr_types.h"
 #include "pvr_usc.h"
 
+#include "util/blob.h"
+#include "util/hash_table.h"
 #include "util/log.h"
 #include "util/os_time.h"
 #include "util/macros.h"
@@ -3374,39 +3377,17 @@ static void pvr_hash_render_pass(struct mesa_blake3 *ctx,
    }
 }
 
-/* The pipeline cache key: every input of shader compilation, never raw
+/* Every input of shader compilation but the shader stages, never raw
  * structs whose padding may hold garbage.
  */
-static void pvr_graphics_pipeline_key(const struct pvr_device *device,
-                                      const VkGraphicsPipelineCreateInfo *info,
-                                      const struct pvr_graphics_pipeline *gfx,
-                                      const struct vk_graphics_pipeline_state *state,
-                                      blake3_hash key)
+static void pvr_graphics_state_hash(struct mesa_blake3 *ctx_ptr,
+                                    const struct pvr_device *device,
+                                    const VkGraphicsPipelineCreateInfo *info,
+                                    const struct pvr_graphics_pipeline *gfx,
+                                    const struct vk_graphics_pipeline_state *state)
 {
    const struct vk_pipeline_layout *layout = gfx->base.layout;
-   struct mesa_blake3 ctx;
-
-   /* The only create flag that reaches the compiler. */
-   const VkPipelineCreateFlags2KHR flags =
-      gfx->base.pipeline_flags &
-      VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR;
-
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, "pvr-gfx", 7);
-   PVR_HASH(&ctx, flags);
-
-   for (uint32_t i = 0; i < info->stageCount; i++) {
-      const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
-      struct vk_pipeline_robustness_state rs;
-      unsigned char stage_hash[BLAKE3_KEY_LEN];
-
-      vk_pipeline_robustness_state_fill(&device->vk.robustness_state,
-                                        &rs,
-                                        info->pNext,
-                                        stage->pNext);
-      vk_pipeline_hash_shader_stage(flags, stage, &rs, stage_hash);
-      _mesa_blake3_update(&ctx, stage_hash, sizeof(stage_hash));
-   }
+   struct mesa_blake3 ctx = *ctx_ptr;
 
    PVR_HASH(&ctx, layout->set_count);
    for (uint32_t s = 0; s < layout->set_count; s++) {
@@ -3484,7 +3465,412 @@ static void pvr_graphics_pipeline_key(const struct pvr_device *device,
       PVR_HASH(&ctx, state->mv->view_mask);
    pvr_hash_render_pass(&ctx, info, state->rp);
 
+   *ctx_ptr = ctx;
+}
+
+/* The only create flag that reaches the compiler. */
+static VkPipelineCreateFlags2KHR
+pvr_graphics_pipeline_key_flags(const struct pvr_graphics_pipeline *gfx)
+{
+   return gfx->base.pipeline_flags &
+          VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR;
+}
+
+/* The pipeline cache key: the stages, then the rest of the state. */
+static void pvr_graphics_pipeline_key(const struct pvr_device *device,
+                                      const VkGraphicsPipelineCreateInfo *info,
+                                      const struct pvr_graphics_pipeline *gfx,
+                                      const struct vk_graphics_pipeline_state *state,
+                                      blake3_hash key)
+{
+   const VkPipelineCreateFlags2KHR flags = pvr_graphics_pipeline_key_flags(gfx);
+   struct mesa_blake3 ctx;
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, "pvr-gfx", 7);
+   PVR_HASH(&ctx, flags);
+
+   for (uint32_t i = 0; i < info->stageCount; i++) {
+      const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
+      struct vk_pipeline_robustness_state rs;
+      unsigned char stage_hash[BLAKE3_KEY_LEN];
+
+      vk_pipeline_robustness_state_fill(&device->vk.robustness_state,
+                                        &rs,
+                                        info->pNext,
+                                        stage->pNext);
+      vk_pipeline_hash_shader_stage(flags, stage, &rs, stage_hash);
+      _mesa_blake3_update(&ctx, stage_hash, sizeof(stage_hash));
+   }
+
+   pvr_graphics_state_hash(&ctx, device, info, gfx, state);
    _mesa_blake3_final(&ctx, key);
+}
+
+/* Per-slot compile cache. A slot's key is the state hash plus its NIR as it
+ * reaches pco_preprocess_nir; slots linked through varyings (the hardware
+ * vertex shader and the fragment shader) are cached together.
+ */
+struct pvr_scache_entry {
+   blake3_hash key;
+   uint64_t fs_inputs_read;
+   uint8_t fs_interp[MAX_VARYING];
+   pco_data data;
+   uint32_t size;
+   uint8_t binary[];
+};
+
+struct pvr_scache {
+   bool enabled;
+   blake3_hash base;
+   blake3_hash key[PVR_SLOTS];
+   bool hashed[PVR_SLOTS];
+   bool group[PVR_SLOTS];
+   bool deferred[PVR_SLOTS];
+   bool done[PVR_SLOTS];
+   /* PVR_SCACHE_VERIFY: what the cache held, compared after compiling. */
+   struct pvr_pcache_slot *expect[PVR_SLOTS];
+   uint64_t expect_fs_inputs_read;
+   uint8_t expect_fs_interp[MAX_VARYING];
+};
+
+static uint32_t pvr_scache_key_hash(const void *key)
+{
+   uint32_t h;
+   memcpy(&h, key, sizeof(h));
+   return h;
+}
+
+static bool pvr_scache_key_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, sizeof(blake3_hash));
+}
+
+static void pvr_scache_free_entry(struct hash_entry *entry)
+{
+   free(entry->data);
+}
+
+static void pvr_scache_init(struct pvr_scache *sc,
+                            const struct pvr_device *device,
+                            const VkGraphicsPipelineCreateInfo *info,
+                            const struct pvr_graphics_pipeline *gfx,
+                            const struct vk_graphics_pipeline_state *state)
+{
+   const VkPipelineCreateFlags capture =
+      VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+      VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+   const VkPipelineCreateFlags2KHR flags = pvr_graphics_pipeline_key_flags(gfx);
+   struct mesa_blake3 ctx;
+
+   memset(sc, 0, sizeof(*sc));
+
+   /* An application geometry shader links with the fragment shader after
+    * preprocessing; its pipelines are not split.
+    */
+   sc->enabled = device->scache_max && !(info->flags & capture) &&
+                 !(device->cache_disable & PVR_CACHE_DISABLE_PIPELINES) &&
+                 !gfx->gs.api;
+   if (!sc->enabled)
+      return;
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, "pvr-slot", 8);
+   PVR_HASH(&ctx, flags);
+
+   for (uint32_t i = 0; i < info->stageCount; i++) {
+      const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
+      struct vk_pipeline_robustness_state rs;
+
+      vk_pipeline_robustness_state_fill(&device->vk.robustness_state,
+                                        &rs,
+                                        info->pNext,
+                                        stage->pNext);
+      const uint32_t fields[] = {
+         stage->stage,       rs.storage_buffers,
+         rs.uniform_buffers, rs.vertex_inputs,
+         rs.images,          rs.null_uniform_buffer_descriptor,
+         rs.null_storage_buffer_descriptor,
+      };
+      _mesa_blake3_update(&ctx, fields, sizeof(fields));
+   }
+
+   pvr_graphics_state_hash(&ctx, device, info, gfx, state);
+   _mesa_blake3_final(&ctx, sc->base);
+}
+
+static bool pvr_scache_hash_nir(struct pvr_scache *sc,
+                                unsigned slot,
+                                nir_shader *nir)
+{
+   struct mesa_blake3 ctx;
+   struct blob blob;
+
+   /* Lowering leaves dead derefs of removed I/O variables behind, which the
+    * serializer cannot name.
+    */
+   nir_remove_dead_derefs(nir);
+
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      return false;
+   }
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, sc->base, sizeof(sc->base));
+   PVR_HASH(&ctx, slot);
+   _mesa_blake3_update(&ctx, blob.data, blob.size);
+   _mesa_blake3_final(&ctx, sc->key[slot]);
+   blob_finish(&blob);
+
+   return true;
+}
+
+/* Copies a cached slot out; the cache may be cleared by another thread. */
+static bool pvr_scache_get(struct pvr_device *device,
+                           const blake3_hash key,
+                           struct pvr_pcache_slot **slot_out,
+                           uint64_t *fs_inputs_read,
+                           uint8_t *fs_interp)
+{
+   struct pvr_pcache_slot *slot = NULL;
+   bool found = false;
+
+   simple_mtx_lock(&device->scache_mtx);
+   struct hash_entry *he =
+      device->scache ? _mesa_hash_table_search(device->scache, key) : NULL;
+   if (he) {
+      const struct pvr_scache_entry *e = he->data;
+
+      slot = calloc(1, sizeof(*slot));
+      if (slot)
+         slot->binary = malloc(e->size);
+
+      if (slot && slot->binary) {
+         slot->size = e->size;
+         memcpy(slot->binary, e->binary, e->size);
+         pvr_pco_data_copy(&slot->data, &e->data);
+         if (fs_inputs_read)
+            *fs_inputs_read = e->fs_inputs_read;
+         if (fs_interp)
+            memcpy(fs_interp, e->fs_interp, sizeof(e->fs_interp));
+         found = true;
+      } else if (slot) {
+         free(slot);
+         slot = NULL;
+      }
+   }
+   simple_mtx_unlock(&device->scache_mtx);
+
+   *slot_out = slot;
+   return found;
+}
+
+static void pvr_scache_put(struct pvr_device *device,
+                           const blake3_hash key,
+                           const struct pvr_pcache_slot *slot,
+                           uint64_t fs_inputs_read,
+                           const uint8_t *fs_interp)
+{
+   struct pvr_scache_entry *e = malloc(sizeof(*e) + slot->size);
+   if (!e)
+      return;
+
+   memcpy(e->key, key, sizeof(e->key));
+   e->fs_inputs_read = fs_inputs_read;
+   memcpy(e->fs_interp, fs_interp, sizeof(e->fs_interp));
+   pvr_pco_data_copy(&e->data, &slot->data);
+   e->size = slot->size;
+   memcpy(e->binary, slot->binary, slot->size);
+
+   simple_mtx_lock(&device->scache_mtx);
+   if (!device->scache) {
+      device->scache = _mesa_hash_table_create(NULL,
+                                               pvr_scache_key_hash,
+                                               pvr_scache_key_equal);
+   } else if (device->scache->entries >= device->scache_max) {
+      _mesa_hash_table_clear(device->scache, pvr_scache_free_entry);
+   }
+
+   if (device->scache && !_mesa_hash_table_search(device->scache, e->key)) {
+      _mesa_hash_table_insert(device->scache, e->key, e);
+      e = NULL;
+   }
+   simple_mtx_unlock(&device->scache_mtx);
+
+   free(e);
+}
+
+static void pvr_scache_slot_free(struct pvr_pcache_slot **slot)
+{
+   if (*slot)
+      free((*slot)->binary);
+   free(*slot);
+   *slot = NULL;
+}
+
+/* Runs pco_preprocess_nir for a slot unless the cache has it; a linked
+ * slot is deferred until its whole group is known.
+ */
+static void pvr_slot_preprocess(struct pvr_device *device,
+                                struct pvr_scache *sc,
+                                struct pvr_pcache_obj *obj,
+                                unsigned slot,
+                                bool group,
+                                pco_ctx *pco_ctx,
+                                nir_shader *nir,
+                                pco_data *data)
+{
+   if (sc && sc->enabled) {
+      sc->group[slot] = group;
+      sc->hashed[slot] = pvr_scache_hash_nir(sc, slot, nir);
+
+      if (group && sc->hashed[slot]) {
+         sc->deferred[slot] = true;
+         return;
+      }
+
+      if (sc->hashed[slot]) {
+         if (device->scache_verify) {
+            pvr_scache_get(device, sc->key[slot], &sc->expect[slot], NULL, NULL);
+         } else if (pvr_scache_get(device,
+                                   sc->key[slot],
+                                   &obj->slots[slot],
+                                   NULL,
+                                   NULL)) {
+            sc->done[slot] = true;
+            return;
+         }
+      }
+   }
+
+   pco_preprocess_nir(pco_ctx, nir, data);
+}
+
+/* Looks the linked group up as a whole; on a miss its slots are
+ * preprocessed, in slot order, as they would have been.
+ */
+static void pvr_scache_resolve_group(struct pvr_device *device,
+                                     struct pvr_scache *sc,
+                                     struct pvr_pcache_obj *obj,
+                                     pco_ctx *pco_ctx,
+                                     nir_shader **nir_shaders,
+                                     pco_data *shader_data)
+{
+   bool all_hashed = true, any = false;
+   struct mesa_blake3 ctx;
+   blake3_hash group_key;
+   uint32_t members = 0;
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, "pvr-group", 9);
+   for (unsigned s = 0; s < PVR_SLOTS; s++) {
+      if (!sc->group[s])
+         continue;
+
+      any = true;
+      members |= BITFIELD_BIT(s);
+      all_hashed &= sc->hashed[s];
+      _mesa_blake3_update(&ctx, sc->key[s], sizeof(sc->key[s]));
+   }
+   PVR_HASH(&ctx, members);
+   _mesa_blake3_final(&ctx, group_key);
+
+   if (!any)
+      return;
+
+   if (all_hashed) {
+      for (unsigned s = 0; s < PVR_SLOTS; s++) {
+         if (!sc->group[s])
+            continue;
+
+         _mesa_blake3_init(&ctx);
+         _mesa_blake3_update(&ctx, group_key, sizeof(group_key));
+         PVR_HASH(&ctx, s);
+         _mesa_blake3_final(&ctx, sc->key[s]);
+      }
+
+      bool hit = true;
+      for (unsigned s = 0; s < PVR_SLOTS && hit; s++) {
+         if (!sc->group[s])
+            continue;
+
+         struct pvr_pcache_slot **dst =
+            device->scache_verify ? &sc->expect[s] : &obj->slots[s];
+         const bool fs = s == MESA_SHADER_FRAGMENT;
+         hit = pvr_scache_get(device,
+                              sc->key[s],
+                              dst,
+                              fs ? (device->scache_verify
+                                       ? &sc->expect_fs_inputs_read
+                                       : &obj->fs_inputs_read)
+                                 : NULL,
+                              fs ? (device->scache_verify ? sc->expect_fs_interp
+                                                          : obj->fs_interp)
+                                 : NULL);
+      }
+
+      if (hit && !device->scache_verify) {
+         for (unsigned s = 0; s < PVR_SLOTS; s++) {
+            if (sc->group[s])
+               sc->done[s] = true;
+         }
+         return;
+      }
+
+      if (!hit) {
+         for (unsigned s = 0; s < PVR_SLOTS; s++) {
+            if (sc->group[s])
+               pvr_scache_slot_free(device->scache_verify ? &sc->expect[s]
+                                                          : &obj->slots[s]);
+         }
+      }
+   } else {
+      for (unsigned s = 0; s < PVR_SLOTS; s++)
+         sc->hashed[s] &= !sc->group[s];
+   }
+
+   for (unsigned s = 0; s < PVR_SLOTS; s++) {
+      if (sc->deferred[s])
+         pco_preprocess_nir(pco_ctx, nir_shaders[s], &shader_data[s]);
+   }
+}
+
+/* Stores what this build compiled; in verify mode, compares it first. */
+static void pvr_scache_store(struct pvr_device *device,
+                             struct pvr_scache *sc,
+                             struct pvr_pcache_obj *obj)
+{
+   for (unsigned s = 0; s < PVR_SLOTS; s++) {
+      if (!sc->hashed[s] || sc->done[s] || !obj->slots[s])
+         continue;
+
+      const bool fs = s == MESA_SHADER_FRAGMENT;
+      const struct pvr_pcache_slot *a = obj->slots[s], *b = sc->expect[s];
+      if (b) {
+         const bool same =
+            a->size == b->size && !memcmp(a->binary, b->binary, a->size) &&
+            !memcmp(&a->data, &b->data, sizeof(a->data)) &&
+            (!fs || (obj->fs_inputs_read == sc->expect_fs_inputs_read &&
+                     !memcmp(obj->fs_interp,
+                             sc->expect_fs_interp,
+                             sizeof(obj->fs_interp))));
+         mesa_logi("pvr scache verify: slot %u %s", s, same ? "same" : "DIFFERENT");
+         pvr_scache_slot_free(&sc->expect[s]);
+         continue;
+      }
+
+      pvr_scache_put(device,
+                     sc->key[s],
+                     a,
+                     fs ? obj->fs_inputs_read : 0,
+                     obj->fs_interp);
+   }
+
+   for (unsigned s = 0; s < PVR_SLOTS; s++)
+      pvr_scache_slot_free(&sc->expect[s]);
 }
 
 /* Splits a geometry shader, lowered for poly, into the rasterization shader
@@ -3500,6 +3886,8 @@ static void pvr_gs_finish(struct pvr_graphics_pipeline *gfx_pipeline,
                           struct pvr_device *device,
                           nir_shader **nir_shaders,
                           pco_data *shader_data,
+                          struct pvr_scache *sc,
+                          struct pvr_pcache_obj *obj,
                           void *mem_ctx)
 {
    nir_shader *gs_count = NULL, *gs_copy = NULL, *pre_gs = NULL;
@@ -3590,9 +3978,14 @@ static void pvr_gs_finish(struct pvr_graphics_pipeline *gfx_pipeline,
       if (gfx_pipeline->gs.api)
          shader_data[slots[i]].common.api_stage = MESA_SHADER_GEOMETRY;
 
-      pco_preprocess_nir(pco_ctx,
-                         nir_shaders[slots[i]],
-                         &shader_data[slots[i]]);
+      pvr_slot_preprocess(device,
+                          sc,
+                          obj,
+                          slots[i],
+                          slots[i] == MESA_SHADER_GEOMETRY,
+                          pco_ctx,
+                          nir_shaders[slots[i]],
+                          &shader_data[slots[i]]);
    }
 }
 
@@ -3607,6 +4000,8 @@ static void pvr_xfb_build_gs(struct pvr_graphics_pipeline *gfx_pipeline,
                              struct pvr_device *device,
                              nir_shader **nir_shaders,
                              pco_data *shader_data,
+                             struct pvr_scache *sc,
+                             struct pvr_pcache_obj *obj,
                              void *mem_ctx)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY,
@@ -3624,6 +4019,8 @@ static void pvr_xfb_build_gs(struct pvr_graphics_pipeline *gfx_pipeline,
                  device,
                  nir_shaders,
                  shader_data,
+                 sc,
+                 obj,
                  mem_ctx);
 
    /* A passthrough emits a fixed count per input primitive. */
@@ -3828,6 +4225,9 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
    struct pvr_passthrough_src xfb_src = { 0 };
    const bool gs_api = gfx_pipeline->gs.api;
 
+   struct pvr_scache sc;
+   pvr_scache_init(&sc, device, pCreateInfo, gfx_pipeline, state);
+
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
       size_t stage_index = gfx_pipeline->stage_indices[stage];
 
@@ -3866,6 +4266,8 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
                        device,
                        nir_shaders,
                        shader_data,
+                       NULL,
+                       obj,
                        shader_mem_ctx);
          continue;
       }
@@ -3930,7 +4332,19 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
          }
       }
 
-      pco_preprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
+      /* Only the hardware vertex shader and the fragment shader link. */
+      const bool linked =
+         stage == MESA_SHADER_FRAGMENT ||
+         (!gfx_pipeline->gs.enabled &&
+          stage == (tess ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX));
+      pvr_slot_preprocess(device,
+                          &sc,
+                          obj,
+                          stage,
+                          linked,
+                          pco_ctx,
+                          nir_shaders[stage],
+                          &shader_data[stage]);
    }
 
    const bool xfb = gfx_pipeline->gs.enabled;
@@ -3943,7 +4357,18 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
                        device,
                        nir_shaders,
                        shader_data,
+                       &sc,
+                       obj,
                        shader_mem_ctx);
+   }
+
+   if (sc.enabled) {
+      pvr_scache_resolve_group(device,
+                               &sc,
+                               obj,
+                               pco_ctx,
+                               nir_shaders,
+                               shader_data);
    }
 
    if (xfb)
@@ -3974,7 +4399,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
 
    for (mesa_shader_stage stage = first_linked; stage <= MESA_SHADER_FRAGMENT;
         ++stage) {
-      if (!nir_shaders[stage])
+      if (!nir_shaders[stage] || sc.done[stage])
          continue;
 
       if (producer)
@@ -3990,7 +4415,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
 
    for (mesa_shader_stage stage = MESA_SHADER_FRAGMENT + 1;
         stage-- > first_linked;) {
-      if (!nir_shaders[stage])
+      if (!nir_shaders[stage] || sc.done[stage])
          continue;
 
       if (consumer)
@@ -4011,7 +4436,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
    }
 
    for (unsigned stage = 0; stage < PVR_SLOTS; ++stage) {
-      if (!nir_shaders[stage])
+      if (!nir_shaders[stage] || sc.done[stage])
          continue;
 
       pvr_preprocess_shader_data(&shader_data[stage],
@@ -4044,8 +4469,8 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
    for (unsigned stage = 0; stage < PVR_SLOTS; ++stage) {
       pco_shader **pco = &pco_shaders[stage];
 
-      /* Skip unused/inactive stages. */
-      if (!nir_shaders[stage])
+      /* Skip unused/inactive stages and cached ones. */
+      if (!nir_shaders[stage] || sc.done[stage])
          continue;
 
       *pco = pco_trans_nir(pco_ctx,
@@ -4070,7 +4495,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
          goto err_free_build_context;
    }
 
-   if (nir_shaders[MESA_SHADER_FRAGMENT]) {
+   if (nir_shaders[MESA_SHADER_FRAGMENT] && !sc.done[MESA_SHADER_FRAGMENT]) {
       nir_shader *fs_nir = nir_shaders[MESA_SHADER_FRAGMENT];
 
       obj->fs_inputs_read = fs_nir->info.inputs_read &
@@ -4083,6 +4508,9 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       }
    }
    obj->fs_passthrough = build_fs_passthrough;
+
+   if (sc.enabled)
+      pvr_scache_store(device, &sc, obj);
 
    pvr_pcache_derived_save(&obj->derived, gfx_pipeline);
 
@@ -4139,8 +4567,10 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
 
 err_free_build_context:
    /* obj holds its own copies of the descriptor binding arrays. */
-   for (unsigned slot = 0; slot < PVR_SLOTS; ++slot)
+   for (unsigned slot = 0; slot < PVR_SLOTS; ++slot) {
       pvr_pipeline_destroy_shader_data(&shader_data[slot]);
+      pvr_scache_slot_free(&sc.expect[slot]);
+   }
    ralloc_free(shader_mem_ctx);
    if (!pCreateInfo->renderPass)
       pvr_arch_destroy_mrt_setup(device, &mrt_setup);
