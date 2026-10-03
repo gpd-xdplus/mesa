@@ -249,12 +249,14 @@ struct pvr_device {
    uint32_t pcache_shared_max;
 
    /* Compiled pipeline slots by the hash of their NIR and the rest of the
-    * state, so pipelines differing in one stage reuse the other stages.
-    * Cleared past scache_max entries; scache_verify compiles anyway and
-    * compares.
+    * state, so pipelines differing in one stage reuse the other stages;
+    * gscache holds poly's geometry shader lowering the same way. Cleared
+    * past scache_max (gscache: a quarter of it) entries; scache_verify
+    * compiles anyway and compares.
     */
    simple_mtx_t scache_mtx;
    struct hash_table *scache;
+   struct hash_table *gscache;
    uint32_t scache_max;
    bool scache_verify;
 
