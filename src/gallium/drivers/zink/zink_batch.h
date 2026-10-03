@@ -62,7 +62,7 @@ void
 zink_start_batch(struct zink_context *ctx);
 
 void
-zink_end_batch(struct zink_context *ctx);
+zink_end_batch(struct zink_context *ctx, bool sync);
 
 void
 zink_batch_reference_resource_rw(struct zink_context *ctx,
