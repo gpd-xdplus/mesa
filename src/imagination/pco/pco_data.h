@@ -203,8 +203,8 @@ typedef struct _pco_push_const_data {
    unsigned const_used; /** End of the constant-offset loads. */
 } pco_push_const_data;
 
-#define PCO_MAX_PROMOTED_UBOS 4U
-#define PCO_MAX_PROMOTED_UBO_DWORDS 128U
+#define PCO_MAX_PROMOTED_UBOS 8U
+#define PCO_MAX_PROMOTED_UBO_DWORDS 512U
 
 /** PCO uniform buffer range promoted to the common store. */
 typedef struct _pco_promoted_ubo {
