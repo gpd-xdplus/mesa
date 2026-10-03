@@ -112,6 +112,23 @@ struct CHWTessellator {
    struct INDEX_PATCH_CONTEXT2 IndexPatchCtx2;
 };
 
+/* Field by field: an aggregate initializer is copied from a constant blob,
+ * which keeps the context in scratch memory.
+ */
+static inline void
+tess_ctx_init(private struct CHWTessellator *ctx, enum poly_tess_mode mode,
+              uint patch, uint lane, uint nr_lanes)
+{
+   ctx->mode = mode;
+   ctx->index_bias = patch * POLY_TES_PATCH_ID_STRIDE;
+   ctx->lane = lane;
+   ctx->nr_lanes = nr_lanes;
+   ctx->Point = NULL;
+   ctx->Index = NULL;
+   ctx->bUsingPatchedIndices = false;
+   ctx->bUsingPatchedIndices2 = false;
+}
+
 #define FXP_INTEGER_BITS  15
 #define FXP_FRACTION_BITS 16
 #define FXP_FRACTION_MASK 0x0000ffff
@@ -840,12 +857,8 @@ poly_tess_isoline_lanes(constant struct poly_tess_params *p, uint32_t patch,
       }
    }
 
-   struct CHWTessellator ctx = {
-      .mode = mode,
-      .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
-      .lane = lane,
-      .nr_lanes = nr_lanes,
-   };
+   struct CHWTessellator ctx;
+   tess_ctx_init(&ctx, mode, patch, lane, nr_lanes);
 
    /* Connectivity */
    if (!p->points_mode) {
@@ -892,12 +905,8 @@ poly_tess_tri_lanes(constant struct poly_tess_params *p, uint32_t patch,
    float tessFactor_Weq0 = factors[2];
    float insideTessFactor_f = factors[4];
 
-   struct CHWTessellator ctx = {
-      .mode = mode,
-      .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
-      .lane = lane,
-      .nr_lanes = nr_lanes,
-   };
+   struct CHWTessellator ctx;
+   tess_ctx_init(&ctx, mode, patch, lane, nr_lanes);
 
    // Is the patch culled? NaN will pass.
    if (!(tessFactor_Ueq0 > 0) || !(tessFactor_Veq0 > 0) ||
@@ -1247,12 +1256,8 @@ poly_tess_quad_lanes(constant struct poly_tess_params *p, uint32_t patch,
    float insideTessFactor_U = factors[4];
    float insideTessFactor_V = factors[5];
 
-   struct CHWTessellator ctx = {
-      .mode = mode,
-      .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
-      .lane = lane,
-      .nr_lanes = nr_lanes,
-   };
+   struct CHWTessellator ctx;
+   tess_ctx_init(&ctx, mode, patch, lane, nr_lanes);
 
    // Is the patch culled?
    if (!(tessFactor_Ueq0 > 0) || // NaN will pass
