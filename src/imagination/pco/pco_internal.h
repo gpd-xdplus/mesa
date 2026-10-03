@@ -77,6 +77,7 @@ enum pco_debug {
    PCO_DEBUG_NO_UBO_PROMOTE = BITFIELD64_BIT(10),
    PCO_DEBUG_NO_SOP = BITFIELD64_BIT(11),
    PCO_DEBUG_CAS_MUTEX = BITFIELD64_BIT(12),
+   PCO_DEBUG_PPLOD = BITFIELD64_BIT(13),
 };
 
 extern uint64_t pco_debug;
@@ -1799,7 +1800,8 @@ typedef union PACKED _pco_smp_flags {
       bool array : 1;
       bool integer : 1;
       bool wrt : 1;
-      unsigned pad : 2;
+      bool lod_zero : 1;
+      unsigned pad : 1;
    };
 
    uint16_t _;

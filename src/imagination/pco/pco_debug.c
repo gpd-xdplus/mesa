@@ -50,6 +50,9 @@ static const struct debug_named_value pco_debug_options[] = {
    { "cas_mutex",
      PCO_DEBUG_CAS_MUTEX,
      "Emulate compare-and-swap under the USC mutex, not the lock words." },
+   { "pplod",
+     PCO_DEBUG_PPLOD,
+     "Pass an explicit LOD of zero per pixel, not through a LOD-pinned sampler." },
    DEBUG_NAMED_VALUE_END,
 };
 
