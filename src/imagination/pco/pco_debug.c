@@ -53,6 +53,9 @@ static const struct debug_named_value pco_debug_options[] = {
    { "pplod",
      PCO_DEBUG_PPLOD,
      "Pass an explicit LOD of zero per pixel, not through a LOD-pinned sampler." },
+   { "tao_array",
+     PCO_DEBUG_TAO_ARRAY,
+     "Sample 2D array layers through an address override, not the TPU's layer index." },
    DEBUG_NAMED_VALUE_END,
 };
 
