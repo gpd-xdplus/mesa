@@ -34,6 +34,7 @@ struct pfo_state {
 
    /* Src for depth feedback (NULL if unused). */
    nir_def *depth_feedback_src;
+   bool depth_after_color; /* The depth store follows a colour store. */
 
    pco_fs_data *fs; /** Fragment-specific data. */
 };
@@ -474,6 +475,7 @@ static bool lower_pfo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       if (sem.location == FRAG_RESULT_DEPTH) {
          assert(!state->depth_feedback_src);
          state->depth_feedback_src = intr->src[0].ssa;
+         state->depth_after_color = state->stores.size > 0;
 
          nir_instr_remove(&intr->instr);
          return true;
@@ -586,9 +588,10 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    }
 
    /* Insert isp feedback instruction before the first store,
-    * or if there are no stores, at the end.
+    * or if there are no stores, at the end; the stores sink below it later.
+    * A depth written after that store is not defined there yet.
     */
-   if (state->stores.size > 0)
+   if (state->stores.size > 0 && !state->depth_after_color)
       b->cursor = nir_before_instr(
          &(*(nir_intrinsic_instr **)util_dynarray_begin(&state->stores))->instr);
    else
