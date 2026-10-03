@@ -3873,6 +3873,120 @@ static void pvr_scache_store(struct pvr_device *device,
       pvr_scache_slot_free(&sc->expect[s]);
 }
 
+/* poly's geometry shader lowering by the hash of its input: the shaders it
+ * produces, serialized, and its info.
+ */
+struct pvr_gscache_entry {
+   blake3_hash key;
+   struct poly_gs_info info;
+   uint32_t sizes[4];
+   uint8_t data[];
+};
+
+static void pvr_gscache_key(nir_shader *gs, blake3_hash key)
+{
+   struct mesa_blake3 ctx;
+   struct blob blob;
+
+   blob_init(&blob);
+   nir_serialize(&blob, gs, false);
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, "pvr-gslow", 9);
+   PVR_HASH(&ctx, blob.out_of_memory);
+   _mesa_blake3_update(&ctx, blob.data, blob.size);
+   _mesa_blake3_final(&ctx, key);
+   blob_finish(&blob);
+}
+
+/* shaders: gs, gs_count, gs_copy, pre_gs, each optional. */
+static bool pvr_gscache_get(struct pvr_device *device,
+                            const blake3_hash key,
+                            void *mem_ctx,
+                            nir_shader **shaders,
+                            struct poly_gs_info *info)
+{
+   bool found = false;
+
+   simple_mtx_lock(&device->scache_mtx);
+   struct hash_entry *he =
+      device->gscache ? _mesa_hash_table_search(device->gscache, key) : NULL;
+   if (he) {
+      const struct pvr_gscache_entry *e = he->data;
+      const uint8_t *data = e->data;
+
+      found = true;
+      for (unsigned i = 0; i < 4; i++) {
+         shaders[i] = NULL;
+         if (!e->sizes[i])
+            continue;
+
+         struct blob_reader reader;
+         blob_reader_init(&reader, data, e->sizes[i]);
+         shaders[i] = nir_deserialize(mem_ctx, pco_nir_options(), &reader);
+         found &= shaders[i] && !reader.overrun;
+         data += e->sizes[i];
+      }
+      *info = e->info;
+   }
+   simple_mtx_unlock(&device->scache_mtx);
+
+   return found;
+}
+
+static void pvr_gscache_put(struct pvr_device *device,
+                            const blake3_hash key,
+                            nir_shader *const *shaders,
+                            const struct poly_gs_info *info)
+{
+   struct blob blobs[4];
+   size_t total = 0;
+   bool ok = true;
+
+   for (unsigned i = 0; i < 4; i++) {
+      blob_init(&blobs[i]);
+      if (shaders[i])
+         nir_serialize(&blobs[i], shaders[i], false);
+      ok &= !blobs[i].out_of_memory;
+      total += blobs[i].size;
+   }
+
+   struct pvr_gscache_entry *e = ok ? malloc(sizeof(*e) + total) : NULL;
+   if (e) {
+      uint8_t *data = e->data;
+
+      memcpy(e->key, key, sizeof(e->key));
+      e->info = *info;
+      for (unsigned i = 0; i < 4; i++) {
+         e->sizes[i] = blobs[i].size;
+         memcpy(data, blobs[i].data, blobs[i].size);
+         data += blobs[i].size;
+      }
+   }
+
+   for (unsigned i = 0; i < 4; i++)
+      blob_finish(&blobs[i]);
+
+   if (!e)
+      return;
+
+   simple_mtx_lock(&device->scache_mtx);
+   if (!device->gscache) {
+      device->gscache = _mesa_hash_table_create(NULL,
+                                                pvr_scache_key_hash,
+                                                pvr_scache_key_equal);
+   } else if (device->gscache->entries >= device->scache_max / 4) {
+      _mesa_hash_table_clear(device->gscache, pvr_scache_free_entry);
+   }
+
+   if (device->gscache && !_mesa_hash_table_search(device->gscache, e->key)) {
+      _mesa_hash_table_insert(device->gscache, e->key, e);
+      e = NULL;
+   }
+   simple_mtx_unlock(&device->scache_mtx);
+
+   free(e);
+}
+
 /* Splits a geometry shader, lowered for poly, into the rasterization shader
  * (the hardware vertex shader), pre_gs, and the compute shaders that write
  * indices and counts; templates hold its output variables.
@@ -3892,11 +4006,33 @@ static void pvr_gs_finish(struct pvr_graphics_pipeline *gfx_pipeline,
 {
    nir_shader *gs_count = NULL, *gs_copy = NULL, *pre_gs = NULL;
    struct poly_gs_info info;
+   blake3_hash gs_key;
+   nir_shader *lowered[4];
+
+   if (sc && sc->enabled) {
+      pvr_gscache_key(gs, gs_key);
+      if (!device->scache_verify &&
+          pvr_gscache_get(device, gs_key, mem_ctx, lowered, &info)) {
+         gs = lowered[0];
+         gs_count = lowered[1];
+         gs_copy = lowered[2];
+         pre_gs = lowered[3];
+         goto lowered;
+      }
+   }
+
    poly_nir_lower_gs(gs, &gs_count, &gs_copy, &pre_gs, &info);
    ralloc_steal(mem_ctx, gs_copy);
    ralloc_steal(mem_ctx, pre_gs);
    if (gs_count)
       ralloc_steal(mem_ctx, gs_count);
+
+   if (sc && sc->enabled) {
+      nir_shader *const out[4] = { gs, gs_count, gs_copy, pre_gs };
+      pvr_gscache_put(device, gs_key, out, &info);
+   }
+
+lowered:
 
    /* Only stream 0 exists: geometryStreams is off. */
    assert(!info.multistream);

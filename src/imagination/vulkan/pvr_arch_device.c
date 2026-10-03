@@ -972,6 +972,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    simple_mtx_init(&device->scache_mtx, mtx_plain);
    device->scache = NULL;
+   device->gscache = NULL;
    device->scache_max = debug_get_num_option("PVR_SCACHE_MAX", 1024);
    device->scache_verify = debug_get_bool_option("PVR_SCACHE_VERIFY", false);
 
@@ -1112,6 +1113,8 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    simple_mtx_destroy(&device->pcache_shared_mtx);
    if (device->scache)
       _mesa_hash_table_destroy(device->scache, pvr_scache_entry_free);
+   if (device->gscache)
+      _mesa_hash_table_destroy(device->gscache, pvr_scache_entry_free);
    simple_mtx_destroy(&device->scache_mtx);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
