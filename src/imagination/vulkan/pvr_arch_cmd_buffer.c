@@ -10995,8 +10995,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       tcs_grid[1] = draw->instance_count;
       tcs_grid[2] = 1;
 
-      tess_grid[0] =
-         DIV_ROUND_UP(patches * draw->instance_count, PVR_TESS_WG_SIZE);
+      tess_grid[0] = PVR_TESS_GROUPS(patches * draw->instance_count);
       tess_grid[1] = 1;
       tess_grid[2] = 1;
    }
