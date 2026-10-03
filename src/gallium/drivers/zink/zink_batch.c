@@ -658,6 +658,17 @@ post_submit(struct zink_batch_state *bs, struct zink_screen *screen)
    }
 }
 
+static uint64_t
+assign_batch_id(struct zink_screen *screen, struct zink_batch_state *bs)
+{
+   while (!bs->fence.batch_id)
+      bs->fence.batch_id = (uint32_t)p_atomic_inc_return(&screen->curr_batch);
+   assert(bs->fence.batch_id);
+   p_atomic_set(&bs->usage.usage, bs->fence.batch_id);
+   p_atomic_set(&bs->usage.unflushed, false);
+   return bs->fence.batch_id;
+}
+
 typedef enum {
    ZINK_SUBMIT_WAIT_ACQUIRE,
    ZINK_SUBMIT_WAIT_FD,
@@ -682,13 +693,7 @@ submit_queue(void *data, void *gdata, int thread_index)
    VkSubmitInfo *submit = si;
    int num_si = ZINK_SUBMIT_MAX;
    bool count_submit = false;
-   while (!bs->fence.batch_id)
-      bs->fence.batch_id = (uint32_t)p_atomic_inc_return(&screen->curr_batch);
-   assert(bs->fence.batch_id);
-   p_atomic_set(&bs->usage.usage, bs->fence.batch_id);
-   p_atomic_set(&bs->usage.unflushed, false);
-
-   uint64_t batch_id = bs->fence.batch_id;
+   uint64_t batch_id;
    /* first submit is just for acquire waits since they have a separate array */
    for (unsigned i = 0; i < ARRAY_SIZE(si); i++)
       si[i].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -775,7 +780,7 @@ submit_queue(void *data, void *gdata, int thread_index)
    tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
    si[ZINK_SUBMIT_SIGNAL_INTERNAL].pNext = &tsi;
    tsi.pSignalSemaphoreValues = signal_values;
-   signal_values[si[ZINK_SUBMIT_SIGNAL_INTERNAL].signalSemaphoreCount] = batch_id;
+   const unsigned batch_id_signal = si[ZINK_SUBMIT_SIGNAL_INTERNAL].signalSemaphoreCount;
    signals[si[ZINK_SUBMIT_SIGNAL_INTERNAL].signalSemaphoreCount++] = screen->sem;
    tsi.signalSemaphoreValueCount = si[ZINK_SUBMIT_SIGNAL_INTERNAL].signalSemaphoreCount;
 
@@ -846,6 +851,7 @@ submit_queue(void *data, void *gdata, int thread_index)
       );
    }
 
+   /* Timeline values must reach the queue in order, whichever thread submits. */
    simple_mtx_lock(screen->queue_lock);
    /* wait for the other queue's last submission; this must happen under the lock so no submission can come in between */
    if (screen->last_submit_id && screen->last_submit_is_video != bs->is_video) {
@@ -861,6 +867,9 @@ submit_queue(void *data, void *gdata, int thread_index)
       sem_submit.pWaitSemaphoreValues = bs->wait_semaphore_values.data;
       si[ZINK_SUBMIT_CMDBUF].pNext = &sem_submit;
    }
+   /* The merge below copies the signal values, so the id is assigned first. */
+   batch_id = assign_batch_id(screen, bs);
+   signal_values[batch_id_signal] = batch_id;
    /* merge after the cross-queue wait above so the merged submit includes it */
    VkSubmitInfo merged_si = {0};
    VkTimelineSemaphoreSubmitInfo merged_tsi = {0};
@@ -910,6 +919,7 @@ submit_queue(void *data, void *gdata, int thread_index)
    }
    screen->last_submit_id = batch_id;
    screen->last_submit_is_video = bs->is_video;
+
    VRAM_ALLOC_LOOP(result,
       VKSCR(QueueSubmit)(bs->is_video ? screen->queue_video_decode : screen->queue, num_si, submit, VK_NULL_HANDLE),
       if (result != VK_SUCCESS) {
@@ -943,6 +953,7 @@ submit_queue(void *data, void *gdata, int thread_index)
    /* submit_count is incremented together with fence.submitted below */
    count_submit = true;
 end:
+   assign_batch_id(screen, bs);
    /* wake unflushed-usage waiters */
    mtx_lock(&bs->usage.mtx);
    u_cnd_monotonic_broadcast(&bs->usage.flush);
@@ -976,7 +987,7 @@ end:
 
 /* called during flush */
 void
-zink_end_batch(struct zink_context *ctx)
+zink_end_batch(struct zink_context *ctx, bool sync)
 {
    MESA_TRACE_FUNC();
    if (!ctx->queries_disabled)
@@ -995,6 +1006,7 @@ zink_end_batch(struct zink_context *ctx)
    if (ctx->queued_batches - p_atomic_read(&ctx->submitted_batches) >= ZINK_MAX_QUEUED_BATCHES &&
        ctx->last_batch_state)
       util_queue_fence_wait(&ctx->last_batch_state->flush_completed);
+   struct zink_batch_state *prev = ctx->last_batch_state;
    zink_batch_state_append(&ctx->batch_states, &ctx->last_batch_state, bs);
    ctx->batch_states_count++;
    ctx->work_count = 0;
@@ -1095,11 +1107,16 @@ zink_end_batch(struct zink_context *ctx)
 
    ctx->queued_batches++;
    ctx->hud.frame_submits_current++;
-   if (screen->threaded_submit) {
+   /* A caller about to wait for the submit runs it here, after this
+    * context's earlier submits, instead of handing it to the flush thread.
+    */
+   if (screen->threaded_submit && !sync) {
       util_queue_add_job(&screen->flush_queue, bs, &bs->flush_completed,
                          submit_queue, NULL, 0);
    } else {
       simple_mtx_lock(&screen->submit_lock);
+      if (screen->threaded_submit && prev)
+         util_queue_fence_wait(&prev->flush_completed);
       submit_queue(bs, NULL, 0);
       simple_mtx_unlock(&screen->submit_lock);
    }
