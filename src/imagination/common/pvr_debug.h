@@ -50,6 +50,7 @@ extern uint32_t PVR_DEBUG;
 #define PVR_DEBUG_ASTC BITFIELD_BIT(13)
 #define PVR_DEBUG_NO_XFB_KICK BITFIELD_BIT(14)
 #define PVR_DEBUG_SLC_MEM BITFIELD_BIT(15)
+#define PVR_DEBUG_SERIAL BITFIELD_BIT(16)
 
 void pvr_process_debug_variable(void);
 
