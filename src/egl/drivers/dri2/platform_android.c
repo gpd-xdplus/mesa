@@ -33,6 +33,8 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include "util/macros.h"
+#include "util/os_misc.h"
 #include "util/libdrm.h"
 #include <sys/system_properties.h>
 #include <drm-uapi/drm_fourcc.h>
@@ -344,6 +346,19 @@ droid_create_surface(struct _egl_display *disp, EGLint type, struct _egl_config 
 
       /* Required buffer caching slots. */
       buffer_count = min_undequeued_buffers + 2;
+
+      /* MESA_EGL_EXTRA_BUFFERS: more buffers than the one the window gives
+       * its producer, so an application that presents in bursts does not
+       * block in dequeueBuffer until the next vsync. Costs latency.
+       */
+      const char *extra_opt = os_get_option("MESA_EGL_EXTRA_BUFFERS");
+      int extra = extra_opt ? CLAMP(atoi(extra_opt), 0, 4) : 0;
+      /* The stub libnativewindow does not export this LLNDK function. */
+      int (*set_buffer_count)(struct ANativeWindow *, size_t) =
+         extra ? dlsym(RTLD_DEFAULT, "ANativeWindow_setBufferCount") : NULL;
+      if (set_buffer_count &&
+          !set_buffer_count(window, min_undequeued_buffers + 1 + extra))
+         buffer_count += extra;
 
       dri2_surf->color_buffers =
          calloc(buffer_count, sizeof(*dri2_surf->color_buffers));
