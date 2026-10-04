@@ -1850,7 +1850,7 @@ bool pco_nir_lower_sample_mask_out(nir_shader *shader, bool always);
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
 bool pco_nir_lower_subgroups(nir_shader *shader);
 bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
-bool pco_nir_lower_tex_border(nir_shader *shader);
+bool pco_nir_lower_tex_border(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data);

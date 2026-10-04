@@ -614,10 +614,13 @@ static bool lower_tex_border(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    return true;
 }
 
-bool pco_nir_lower_tex_border(nir_shader *shader)
+bool pco_nir_lower_tex_border(nir_shader *shader, pco_data *data)
 {
-   if (PCO_DEBUG(NO_BORDER_BLEND))
+   /* The driver's own shaders never sample with a custom border colour. */
+   if (PCO_DEBUG(NO_BORDER_BLEND) || data->common.no_border_blend ||
+       shader->info.internal) {
       return false;
+   }
 
    return nir_shader_tex_pass(shader, lower_tex_border, nir_metadata_none, NULL);
 }

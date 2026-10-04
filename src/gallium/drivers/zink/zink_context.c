@@ -646,6 +646,9 @@ zink_create_sampler_state(struct pipe_context *pctx,
          }
          cbci.pNext = sci.pNext;
          sci.pNext = &cbci;
+         if (!is_integer && (cbci.format == VK_FORMAT_UNDEFINED ||
+                             util_format_is_compressed(state->border_color_format)))
+            p_atomic_set(&screen->border_blend, true);
          UNUSED uint32_t check = p_atomic_inc_return(&screen->cur_custom_border_color_samplers);
          assert(check <= screen->info.border_color_props.maxCustomBorderColorSamplers);
       } else

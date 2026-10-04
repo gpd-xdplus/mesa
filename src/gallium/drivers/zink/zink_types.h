@@ -957,7 +957,8 @@ struct zink_gfx_pipeline_state {
    uint32_t feedback_loop : 1;
    uint32_t feedback_loop_zs : 1;
    uint32_t rast_attachment_order : 1;
-   uint32_t pad : 1;
+   /* pvr: a custom border colour sampler of a compressed format exists */
+   uint32_t border_blend : 1;
    uint32_t rp_state : 16;
    VkSampleMask sample_mask;
    uint32_t blend_id;
@@ -1670,6 +1671,7 @@ struct zink_screen {
    VkDebugUtilsMessengerEXT debugUtilsCallbackHandle;
 
    uint32_t cur_custom_border_color_samplers;
+   bool border_blend; //pvr: set once, with the first such sampler
 
    unsigned screen_id;
 
