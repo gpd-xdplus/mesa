@@ -1260,6 +1260,16 @@ amd_varying_expression_max_cost(nir_shader *producer, nir_shader *consumer)
    }
 }
 
+/* A varying is cheaper than ALU work per fragment: only move plain uniforms. */
+static unsigned
+pvr_varying_expression_max_cost(nir_shader *producer, nir_shader *consumer)
+{
+   if (consumer->info.stage == MESA_SHADER_FRAGMENT)
+      return 2;
+
+   return amd_varying_expression_max_cost(producer, consumer);
+}
+
 void
 zink_screen_init_compiler(struct zink_screen *screen)
 {
@@ -1330,6 +1340,8 @@ zink_screen_init_compiler(struct zink_screen *screen)
 
    /* XXX: do any drivers need different estimates? */
    screen->nir_options.varying_expression_max_cost = amd_varying_expression_max_cost;
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA)
+      screen->nir_options.varying_expression_max_cost = pvr_varying_expression_max_cost;
 
    /*
        The OpFRem and OpFMod instructions use cheap approximations of remainder,
