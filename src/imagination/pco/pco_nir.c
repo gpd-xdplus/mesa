@@ -733,6 +733,177 @@ static bool pco_nir_split_workgroup(nir_shader *shader, pco_data *data)
    return true;
 }
 
+/* Where each bit of a 32-bit value comes from: a bit of src, or -1 for zero. */
+struct bit_perm {
+   nir_def *src;
+   int8_t bit[32];
+};
+
+static bool const_u32(nir_alu_instr *alu, unsigned src, uint32_t *value)
+{
+   if (!nir_src_is_const(alu->src[src].src))
+      return false;
+
+   *value = nir_src_comp_as_uint(alu->src[src].src, alu->src[src].swizzle[0]);
+   return true;
+}
+
+/* Follows shifts, masks, ors and constant bitfield moves down to one value;
+ * an instruction that does not fit, or mixes two values, is that value.
+ */
+static bool
+bit_perm_of(nir_def *def, struct bit_perm *perm, unsigned *budget)
+{
+   if (def->bit_size != 32 || def->num_components != 1 || !*budget)
+      return false;
+
+   --*budget;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const) {
+      if (nir_instr_as_load_const(instr)->value[0].u32)
+         return false;
+
+      memset(perm->bit, -1, sizeof(perm->bit));
+      return true;
+   }
+
+   struct bit_perm a = { .src = perm->src }, b;
+   uint32_t c0, c1;
+   nir_alu_instr *alu = instr->type == nir_instr_type_alu ? nir_instr_as_alu(instr)
+                                                         : NULL;
+   bool ok = false;
+
+   switch (alu ? alu->op : nir_num_opcodes) {
+   case nir_op_ishl:
+   case nir_op_ushr:
+      if (!const_u32(alu, 1, &c0) ||
+          !bit_perm_of(alu->src[0].src.ssa, &a, budget)) {
+         break;
+      }
+
+      c0 &= 31;
+      for (int i = 0; i < 32; ++i) {
+         int from = alu->op == nir_op_ishl ? i - (int)c0 : i + (int)c0;
+         perm->bit[i] = from >= 0 && from < 32 ? a.bit[from] : -1;
+      }
+
+      ok = true;
+      break;
+
+   case nir_op_iand: {
+      unsigned var = const_u32(alu, 1, &c0) ? 0 : 1;
+      if (!const_u32(alu, 1 - var, &c0) ||
+          !bit_perm_of(alu->src[var].src.ssa, &a, budget)) {
+         break;
+      }
+
+      for (unsigned i = 0; i < 32; ++i)
+         perm->bit[i] = c0 & BITFIELD_BIT(i) ? a.bit[i] : -1;
+
+      ok = true;
+      break;
+   }
+
+   case nir_op_ior:
+      if (!bit_perm_of(alu->src[0].src.ssa, &a, budget))
+         break;
+
+      b.src = a.src;
+      if (!bit_perm_of(alu->src[1].src.ssa, &b, budget))
+         break;
+
+      ok = true;
+      for (unsigned i = 0; i < 32 && ok; ++i) {
+         ok = a.bit[i] < 0 || b.bit[i] < 0 || a.bit[i] == b.bit[i];
+         perm->bit[i] = a.bit[i] < 0 ? b.bit[i] : a.bit[i];
+      }
+
+      a.src = b.src;
+      break;
+
+   case nir_op_ubitfield_extract:
+      if (!const_u32(alu, 1, &c0) || !const_u32(alu, 2, &c1) || !c1 ||
+          c0 + c1 > 32 || !bit_perm_of(alu->src[0].src.ssa, &a, budget)) {
+         break;
+      }
+
+      for (unsigned i = 0; i < 32; ++i)
+         perm->bit[i] = i < c1 ? a.bit[i + c0] : -1;
+
+      ok = true;
+      break;
+
+   case nir_op_bitfield_insert:
+      if (!const_u32(alu, 2, &c0) || !const_u32(alu, 3, &c1) || !c1 ||
+          c0 + c1 > 32 || !bit_perm_of(alu->src[0].src.ssa, &a, budget)) {
+         break;
+      }
+
+      b.src = a.src;
+      if (!bit_perm_of(alu->src[1].src.ssa, &b, budget))
+         break;
+
+      for (unsigned i = 0; i < 32; ++i)
+         perm->bit[i] = i >= c0 && i < c0 + c1 ? b.bit[i - c0] : a.bit[i];
+
+      a.src = b.src;
+      ok = true;
+      break;
+
+   default:
+      break;
+   }
+
+   if (ok) {
+      perm->src = a.src;
+      return true;
+   }
+
+   if (perm->src && perm->src != def)
+      return false;
+
+   perm->src = def;
+   for (unsigned i = 0; i < 32; ++i)
+      perm->bit[i] = i;
+
+   return true;
+}
+
+/* A hand-written bit reversal (swaps of 1, 2, 4, 8 and 16 bits) is one
+ * hardware instruction.
+ */
+static bool opt_bit_reverse(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   if (alu->op != nir_op_ior)
+      return false;
+
+   struct bit_perm perm = { 0 };
+   unsigned budget = 256;
+   if (!bit_perm_of(&alu->def, &perm, &budget) || !perm.src ||
+       perm.src == &alu->def) {
+      return false;
+   }
+
+   for (unsigned i = 0; i < 32; ++i) {
+      if (perm.bit[i] != (int)(31 - i))
+         return false;
+   }
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_rewrite_uses(&alu->def, nir_bitfield_reverse(b, perm.src));
+
+   return true;
+}
+
+static bool pco_nir_opt_bit_reverse(nir_shader *shader)
+{
+   return nir_shader_alu_pass(shader,
+                              opt_bit_reverse,
+                              nir_metadata_control_flow,
+                              NULL);
+}
+
 /* Largest constant array pco_nir_pack_const_int_arrays handles, in words. */
 #define PCO_PACKED_ARRAY_MAX_WORDS 4U
 
@@ -1014,6 +1185,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       }
 
       NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, pco_nir_opt_bit_reverse);
 
       nir_load_store_vectorize_options vectorize_opts = {
          .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_global,
