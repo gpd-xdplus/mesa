@@ -1366,6 +1366,17 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       assert(intr->num_components == 4);
       assert(write_data->num_components == 4);
 
+      /* A declared format of 32 bits per channel needs no packing, and it is
+       * what compilers emit when the source names none: the view may well be
+       * narrower, so pack by the view's own format at run time.
+       */
+      if (format != PIPE_FORMAT_NONE &&
+          format == nir_type_to_pipe_format(
+                       type,
+                       util_format_description(format)->nr_channels)) {
+         format = PIPE_FORMAT_NONE;
+      }
+
       if (format != PIPE_FORMAT_NONE) {
          const struct util_format_description *desc =
             util_format_description(format);
