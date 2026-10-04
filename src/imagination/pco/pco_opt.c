@@ -805,6 +805,135 @@ bool pco_shrink_vecs(pco_shader *shader)
    return progress;
 }
 
+static bool is_itr(const pco_instr *instr)
+{
+   return instr->op == PCO_OP_FITR || instr->op == PCO_OP_FITRP;
+}
+
+/* Whether b iterates the coefficient sets right after a's, the same way. */
+static bool itrs_are_adjacent(const pco_instr *a, const pco_instr *b)
+{
+   if (a->op != b->op || !pco_ref_is_ssa(b->dest[0]))
+      return false;
+
+   if (pco_instr_get_itr_mode(a) != pco_instr_get_itr_mode(b) ||
+       pco_instr_get_sat(a) != pco_instr_get_sat(b) ||
+       pco_instr_get_exec_cnd(a) != pco_instr_get_exec_cnd(b)) {
+      return false;
+   }
+
+   unsigned itr_count_src = a->num_srcs - 1;
+   for (unsigned s = 0; s < itr_count_src; ++s) {
+      if (s != 1 && !pco_refs_are_equal(a->src[s], b->src[s], false))
+         return false;
+   }
+
+   unsigned count = pco_ref_get_imm(a->src[itr_count_src]) +
+                    pco_ref_get_imm(b->src[itr_count_src]);
+
+   return count <= 16 &&
+          pco_ref_get_reg_index(a->src[1]) + pco_ref_get_chans(a->src[1]) ==
+             pco_ref_get_reg_index(b->src[1]);
+}
+
+/* Redefines an iteration result as components of the merged one. */
+static void itr_dest_from_merged(pco_builder *b,
+                                 pco_ref dest,
+                                 pco_ref merged,
+                                 unsigned offset)
+{
+   unsigned chans = pco_ref_get_chans(dest);
+   pco_ref comps[16];
+
+   for (unsigned c = 0; c < chans; ++c) {
+      comps[c] = pco_ref_new_ssa32(pco_cursor_func(b->cursor));
+      pco_comp(b, comps[c], merged, pco_ref_val16(offset + c));
+   }
+
+   pco_vec(b, dest, chans, comps);
+}
+
+/* Merges the first pair of adjacent iterations in the block, if any. */
+static bool merge_itr_pair(pco_func *func, pco_block *block)
+{
+   pco_foreach_instr_in_block (first, block) {
+      if (!is_itr(first) || !pco_ref_is_ssa(first->dest[0]))
+         continue;
+
+      pco_instr *second = NULL;
+      pco_foreach_instr_in_block (instr, block) {
+         if (instr != first && is_itr(instr) &&
+             itrs_are_adjacent(first, instr)) {
+            second = instr;
+            break;
+         }
+      }
+
+      if (!second)
+         continue;
+
+      unsigned itr_count_src = first->num_srcs - 1;
+      unsigned first_count = pco_ref_get_imm(first->src[itr_count_src]);
+      unsigned count =
+         first_count + pco_ref_get_imm(second->src[itr_count_src]);
+      pco_ref first_dest = first->dest[0];
+      pco_ref second_dest = second->dest[0];
+      pco_ref merged = pco_ref_new_ssa(func, 32, count);
+
+      /* The earlier of the two becomes the merged iteration. */
+      pco_instr *keep = first;
+      pco_foreach_instr_in_block (instr, block) {
+         if (instr == first || instr == second) {
+            keep = instr;
+            break;
+         }
+      }
+
+      pco_instr *drop = keep == first ? second : first;
+      pco_ref coeffs =
+         pco_ref_hwreg_vec(pco_ref_get_reg_index(first->src[1]),
+                           PCO_REG_CLASS_COEFF,
+                           pco_ref_get_chans(first->src[1]) +
+                              pco_ref_get_chans(second->src[1]));
+
+      keep->dest[0] = merged;
+      keep->src[1] = coeffs;
+      keep->src[itr_count_src] = pco_ref_val16(count);
+
+      pco_builder b = pco_builder_create(func, pco_cursor_after_instr(keep));
+      itr_dest_from_merged(&b, first_dest, merged, 0);
+      itr_dest_from_merged(&b, second_dest, merged, first_count);
+
+      pco_instr_delete(drop);
+      return true;
+   }
+
+   return false;
+}
+
+/**
+ * \brief Merges iterations of adjacent coefficient sets into one instruction.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_opt_merge_itrs(pco_shader *shader)
+{
+   bool progress = false;
+
+   if (shader->stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         while (merge_itr_pair(func, block))
+            progress = true;
+      }
+   }
+
+   return progress;
+}
+
 bool pco_opt_comp_only_vecs(pco_shader *shader)
 {
    bool progress = false;
