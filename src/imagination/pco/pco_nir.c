@@ -597,6 +597,142 @@ static unsigned lower_bit_size_cb(const nir_instr *instr, UNUSED void *data)
    return 0;
 }
 
+/* Most invocations one hardware workgroup runs. */
+#define PCO_MAX_WORKGROUP_INVOCATIONS 512U
+
+struct split_workgroup_state {
+   unsigned old_size[3];
+   unsigned new_size[3];
+   unsigned shift[3];
+};
+
+static bool split_workgroup_intr(nir_builder *b,
+                                 nir_intrinsic_instr *intr,
+                                 void *cb_data)
+{
+   const struct split_workgroup_state *state = cb_data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_workgroup_id:
+   case nir_intrinsic_load_num_workgroups:
+   case nir_intrinsic_load_local_invocation_index:
+      break;
+   default:
+      return false;
+   }
+
+   /* Read the hardware value after the instruction, so it is not visited. */
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *hw = &intr->def;
+   nir_def *res;
+
+   if (intr->intrinsic == nir_intrinsic_load_local_invocation_index) {
+      /* Position in the hardware workgroup, moved to this piece's place in
+       * the application's workgroup, then flattened with its sizes.
+       */
+      nir_def *hw_id = nir_load_workgroup_id(b);
+      nir_def *rest = hw;
+      res = nir_imm_int(b, 0);
+      unsigned stride = 1;
+      for (unsigned u = 0; u < 3; ++u) {
+         nir_def *local = u == 2 ? rest
+                                 : nir_umod_imm(b, rest, state->new_size[u]);
+         if (u != 2)
+            rest = nir_udiv_imm(b, rest, state->new_size[u]);
+
+         nir_def *piece = nir_iand_imm(b,
+                                       nir_channel(b, hw_id, u),
+                                       BITFIELD_MASK(state->shift[u]));
+         local = nir_iadd(b, local, nir_imul_imm(b, piece, state->new_size[u]));
+         res = nir_iadd(b, res, nir_imul_imm(b, local, stride));
+         stride *= state->old_size[u];
+      }
+   } else {
+      nir_def *comps[3];
+      for (unsigned u = 0; u < 3; ++u)
+         comps[u] = nir_ushr_imm(b, nir_channel(b, hw, u), state->shift[u]);
+
+      res = nir_vec(b, comps, 3);
+   }
+
+   nir_def_rewrite_uses_after(hw, res);
+   return true;
+}
+
+/**
+ * \brief Runs a workgroup the hardware cannot hold as several smaller ones.
+ *
+ * Without shared variables or barriers the invocations of a workgroup are
+ * independent, so a group over the hardware's limit is halved along an axis
+ * until it fits and the dispatch runs that many more groups. The workgroup
+ * id, the workgroup count and the local index keep their application values.
+ *
+ * \param[in,out] shader NIR shader.
+ * \param[in,out] data Shader data.
+ * \return True if the pass made progress.
+ */
+static bool pco_nir_split_workgroup(nir_shader *shader, pco_data *data)
+{
+   struct split_workgroup_state state = { 0 };
+   unsigned invocations = 1;
+
+   if (shader->info.workgroup_size_variable)
+      return false;
+
+   for (unsigned u = 0; u < 3; ++u) {
+      state.old_size[u] = state.new_size[u] = shader->info.workgroup_size[u];
+      invocations *= state.new_size[u];
+   }
+
+   if (invocations <= PCO_MAX_WORKGROUP_INVOCATIONS)
+      return false;
+
+   nir_foreach_variable_with_modes (var, shader, nir_var_mem_shared)
+      return false;
+
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_barrier) {
+               return false;
+            }
+         }
+      }
+   }
+
+   while (invocations > PCO_MAX_WORKGROUP_INVOCATIONS) {
+      /* Halve the longest even axis. */
+      int axis = -1;
+      for (unsigned u = 0; u < 3; ++u) {
+         if (!(state.new_size[u] & 1) &&
+             (axis < 0 || state.new_size[u] > state.new_size[axis])) {
+            axis = u;
+         }
+      }
+
+      if (axis < 0)
+         return false;
+
+      state.new_size[axis] /= 2;
+      state.shift[axis]++;
+      invocations /= 2;
+   }
+
+   nir_shader_intrinsics_pass(shader,
+                              split_workgroup_intr,
+                              nir_metadata_control_flow,
+                              &state);
+
+   for (unsigned u = 0; u < 3; ++u) {
+      shader->info.workgroup_size[u] = state.new_size[u];
+      data->cs.split_shift[u] = state.shift[u];
+   }
+
+   return true;
+}
+
 /* Largest constant array pco_nir_pack_const_int_arrays handles, in words. */
 #define PCO_PACKED_ARRAY_MAX_WORDS 4U
 
@@ -953,6 +1089,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                   .lower_cs_local_id_to_index = true,
                });
    }
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      NIR_PASS(_, nir, pco_nir_split_workgroup, data);
 
    NIR_PASS(_, nir, nir_lower_subgroups, &(nir_lower_subgroups_options){
          .subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK,

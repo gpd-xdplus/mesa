@@ -138,6 +138,11 @@ typedef struct _pco_fs_data {
 typedef struct _pco_cs_data {
    unsigned workgroup_size[3]; /** Workgroup size. */
 
+   /* An oversized workgroup runs as 1 << split_shift[axis] hardware
+    * workgroups along each axis: dispatch that many times the groups.
+    */
+   uint8_t split_shift[3];
+
    pco_range shmem;
    bool zero_shmem;
    bool global_shmem;
