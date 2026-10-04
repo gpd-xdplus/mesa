@@ -29,6 +29,7 @@
  * This file implements VkQueue, VkFence, and VkSemaphore
  */
 
+#include "pvr_debug.h"
 #include "pvr_queue.h"
 #include "util/os_misc.h"
 
@@ -1136,6 +1137,17 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                              sub_cmd,
                              &cmd_buffer->sub_cmds,
                              link) {
+      if (PVR_IS_DEBUG_SET(SERIAL) && sub_cmd->type != PVR_SUB_CMD_TYPE_EVENT) {
+         struct pvr_sub_cmd_event_barrier barrier = {
+            .wait_for_stage_mask = PVR_PIPELINE_STAGE_ALL_BITS,
+            .wait_at_stage_mask = PVR_PIPELINE_STAGE_ALL_BITS,
+         };
+
+         result = pvr_process_event_cmd_barrier(device, queue, &barrier);
+         if (result != VK_SUCCESS)
+            break;
+      }
+
       switch (sub_cmd->type) {
       case PVR_SUB_CMD_TYPE_GRAPHICS: {
          /* If the fragment job utilizes queries, for data integrity
