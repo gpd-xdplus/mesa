@@ -33,33 +33,6 @@ pco_nir_lower_alu_instr(nir_builder *b, nir_alu_instr *alu, void *cb_data)
 
    uint32_t old_fp_math_ctrl = b->fp_math_ctrl;
    switch (alu->op) {
-   case nir_op_fmax:
-   case nir_op_fmin:
-      /* All hardware comparison instructions return false if any operand is NaN
-       * so a NaN check before is needed.
-       * Directly return the other operand if one of the operands is NaN,
-       * otherwise return the operation result.
-       */
-      if (!nir_alu_instr_is_nan_preserve(alu))
-         break;
-
-      b->cursor = nir_after_instr(&alu->instr);
-      b->fp_math_ctrl = alu->fp_math_ctrl;
-      alu->fp_math_ctrl &= ~nir_fp_preserve_nan;
-
-      nir_def *src0_def = nir_ssa_for_alu_src(b, alu, 0);
-      nir_def *src1_def = nir_ssa_for_alu_src(b, alu, 1);
-
-      nir_def *fminmax_nan =
-         nir_bcsel(b,
-                   nir_fisnan(b, src0_def),
-                   src1_def,
-                   nir_bcsel(b, nir_fisnan(b, src1_def), src0_def, &alu->def));
-      nir_def_rewrite_uses_after(&alu->def, fminmax_nan);
-
-      b->fp_math_ctrl = old_fp_math_ctrl;
-      return true;
-
    case nir_op_fsign:
       /* Explicitly check for -0.0 as fsign requires that to be the result in
        * case the input is also -0.0.

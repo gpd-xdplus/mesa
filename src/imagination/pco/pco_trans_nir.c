@@ -11,6 +11,7 @@
  */
 
 #include "compiler/shader_enums.h"
+#include "compiler/nir/nir_range_analysis.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "pco.h"
 #include "pco_builder.h"
@@ -38,6 +39,9 @@ typedef struct _trans_ctx {
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
    BITSET_WORD *int_types; /** NIR SSA int vars. */
+
+   nir_fp_analysis_state fp_state; /** Float class analysis. */
+   nir_function_impl *fp_impl; /** Function fp_state belongs to. */
 } trans_ctx;
 
 /* Forward declarations. */
@@ -3775,6 +3779,51 @@ static pco_instr *trans_min_max(trans_ctx *tctx,
                                .tst_type_main = tst_type_main);
 }
 
+static bool alu_src_is_number(trans_ctx *tctx, nir_alu_instr *alu, unsigned src)
+{
+   nir_function_impl *impl =
+      nir_cf_node_get_function(&alu->instr.block->cf_node);
+
+   if (tctx->fp_impl != impl) {
+      if (tctx->fp_impl)
+         nir_free_fp_analysis_state(&tctx->fp_state);
+
+      tctx->fp_state = nir_create_fp_analysis_state(impl);
+      tctx->fp_impl = impl;
+   }
+
+   return !(nir_analyze_fp_class(&tctx->fp_state, alu->src[src].src.ssa) &
+            FP_CLASS_NAN);
+}
+
+/**
+ * \brief Translates a NIR float min/max op.
+ *
+ * The test fails with a NaN operand and selects the second source, so only a
+ * NaN there gets through: a source known to be a number goes second, and
+ * otherwise a NaN-preserving op checks its result.
+ */
+static pco_instr *trans_fmin_fmax(trans_ctx *tctx,
+                                  nir_alu_instr *alu,
+                                  pco_ref dest,
+                                  pco_ref src0,
+                                  pco_ref src1)
+{
+   if (alu_src_is_number(tctx, alu, 1))
+      return trans_min_max(tctx, alu->op, dest, src0, src1);
+
+   if (alu_src_is_number(tctx, alu, 0))
+      return trans_min_max(tctx, alu->op, dest, src1, src0);
+
+   if (!nir_alu_instr_is_nan_preserve(alu))
+      return trans_min_max(tctx, alu->op, dest, src0, src1);
+
+   pco_ref minmax = pco_ref_new_ssa32(tctx->func);
+   trans_min_max(tctx, alu->op, minmax, src0, src1);
+
+   return pco_nansel(&tctx->b, dest, minmax, src0, minmax);
+}
+
 /**
  * \brief Translates a NIR trigonometric op into PCO.
  *
@@ -4038,6 +4087,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_fsat:
+      /* The hardware saturates a NaN to zero. */
       instr = pco_fadd(&tctx->b, dest, src[0], pco_zero, .sat = true);
       break;
 
@@ -4221,9 +4271,24 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       instr = trans_cmp(tctx, alu->op, dest, src[0], src[1]);
       break;
 
-   case nir_op_bcsel:
+   case nir_op_bcsel: {
+      /* A NaN test and its select share a group. */
+      nir_alu_instr *cond = nir_def_as_alu_or_null(alu->src[0].src.ssa);
+      if (cond && (cond->op == nir_op_fneu || cond->op == nir_op_feq) &&
+          nir_src_bit_size(cond->src[0].src) == 32 &&
+          nir_alu_srcs_equal(cond, cond, 0, 1)) {
+         bool is_nan = cond->op == nir_op_fneu;
+         instr = pco_nansel(&tctx->b,
+                            dest,
+                            pco_ref_nir_alu_src_t(cond, 0, tctx),
+                            src[is_nan ? 1 : 2],
+                            src[is_nan ? 2 : 1]);
+         break;
+      }
+
       instr = pco_bcsel(&tctx->b, dest, src[0], src[1], src[2]);
       break;
+   }
 
    case nir_op_fcsel:
    case nir_op_fcsel_gt:
@@ -4309,6 +4374,8 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 
    case nir_op_fmin:
    case nir_op_fmax:
+      instr = trans_fmin_fmax(tctx, alu, dest, src[0], src[1]);
+      break;
 
    case nir_op_imin:
    case nir_op_imax:
@@ -4800,6 +4867,9 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
    nir_foreach_function_with_impl (func, impl, nir) {
       trans_func(&tctx, impl);
    }
+
+   if (tctx.fp_impl)
+      nir_free_fp_analysis_state(&tctx.fp_state);
 
    if (pco_should_print_shader(shader))
       pco_print_shader(shader, stdout, "before passes");
