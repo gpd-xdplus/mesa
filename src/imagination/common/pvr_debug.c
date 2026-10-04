@@ -62,6 +62,8 @@ static const struct debug_named_value debug_control[] = {
      "Keep application memory in the SLC on multi-cluster cores." },
    { "pcache", PVR_DEBUG_PCACHE,
      "Log every pipeline creation with its cache outcome and time." },
+   { "serial", PVR_DEBUG_SERIAL,
+     "Make every job wait for all earlier jobs, to find missing synchronisation." },
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
