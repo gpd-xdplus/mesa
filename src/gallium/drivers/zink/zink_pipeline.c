@@ -23,6 +23,7 @@
 
 #include "compiler/spirv/spirv.h"
 
+#include "imagination/include/pvr_pipeline_hints.h"
 #include "zink_pipeline.h"
 
 #include "zink_compiler.h"
@@ -389,6 +390,14 @@ zink_create_gfx_pipeline(struct zink_screen *screen,
       pci.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
    pci.layout = prog->base.layout;
    pci.pNext = &state->rendering_info;
+   VkPipelineHintsPVR hints = {
+      VK_STRUCTURE_TYPE_PIPELINE_HINTS_PVR,
+      pci.pNext,
+      VK_TRUE,
+   };
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
+       !state->border_blend)
+      pci.pNext = &hints;
    if (!is_mesh) {
       if (needs_vi)
          pci.pVertexInputState = &vertex_input_state;

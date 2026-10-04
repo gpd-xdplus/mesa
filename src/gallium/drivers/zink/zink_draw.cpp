@@ -243,6 +243,10 @@ update_gfx_pipeline(struct zink_context *ctx, struct zink_batch_state *bs, enum 
          zink_gfx_program_queue_draw_variant(ctx, ctx->curr_program);
    }
    bool shaders_changed = ctx->gfx_dirty || ctx->dirty_gfx_stages;
+   if (unlikely(ctx->gfx_pipeline_state.border_blend != screen->border_blend)) {
+      ctx->gfx_pipeline_state.border_blend = screen->border_blend;
+      ctx->gfx_pipeline_state.dirty = true;
+   }
    if (screen->optimal_keys && !ctx->is_generated_gs_bound)
       zink_gfx_program_update_optimal(ctx);
    else
