@@ -59,6 +59,9 @@ static const struct debug_named_value pco_debug_options[] = {
    { "no_alu_pair",
      PCO_DEBUG_NO_ALU_PAIR,
      "Give every ALU instruction its own group, never two per group." },
+   { "no_border_blend",
+     PCO_DEBUG_NO_BORDER_BLEND,
+     "No custom border colour emulation for compressed textures." },
    DEBUG_NAMED_VALUE_END,
 };
 
