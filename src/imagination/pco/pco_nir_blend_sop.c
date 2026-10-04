@@ -60,6 +60,8 @@ struct blend_ctx {
    nir_def *src[4];
    nir_def *consts;
    nir_def *const_comp[4]; /* one def per channel, so a slot is shared */
+   /* Factors of a colour channel that is a product, for a plain write. */
+   nir_def *mul[4][2];
    const nir_lower_blend_rt *rt;
    bool has_alpha;
    bool reads_dst;
@@ -198,6 +200,27 @@ static bool set_channel(struct blend_ctx *ctx,
    enum sop_pos dst_pos = hi ? POS_D : POS_B;
    enum sop_pos sf_pos = hi ? POS_G : POS_E;
    enum sop_pos df_pos = hi ? POS_H : POS_F;
+
+   /* A plain write of a product multiplies in the SOP itself; the result is
+    * clamped, the factors must not be.
+    */
+   if (ctx->mul[chan][0]) {
+      unsigned sel_x = slot_value(in, ctx->mul[chan][0], false);
+      unsigned sel_y = slot_value(in, ctx->mul[chan][1], false);
+      if (sel_x == ~0U || sel_y == ~0U)
+         return false;
+
+      in->sel[src_pos] = sel_x;
+      in->sel[sf_pos] = sel_y;
+      in->sel[dst_pos] = SOP_SEL_ZERO;
+      in->sel[df_pos] = SOP_SEL_ZERO;
+      if (hi)
+         in->kop = SOP_OP_ADD;
+      else
+         in->jop = SOP_OP_ADD;
+
+      return true;
+   }
 
    unsigned sel = slot_value(in, ctx->src[chan], false);
    if (sel == ~0U)
@@ -442,6 +465,23 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
    };
    for (unsigned c = 0; c < src->num_components && c < 4; ++c)
       ctx.src[c] = nir_channel(b, src, c);
+
+   /* Without blending, a channel that is a product of two values is
+    * multiplied by the SOP that packs it: at most four slots for two lanes.
+    */
+   if (!PCO_DEBUG(NO_SOP_MUL) && blend_replace(&ctx.rt->rgb) &&
+       blend_replace(&ctx.rt->alpha)) {
+      for (unsigned c = 0; c < src->num_components && c < 4; ++c) {
+         nir_scalar s = nir_scalar_resolved(src, c);
+         if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul ||
+             s.def->bit_size != 32) {
+            continue;
+         }
+
+         ctx.mul[c][0] = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0));
+         ctx.mul[c][1] = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 1));
+      }
+   }
 
    /* The destination pixel, packed, as the blend reads it. */
    nir_def *dst = nir_imm_int(b, 0);
