@@ -2031,12 +2031,14 @@ static void pvr_setup_descriptors(pco_data *data,
 
    if (data->common.uses.point_sampler) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+      /* Two states: the plain one, then one with the LOD pinned at zero. */
       data->common.point_sampler = (pco_range){
          .start = data->common.shareds,
-         .count = ROGUE_NUM_TEXSTATE_DWORDS,
+         .count = 2 * ROGUE_NUM_TEXSTATE_DWORDS,
+         .stride = ROGUE_NUM_TEXSTATE_DWORDS,
       };
 
-      data->common.shareds += ROGUE_NUM_TEXSTATE_DWORDS;
+      data->common.shareds += 2 * ROGUE_NUM_TEXSTATE_DWORDS;
    }
 
    if (data->common.uses.ia_sampler) {

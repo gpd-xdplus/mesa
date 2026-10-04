@@ -6368,19 +6368,25 @@ static VkResult pvr_setup_descriptor_mappings_for(
    }
 
    if (data->common.point_sampler.count) {
-      uint64_t point_sampler_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
-      pvr_csb_pack (&point_sampler_words[0], TEXSTATE_SAMPLER_WORD0, sampler) {
-         sampler.addrmode_u = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
-         sampler.addrmode_v = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
-         sampler.addrmode_w = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
-         sampler.dadjust = ROGUE_TEXSTATE_DADJUST_ZERO_UINT;
-         sampler.minfilter = ROGUE_TEXSTATE_FILTER_POINT;
-         sampler.magfilter = ROGUE_TEXSTATE_FILTER_POINT;
-         sampler.maxlod = ROGUE_TEXSTATE_CLAMP_MAX;
-         sampler.anisoctl = ROGUE_TEXSTATE_ANISOCTL_DISABLED;
-      }
+      uint64_t point_sampler_words[2 * ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+      for (unsigned pinned = 0; pinned < 2; pinned++) {
+         uint64_t *words =
+            &point_sampler_words[pinned * ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
 
-      pvr_csb_pack (&point_sampler_words[1], TEXSTATE_SAMPLER_WORD1, sampler) {}
+         pvr_csb_pack (&words[0], TEXSTATE_SAMPLER_WORD0, sampler) {
+            sampler.addrmode_u = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+            sampler.addrmode_v = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+            sampler.addrmode_w = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+            sampler.dadjust = ROGUE_TEXSTATE_DADJUST_ZERO_UINT;
+            sampler.minfilter = ROGUE_TEXSTATE_FILTER_POINT;
+            sampler.magfilter = ROGUE_TEXSTATE_FILTER_POINT;
+            sampler.maxlod = pinned ? ROGUE_TEXSTATE_CLAMP_MIN
+                                    : ROGUE_TEXSTATE_CLAMP_MAX;
+            sampler.anisoctl = ROGUE_TEXSTATE_ANISOCTL_DISABLED;
+         }
+
+         pvr_csb_pack (&words[1], TEXSTATE_SAMPLER_WORD1, sampler) {}
+      }
 
       struct pvr_suballoc_bo *point_sampler_bo;
       result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
