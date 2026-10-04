@@ -3978,8 +3978,10 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
-      roundzero = (op != nir_op_f2i32_rtne);
-      pck_fmt = (op == nir_op_f2u32) ? PCO_PCK_FMT_U32 : PCO_PCK_FMT_S32;
+   case nir_op_f2u32_rtne:
+      roundzero = (op != nir_op_f2i32_rtne && op != nir_op_f2u32_rtne);
+      pck_fmt = (op == nir_op_f2u32 || op == nir_op_f2u32_rtne) ? PCO_PCK_FMT_U32
+                                                                : PCO_PCK_FMT_S32;
       unpck = false;
       break;
 
@@ -4399,6 +4401,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_f2i32:
    case nir_op_f2i32_rtne:
    case nir_op_f2u32:
+   case nir_op_f2u32_rtne:
    case nir_op_i2f32:
    case nir_op_b2i8:
    case nir_op_b2i16:

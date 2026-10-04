@@ -1831,6 +1831,50 @@ bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer);
 bool pco_nir_link_multiview(nir_shader *producer,
                             nir_shader *consumer,
                             pco_data *consumer_data);
+static inline bool pco_def_only_feeds_f2int(const nir_def *def)
+{
+   nir_foreach_use_including_if (use, def) {
+      if (nir_src_is_if(use) ||
+          nir_src_use_instr(use)->type != nir_instr_type_alu) {
+         return false;
+      }
+
+      nir_op op = nir_instr_as_alu(nir_src_use_instr(use))->op;
+      if (op != nir_op_f2i32 && op != nir_op_f2u32)
+         return false;
+   }
+
+   return true;
+}
+
+/* A round-to-even is lowered unless every user is an integer conversion,
+ * directly or through the value side of one select: the conversion rounds
+ * by itself.
+ */
+static inline bool pco_fround_even_needs_lowering(const nir_alu_instr *instr)
+{
+   if (instr->def.bit_size != 32)
+      return true;
+
+   nir_foreach_use_including_if (use, &instr->def) {
+      if (nir_src_is_if(use) ||
+          nir_src_use_instr(use)->type != nir_instr_type_alu) {
+         return true;
+      }
+
+      nir_alu_instr *user = nir_instr_as_alu(nir_src_use_instr(use));
+      if (user->op == nir_op_f2i32 || user->op == nir_op_f2u32)
+         continue;
+
+      if (user->op != nir_op_bcsel || user->src[0].src.ssa == &instr->def ||
+          !pco_def_only_feeds_f2int(&user->def)) {
+         return true;
+      }
+   }
+
+   return false;
+}
+
 bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
