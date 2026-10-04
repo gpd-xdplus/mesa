@@ -2355,6 +2355,9 @@ static pco_instr *lower_alphatst(trans_ctx *tctx,
                    pco_zero);
 }
 
+static inline enum pco_tst_op_main to_tst_op_main(nir_op op);
+static inline enum pco_tst_type_main to_tst_type_main(nir_op op, pco_ref src);
+
 static pco_instr *lower_isp_feedback(trans_ctx *tctx,
                                      nir_intrinsic_instr *intr,
                                      pco_ref discard_src,
@@ -2368,12 +2371,46 @@ static pco_instr *lower_isp_feedback(trans_ctx *tctx,
    if (!does_discard && !does_depthf)
       return NULL;
 
+   /* A comparison feeding the discard sets the predicate itself. */
+   bool discard_cmp = false;
    if (does_discard) {
-      pco_tstz(&tctx->b,
-               pco_ref_null(),
-               pco_ref_pred(PCO_PRED_P0),
-               discard_src,
-               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      nir_alu_instr *cmp = nir_def_as_alu_or_null(intr->src[0].ssa);
+      if (cmp && nir_src_bit_size(cmp->src[0].src) == 32) {
+         switch (cmp->op) {
+         case nir_op_flt:
+         case nir_op_fge:
+         case nir_op_feq:
+         case nir_op_fneu:
+         case nir_op_ilt:
+         case nir_op_ige:
+         case nir_op_ieq:
+         case nir_op_ine:
+         case nir_op_ult:
+         case nir_op_uge:
+            discard_cmp = true;
+            break;
+
+         default:
+            break;
+         }
+      }
+
+      if (discard_cmp) {
+         pco_ref cmp_src0 = pco_ref_nir_alu_src_t(cmp, 0, tctx);
+         pco_tstp(&tctx->b,
+                  pco_ref_null(),
+                  pco_ref_pred(PCO_PRED_P0),
+                  cmp_src0,
+                  pco_ref_nir_alu_src_t(cmp, 1, tctx),
+                  .tst_op_main = to_tst_op_main(cmp->op),
+                  .tst_type_main = to_tst_type_main(cmp->op, cmp_src0));
+      } else {
+         pco_tstz(&tctx->b,
+                  pco_ref_null(),
+                  pco_ref_pred(PCO_PRED_P0),
+                  discard_src,
+                  .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      }
    }
 
    pco_instr *instr;
@@ -2392,8 +2429,11 @@ static pco_instr *lower_isp_feedback(trans_ctx *tctx,
                          .olchk = tctx->olchk);
    }
 
-   if (does_discard)
-      pco_instr_set_exec_cnd(instr, PCO_EXEC_CND_E1_Z1);
+   if (does_discard) {
+      pco_instr_set_exec_cnd(instr,
+                             discard_cmp ? PCO_EXEC_CND_E1_Z0
+                                         : PCO_EXEC_CND_E1_Z1);
+   }
 
    return instr;
 }
