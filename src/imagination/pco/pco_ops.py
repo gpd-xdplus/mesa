@@ -535,6 +535,20 @@ O_FLUSH_P0 = hw_op('flush.p0', [OM_EXEC_CND, OM_END])
 
 O_MBYP2 = hw_op('mbyp2', OM_ALU, 2, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 
+# Two independent ALU ops sharing one instruction group: the first in phase 0,
+# the second in phase 1. Sources are the first op's, then the second's.
+ALU_PAIR_PARTS = [O_MBYP, O_FADD, O_FMUL, O_FMAD]
+ALU_PAIRS = {}
+for _a in ALU_PAIR_PARTS:
+   for _b in ALU_PAIR_PARTS:
+      if _a is O_MBYP and _b is O_MBYP:
+         continue
+
+      _mods = OM_ALU + ([OM_SAT] if OM_SAT in _a.op_mods + _b.op_mods else [])
+      ALU_PAIRS[(_a, _b)] = hw_op(f'{_a.name}_{_b.name}', _mods, 2,
+                                  _a.num_srcs + _b.num_srcs, [],
+                                  _a.src_mods + _b.src_mods)
+
 # Pseudo-ops (unmapped).
 O_FNEG = pseudo_op('fneg', OM_ALU, 1, 1)
 O_FABS = pseudo_op('fabs', OM_ALU, 1, 1)

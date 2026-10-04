@@ -1141,3 +1141,241 @@ bool pco_opt_vreg_copies(pco_shader *shader)
 
    return progress;
 }
+
+/* The op pairing first (phase 0) with second (phase 1), or PCO_OP_NONE. */
+static enum pco_op alu_pair_op(enum pco_op first, enum pco_op second)
+{
+#define PAIR(a, b, pair) \
+   if (first == PCO_OP_##a && second == PCO_OP_##b) \
+      return PCO_OP_##pair
+
+   PAIR(MBYP, MBYP, MBYP2);
+   PAIR(MBYP, FADD, MBYP_FADD);
+   PAIR(MBYP, FMUL, MBYP_FMUL);
+   PAIR(MBYP, FMAD, MBYP_FMAD);
+   PAIR(FADD, MBYP, FADD_MBYP);
+   PAIR(FADD, FADD, FADD_FADD);
+   PAIR(FADD, FMUL, FADD_FMUL);
+   PAIR(FADD, FMAD, FADD_FMAD);
+   PAIR(FMUL, MBYP, FMUL_MBYP);
+   PAIR(FMUL, FADD, FMUL_FADD);
+   PAIR(FMUL, FMUL, FMUL_FMUL);
+   PAIR(FMUL, FMAD, FMUL_FMAD);
+   PAIR(FMAD, MBYP, FMAD_MBYP);
+   PAIR(FMAD, FADD, FMAD_FADD);
+   PAIR(FMAD, FMUL, FMAD_FMUL);
+   PAIR(FMAD, FMAD, FMAD_FMAD);
+#undef PAIR
+
+   return PCO_OP_NONE;
+}
+
+/* Whether an instruction can be one half of a paired group. */
+static bool alu_pair_part(const pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_MBYP:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+      break;
+
+   case PCO_OP_FMAD:
+      if (pco_instr_get_lp(instr))
+         return false;
+      break;
+
+   default:
+      return false;
+   }
+
+   if (pco_instr_get_rpt(instr) != 1 || pco_instr_get_olchk(instr) ||
+       pco_instr_get_atom(instr) || pco_instr_get_end(instr)) {
+      return false;
+   }
+
+   /* Plain temporaries only: no hardware side effects on either write. */
+   if (!pco_ref_is_reg(instr->dest[0]) ||
+       pco_ref_get_reg_class(instr->dest[0]) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_chans(instr->dest[0]) != 1) {
+      return false;
+   }
+
+   pco_foreach_instr_src (psrc, instr) {
+      if (!pco_ref_is_reg(*psrc) || pco_ref_get_chans(*psrc) != 1)
+         return false;
+
+      /* Special registers need the other source encoding. */
+      if (pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_SPEC)
+         return false;
+   }
+
+   return true;
+}
+
+static bool alu_pair_reads(const pco_instr *instr, pco_ref dest)
+{
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_TEMP &&
+          pco_ref_get_reg_index(*psrc) == pco_ref_get_reg_index(dest)) {
+         return true;
+      }
+   }
+
+   return false;
+}
+
+/* Whether the instruction's sources encode in the slots from first_src. */
+static bool alu_pair_srcs_fit(const pco_instr *instr, enum pco_io first_src)
+{
+   pco_foreach_instr_src (psrc, instr) {
+      if (!ref_src_map_valid(*psrc, first_src + (psrc - instr->src), NULL))
+         return false;
+   }
+
+   return true;
+}
+
+static pco_instr *alu_pair_try(pco_instr *a, pco_instr *b)
+{
+   if (pco_instr_get_exec_cnd(a) != pco_instr_get_exec_cnd(b))
+      return NULL;
+
+   bool sat = false;
+   if (pco_instr_has_sat(a) && pco_instr_has_sat(b)) {
+      if (pco_instr_get_sat(a) != pco_instr_get_sat(b))
+         return NULL;
+   }
+
+   if (pco_instr_has_sat(a))
+      sat = pco_instr_get_sat(a);
+   else if (pco_instr_has_sat(b))
+      sat = pco_instr_get_sat(b);
+
+   /* Both run at once: the second must not read the first's result, and
+    * the two results must be distinct.
+    */
+   if (alu_pair_reads(b, a->dest[0]) ||
+       pco_ref_get_reg_index(a->dest[0]) == pco_ref_get_reg_index(b->dest[0])) {
+      return NULL;
+   }
+
+   pco_instr *first = a;
+   pco_instr *second = b;
+   if (!alu_pair_srcs_fit(second, PCO_IO_S3)) {
+      first = b;
+      second = a;
+
+      if (!alu_pair_srcs_fit(first, PCO_IO_S0) ||
+          !alu_pair_srcs_fit(second, PCO_IO_S3)) {
+         return NULL;
+      }
+   }
+
+   enum pco_op op = alu_pair_op(first->op, second->op);
+   if (op == PCO_OP_NONE)
+      return NULL;
+
+   pco_instr *pair = pco_instr_create(a->parent_func,
+                                      2,
+                                      first->num_srcs + second->num_srcs);
+   pair->op = op;
+   pair->dest[0] = first->dest[0];
+   pair->dest[1] = second->dest[0];
+   for (unsigned s = 0; s < first->num_srcs; ++s)
+      pair->src[s] = first->src[s];
+   for (unsigned s = 0; s < second->num_srcs; ++s)
+      pair->src[first->num_srcs + s] = second->src[s];
+
+   pco_instr_set_exec_cnd(pair, pco_instr_get_exec_cnd(a));
+   pco_instr_set_rpt(pair, 1);
+   if (pco_instr_has_sat(pair))
+      pco_instr_set_sat(pair, sat);
+
+   pco_builder builder =
+      pco_builder_create(a->parent_func, pco_cursor_before_instr(a));
+   pco_builder_insert_instr(&builder, pair);
+
+   pco_instr_delete(a);
+   pco_instr_delete(b);
+
+   return pair;
+}
+
+static pco_instr *alu_pair_next(pco_block *block, pco_instr *instr)
+{
+   if (instr->link.next == &block->instrs)
+      return NULL;
+
+   return list_entry(instr->link.next, pco_instr, link);
+}
+
+/* Whether cand can run where an earlier instruction of its run stands. */
+static bool alu_pair_independent(const pco_instr *earlier, const pco_instr *cand)
+{
+   return !alu_pair_reads(cand, earlier->dest[0]) &&
+          !alu_pair_reads(earlier, cand->dest[0]) &&
+          pco_ref_get_reg_index(earlier->dest[0]) !=
+             pco_ref_get_reg_index(cand->dest[0]);
+}
+
+#define ALU_PAIR_WINDOW 8U
+
+/**
+ * \brief Runs independent ALU instructions two to a group.
+ *
+ * A main ALU group executes one instruction in each of phases 0 and 1; after
+ * register allocation, an instruction pairs with the first one behind it in
+ * the same run of simple ALU instructions that depends on nothing in between.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_opt_pair_alu(pco_shader *shader)
+{
+   bool progress = false;
+
+   if (PCO_DEBUG(NO_ALU_PAIR))
+      return false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         pco_instr *instr = pco_first_instr(block);
+
+         while (instr) {
+            pco_instr *skipped[ALU_PAIR_WINDOW];
+            unsigned num_skipped = 0;
+            pco_instr *pair = NULL;
+
+            if (!alu_pair_part(instr)) {
+               instr = alu_pair_next(block, instr);
+               continue;
+            }
+
+            for (pco_instr *cand = alu_pair_next(block, instr);
+                 cand && alu_pair_part(cand);
+                 cand = alu_pair_next(block, cand)) {
+               bool independent = true;
+               for (unsigned u = 0; u < num_skipped && independent; ++u)
+                  independent = alu_pair_independent(skipped[u], cand);
+
+               if (independent)
+                  pair = alu_pair_try(instr, cand);
+
+               if (pair || num_skipped == ALU_PAIR_WINDOW)
+                  break;
+
+               skipped[num_skipped++] = cand;
+            }
+
+            if (pair) {
+               progress = true;
+               instr = alu_pair_next(block, pair);
+            } else {
+               instr = alu_pair_next(block, instr);
+            }
+         }
+      }
+   }
+
+   return progress;
+}

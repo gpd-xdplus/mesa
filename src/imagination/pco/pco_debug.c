@@ -56,6 +56,9 @@ static const struct debug_named_value pco_debug_options[] = {
    { "tao_array",
      PCO_DEBUG_TAO_ARRAY,
      "Sample 2D array layers through an address override, not the TPU's layer index." },
+   { "no_alu_pair",
+     PCO_DEBUG_NO_ALU_PAIR,
+     "Give every ALU instruction its own group, never two per group." },
    DEBUG_NAMED_VALUE_END,
 };
 
