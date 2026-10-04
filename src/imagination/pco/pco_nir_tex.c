@@ -1971,6 +1971,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       }
    }
 
+   /* The input attachment sampler pins the LOD at zero already. */
+   if (ia && !PCO_DEBUG(PPLOD) && !params.addr_lo && !sample_index &&
+       nir_src_is_const(nir_src_for_ssa(lod)) &&
+       !nir_src_as_uint(nir_src_for_ssa(lod))) {
+      params.lod_zero = true;
+   }
+
    nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
 
    nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
