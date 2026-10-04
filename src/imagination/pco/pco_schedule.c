@@ -319,6 +319,40 @@ static pco_cursor wait_cursor(pco_instr *instr, pco_ref drc)
    return pco_cursor_after_instr(last);
 }
 
+/* A wait with nothing issued on its counter since the previous wait in the
+ * block waits for nothing: two ops sharing one wait each got their own.
+ */
+static bool drop_empty_waits(pco_func *func)
+{
+   bool progress = false;
+
+   pco_foreach_block_in_func (block, func) {
+      /* Ops from earlier blocks may still be outstanding. */
+      bool pending[2] = { true, true };
+
+      pco_foreach_instr_in_block_safe (instr, block) {
+         pco_foreach_instr_src (psrc, instr) {
+            if (!pco_ref_is_drc(*psrc))
+               continue;
+
+            unsigned drc = pco_ref_get_drc(*psrc) == PCO_DRC_0 ? 0 : 1;
+            if (instr->op != PCO_OP_WDF) {
+               pending[drc] = true;
+            } else if (pending[drc]) {
+               pending[drc] = false;
+            } else {
+               pco_instr_delete(instr);
+               progress = true;
+            }
+
+            break;
+         }
+      }
+   }
+
+   return progress;
+}
+
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
@@ -355,6 +389,8 @@ bool pco_schedule(pco_shader *shader)
             break;
          }
       }
+
+      progress |= drop_empty_waits(func);
    }
 
    return progress;
