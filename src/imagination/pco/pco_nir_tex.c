@@ -710,15 +710,23 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0 &&
       nir_tex_instr_src_index(tex, nir_tex_src_ms_index) < 0 &&
       (!tex->is_array || hw_array_support) &&
-      tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
       !(data->common.sampler_2d_view_of_3d &&
         tex->sampler_dim == GLSL_SAMPLER_DIM_2D) &&
-      !(tex->backend_flags & PCO_TEX_FLAG_BORDER0) &&
-      smp_desc_set != PCO_POINT_SAMPLER && smp_desc_set != PCO_IA_SAMPLER;
+      !(tex->backend_flags & PCO_TEX_FLAG_BORDER0);
+
+   /* The driver's own samplers have no variants; theirs are fixed states. */
+   const bool internal_smp = smp_desc_set == PCO_POINT_SAMPLER ||
+                             smp_desc_set == PCO_IA_SAMPLER;
+   if (internal_smp && tex->op != nir_texop_txf)
+      lod_zero = false;
+
+   /* The second point sampler state pins the LOD at zero. */
+   if (lod_zero && smp_desc_set == PCO_POINT_SAMPLER)
+      smp_elem = nir_imm_int(b, 1);
 
    unsigned smp_variant = (tex->op == nir_texop_tg4) |
                           ((tex->backend_flags & PCO_TEX_FLAG_BORDER0) ? 2 : 0);
-   if (lod_zero)
+   if (lod_zero && !internal_smp)
       smp_variant = tex->op == nir_texop_txf ? 5 : 4;
    else if (tex->op == nir_texop_txf && smp_desc_set != PCO_POINT_SAMPLER &&
             smp_desc_set != PCO_IA_SAMPLER)
@@ -1813,10 +1821,15 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       return true;
    }
 
+   /* A load of level zero takes the point sampler state that pins the LOD. */
+   const bool lod_zero = !write_data && !PCO_DEBUG(PPLOD) && !sample_index &&
+                         nir_src_is_const(nir_src_for_ssa(lod)) &&
+                         !nir_src_as_uint(nir_src_for_ssa(lod));
+
    unsigned smp_desc = ia ? PCO_IA_SAMPLER : PCO_POINT_SAMPLER;
    nir_def *smp_state = nir_load_smp_state_pco(b,
                                                ROGUE_NUM_TEXSTATE_DWORDS,
-                                               nir_imm_int(b, 0),
+                                               nir_imm_int(b, !ia && lod_zero),
                                                .desc_set = smp_desc,
                                                .binding = smp_desc);
 
@@ -1971,12 +1984,8 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       }
    }
 
-   /* The input attachment sampler pins the LOD at zero already. */
-   if (ia && !PCO_DEBUG(PPLOD) && !params.addr_lo && !sample_index &&
-       nir_src_is_const(nir_src_for_ssa(lod)) &&
-       !nir_src_as_uint(nir_src_for_ssa(lod))) {
+   if (lod_zero && !params.addr_lo)
       params.lod_zero = true;
-   }
 
    nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
 
