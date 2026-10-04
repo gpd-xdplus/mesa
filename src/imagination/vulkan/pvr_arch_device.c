@@ -1112,10 +1112,13 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);
-   if (device->vk.mem_cache)
-      vk_pipeline_cache_destroy(device->vk.mem_cache, &device->vk.alloc);
+   /* The shared cache's objects may be weakly owned by the memory cache,
+    * which their last unref looks up: it has to outlive them.
+    */
    if (device->pcache_shared)
       vk_pipeline_cache_destroy(device->pcache_shared, &device->vk.alloc);
+   if (device->vk.mem_cache)
+      vk_pipeline_cache_destroy(device->vk.mem_cache, &device->vk.alloc);
    simple_mtx_destroy(&device->pcache_shared_mtx);
    if (device->scache)
       _mesa_hash_table_destroy(device->scache, pvr_scache_entry_free);
