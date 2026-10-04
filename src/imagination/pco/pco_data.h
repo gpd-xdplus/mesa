@@ -286,6 +286,8 @@ typedef struct _pco_common_data {
    bool image_sliced_view_of_3d;
    bool sampler_2d_view_of_3d; /** Sampled 2D views of 3D images. */
    bool multiview;
+   /* No sampler needs the custom border colour blend. */
+   bool no_border_blend;
 } pco_common_data;
 
 /** PCO shader data. */

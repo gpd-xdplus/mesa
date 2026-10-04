@@ -55,6 +55,7 @@
 #include "pvr_nir_lower_ycbcr.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
+#include "pvr_pipeline_hints.h"
 #include "pvr_precomp.h"
 #include "pvr_robustness.h"
 #include "pvr_sampler.h"
@@ -2312,6 +2313,25 @@ static void pvr_postprocess_shader_data(pco_data *data,
    /* TODO: common things, like large constants being put into shareds. */
 }
 
+/* The shader blend of custom border colours on compressed formats is only
+ * needed where such a sampler can exist.
+ */
+static bool pvr_pipeline_no_border_blend(const struct pvr_device *device,
+                                         const void *pCreateInfo)
+{
+   const VkBaseInStructure *base = pCreateInfo;
+
+   if (!device->vk.enabled_features.customBorderColors)
+      return true;
+
+   for (const VkBaseInStructure *ext = base->pNext; ext; ext = ext->pNext) {
+      if (ext->sType == VK_STRUCTURE_TYPE_PIPELINE_HINTS_PVR)
+         return ((const VkPipelineHintsPVR *)ext)->noCompressedCustomBorder;
+   }
+
+   return false;
+}
+
 static void pvr_early_init_shader_data(pco_data *data,
                                        nir_shader *nir,
                                        const void *pCreateInfo,
@@ -2357,6 +2377,9 @@ static void pvr_early_init_shader_data(pco_data *data,
 
    data->common.image_sliced_view_of_3d =
       device->vk.enabled_features.imageSlicedViewOf3D;
+   data->common.no_border_blend =
+      pvr_pipeline_no_border_blend(device, pCreateInfo);
+
    data->common.api_stage = nir->info.stage;
 
    switch (nir->info.stage) {
@@ -3404,6 +3427,7 @@ static void pvr_graphics_state_hash(struct mesa_blake3 *ctx_ptr,
       device->vk.enabled_features.image2DViewOf3D,
       device->vk.enabled_features.sampler2DViewOf3D,
       device->vk.enabled_features.transformFeedback,
+      pvr_pipeline_no_border_blend(device, info),
    };
    _mesa_blake3_update(&ctx, features, sizeof(features));
 
@@ -5195,6 +5219,7 @@ static void pvr_compute_pipeline_key(const struct pvr_device *device,
       device->vk.enabled_features.nullDescriptor,
       device->vk.enabled_features.image2DViewOf3D,
       device->vk.enabled_features.sampler2DViewOf3D,
+      pvr_pipeline_no_border_blend(device, info),
    };
    _mesa_blake3_update(&ctx, features, sizeof(features));
 
