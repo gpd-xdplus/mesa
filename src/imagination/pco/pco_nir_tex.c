@@ -616,6 +616,9 @@ static bool lower_tex_border(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
 bool pco_nir_lower_tex_border(nir_shader *shader)
 {
+   if (PCO_DEBUG(NO_BORDER_BLEND))
+      return false;
+
    return nir_shader_tex_pass(shader, lower_tex_border, nir_metadata_none, NULL);
 }
 
