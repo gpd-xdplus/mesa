@@ -3412,7 +3412,6 @@ init_driver_workarounds(struct zink_screen *screen)
    case VK_DRIVER_ID_MESA_TURNIP:
    case VK_DRIVER_ID_MESA_PANVK:
    case VK_DRIVER_ID_MESA_V3DV:
-   case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
    case VK_DRIVER_ID_IMAGINATION_PROPRIETARY:
    case VK_DRIVER_ID_QUALCOMM_PROPRIETARY:
    case VK_DRIVER_ID_BROADCOM_PROPRIETARY:
@@ -3432,6 +3431,9 @@ init_driver_workarounds(struct zink_screen *screen)
       screen->driver_workarounds.xfb_vertex_fetch_ordered = true;
    }
 
+   /* Not pvr: the driver thread would wait for each render pass to be
+    * recorded before it starts on it, and the renders gain nothing.
+    */
    if (zink_debug & ZINK_DEBUG_RP)
       screen->driver_workarounds.track_renderpasses = true;
    else if (zink_debug & ZINK_DEBUG_NORP)
