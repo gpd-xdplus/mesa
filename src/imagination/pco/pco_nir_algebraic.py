@@ -30,7 +30,19 @@ def lowered_fround_even(src):
    res = ('fcopysign_pco', result_temp, src)
    return res
 
-lower_algebraic.append((('fround_even', a), lowered_fround_even(a)))
+# The pck that converts to an integer rounds to nearest even by itself, so a
+# rounding that only feeds conversions is not lowered.
+lower_algebraic.extend([
+   (('f2i32', ('fround_even', 'a@32')), ('f2i32_rtne', a)),
+   (('f2u32', ('fround_even', 'a@32')), ('f2u32_rtne', a)),
+   (('f2i32', ('bcsel', 'c', ('fround_even', 'a@32'), b)), ('bcsel', 'c', ('f2i32_rtne', a), ('f2i32', b))),
+   (('f2i32', ('bcsel', 'c', b, ('fround_even', 'a@32'))), ('bcsel', 'c', ('f2i32', b), ('f2i32_rtne', a))),
+   (('f2u32', ('bcsel', 'c', ('fround_even', 'a@32'), b)), ('bcsel', 'c', ('f2u32_rtne', a), ('f2u32', b))),
+   (('f2u32', ('bcsel', 'c', b, ('fround_even', 'a@32'))), ('bcsel', 'c', ('f2u32', b), ('f2u32_rtne', a))),
+   # The conversion truncates, and a negative value has no unsigned result.
+   (('f2u32', ('ffloor', 'a@32')), ('f2u32', a)),
+   (('fround_even(pco_fround_even_needs_lowering)', a), lowered_fround_even(a)),
+])
 
 # Since fceil/ffloor preserve signed-zero, this ftrunc lowering does so too.
 lower_ftrunc = [
