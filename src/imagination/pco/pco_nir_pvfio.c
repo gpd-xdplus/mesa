@@ -560,6 +560,64 @@ static bool fs_can_kill(nir_shader *shader)
    return false;
 }
 
+/* The demote conditions accumulated up to the cursor. Unlike
+ * is_helper_invocation, this leaves out instances that started as helpers.
+ */
+static nir_def *build_killed(nir_builder *b)
+{
+   nir_cursor cursor = b->cursor;
+   nir_variable *killed =
+      nir_local_variable_create(b->impl, glsl_bool_type(), "pco_killed");
+
+   b->cursor = nir_before_impl(b->impl);
+   nir_store_var(b, killed, nir_imm_false(b), 1);
+
+   nir_foreach_block (block, b->impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         b->cursor = nir_before_instr(instr);
+         if (intr->intrinsic == nir_intrinsic_demote) {
+            nir_store_var(b, killed, nir_imm_true(b), 1);
+         } else if (intr->intrinsic == nir_intrinsic_demote_if) {
+            nir_store_var(b,
+                          killed,
+                          nir_ior(b, nir_load_var(b, killed), intr->src[0].ssa),
+                          1);
+         }
+      }
+   }
+
+   b->cursor = cursor;
+   return nir_load_var(b, killed);
+}
+
+static bool fs_reads_helper(nir_shader *shader)
+{
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_is_helper_invocation:
+            case nir_intrinsic_load_helper_invocation:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
 static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 {
    nir_shader *shader = b->shader;
@@ -603,8 +661,11 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    /* Only a shader that can kill fragments needs the discard feedback, which
     * makes the object punch-through.
     */
-   nir_def *discard_cond =
-      fs_can_kill(shader) ? nir_is_helper_invocation(b, 1) : NULL;
+   nir_def *discard_cond = NULL;
+   if (fs_can_kill(shader) && !shader->info.fs.early_fragment_tests) {
+      discard_cond = fs_reads_helper(shader) ? nir_is_helper_invocation(b, 1)
+                                             : build_killed(b);
+   }
 
    /* Drop depth writes and discard cond if early fragment tests. */
    if (shader->info.fs.early_fragment_tests) {
