@@ -597,6 +597,218 @@ static unsigned lower_bit_size_cb(const nir_instr *instr, UNUSED void *data)
    return 0;
 }
 
+/* Largest constant array pco_nir_pack_const_int_arrays handles, in words. */
+#define PCO_PACKED_ARRAY_MAX_WORDS 4U
+
+struct packed_array {
+   nir_variable *var;
+   int32_t values[32 * PCO_PACKED_ARRAY_MAX_WORDS];
+   BITSET_DECLARE(written, 32 * PCO_PACKED_ARRAY_MAX_WORDS);
+   unsigned length;
+   bool ok;
+};
+
+static struct packed_array *
+find_packed_array(struct packed_array *arrays, unsigned count, nir_variable *var)
+{
+   for (unsigned u = 0; u < count; ++u)
+      if (arrays[u].var == var)
+         return &arrays[u];
+
+   return NULL;
+}
+
+/**
+ * \brief Reads small constant integer arrays out of immediates.
+ *
+ * A local array of 32-bit integers that is only written with constants, once
+ * per element, and only read through an index, is otherwise lowered to an
+ * if-else tree: one compare and one select per element on every read. Its
+ * values, less their minimum, are packed into a few immediate words instead,
+ * and a read is a word select, a shift, a mask and an add.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+static bool pco_nir_pack_const_int_arrays(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   struct packed_array *arrays = NULL;
+   unsigned count = 0;
+   bool progress = false;
+
+   nir_foreach_function_temp_variable (var, impl) {
+      const struct glsl_type *type = var->type;
+      if (!glsl_type_is_array(type) ||
+          !glsl_type_is_scalar(glsl_get_array_element(type)) ||
+          !glsl_type_is_integer_32(glsl_get_array_element(type)) ||
+          glsl_get_length(type) < 4 ||
+          glsl_get_length(type) > 32 * PCO_PACKED_ARRAY_MAX_WORDS) {
+         continue;
+      }
+
+      arrays = reralloc(shader, arrays, struct packed_array, count + 1);
+      arrays[count] = (struct packed_array){
+         .var = var,
+         .length = glsl_get_length(type),
+         .ok = true,
+      };
+      ++count;
+   }
+
+   if (!count)
+      return false;
+
+   /* Every deref of a candidate must be var -> array[index] -> load, or a
+    * store of a constant to a constant index, each element once and in the
+    * start block.
+    */
+   nir_block *start = nir_start_block(impl);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         nir_variable *var = nir_deref_instr_get_variable(deref);
+         struct packed_array *array =
+            var ? find_packed_array(arrays, count, var) : NULL;
+         if (!array)
+            continue;
+
+         if (deref->deref_type == nir_deref_type_var) {
+            nir_foreach_use_including_if (use, &deref->def) {
+               if (nir_src_is_if(use) ||
+                   nir_src_use_instr(use)->type != nir_instr_type_deref ||
+                   nir_instr_as_deref(nir_src_use_instr(use))->deref_type !=
+                      nir_deref_type_array) {
+                  array->ok = false;
+               }
+            }
+            continue;
+         }
+
+         if (deref->deref_type != nir_deref_type_array) {
+            array->ok = false;
+            continue;
+         }
+
+         nir_foreach_use_including_if (use, &deref->def) {
+            if (nir_src_is_if(use) ||
+                nir_src_use_instr(use)->type != nir_instr_type_intrinsic) {
+               array->ok = false;
+               continue;
+            }
+
+            nir_intrinsic_instr *intr =
+               nir_instr_as_intrinsic(nir_src_use_instr(use));
+            if (intr->intrinsic == nir_intrinsic_load_deref)
+               continue;
+
+            if (intr->intrinsic != nir_intrinsic_store_deref ||
+                intr->instr.block != start ||
+                !nir_src_is_const(deref->arr.index) ||
+                !nir_src_is_const(intr->src[1]) ||
+                nir_src_as_uint(deref->arr.index) >= array->length ||
+                BITSET_TEST(array->written,
+                            nir_src_as_uint(deref->arr.index))) {
+               array->ok = false;
+               continue;
+            }
+
+            unsigned index = nir_src_as_uint(deref->arr.index);
+            BITSET_SET(array->written, index);
+            array->values[index] = nir_src_as_int(intr->src[1]);
+         }
+      }
+   }
+
+   nir_builder b = nir_builder_create(impl);
+
+   for (unsigned u = 0; u < count; ++u) {
+      struct packed_array *array = &arrays[u];
+      if (!array->ok)
+         continue;
+
+      int32_t lo = INT32_MAX, hi = INT32_MIN;
+      bool complete = true;
+      for (unsigned e = 0; e < array->length; ++e) {
+         complete &= BITSET_TEST(array->written, e);
+         lo = MIN2(lo, array->values[e]);
+         hi = MAX2(hi, array->values[e]);
+      }
+
+      uint64_t range = (int64_t)hi - (int64_t)lo;
+      if (!complete || range > UINT16_MAX)
+         continue;
+
+      /* Field width: a power of two, so the shift is a shift of the index. */
+      unsigned bits = MAX2(util_next_power_of_two(util_logbase2_64(range) + 1), 1);
+      unsigned per_word = 32 / bits;
+      unsigned words = DIV_ROUND_UP(array->length, per_word);
+      if (words > PCO_PACKED_ARRAY_MAX_WORDS)
+         continue;
+
+      uint32_t packed[PCO_PACKED_ARRAY_MAX_WORDS] = { 0 };
+      for (unsigned e = 0; e < array->length; ++e) {
+         packed[e / per_word] |= (uint32_t)(array->values[e] - lo)
+                                 << ((e % per_word) * bits);
+      }
+
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_deref &&
+                intr->intrinsic != nir_intrinsic_store_deref) {
+               continue;
+            }
+
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (nir_deref_instr_get_variable(deref) != array->var)
+               continue;
+
+            if (intr->intrinsic == nir_intrinsic_store_deref) {
+               nir_instr_remove(instr);
+               continue;
+            }
+
+            b.cursor = nir_before_instr(instr);
+            nir_def *index = nir_u2u32(&b, deref->arr.index.ssa);
+            nir_def *word = nir_imm_int(&b, packed[0]);
+            if (words > 1) {
+               nir_def *word_index =
+                  nir_ushr_imm(&b, index, util_logbase2(per_word));
+               for (unsigned w = 1; w < words; ++w) {
+                  word = nir_bcsel(&b,
+                                   nir_ieq_imm(&b, word_index, w),
+                                   nir_imm_int(&b, packed[w]),
+                                   word);
+               }
+            }
+
+            nir_def *shift =
+               nir_ishl_imm(&b,
+                            nir_iand_imm(&b, index, per_word - 1),
+                            util_logbase2(bits));
+            nir_def *value =
+               nir_iand_imm(&b, nir_ushr(&b, word, shift), BITFIELD_MASK(bits));
+            value = nir_iadd_imm(&b, value, lo);
+
+            nir_def_replace(&intr->def, value);
+         }
+      }
+
+      progress = true;
+   }
+
+   ralloc_free(arrays);
+
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 /* Dword-sized memory access through 2x32 addresses, 32-bit small ints. */
 static void lower_mem_access(nir_shader *nir)
 {
@@ -805,6 +1017,8 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                glsl_get_natural_size_align_bytes,
                glsl_get_word_size_align_bytes);
    }
+
+   NIR_PASS(_, nir, pco_nir_pack_const_int_arrays);
 
    NIR_PASS(_,
             nir,
