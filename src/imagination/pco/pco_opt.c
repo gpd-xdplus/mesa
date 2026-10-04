@@ -403,6 +403,14 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
    /* Memory accesses stall forever on an operand read from shared registers. */
    if (pco_ref_is_reg(*from) &&
        pco_ref_get_reg_class(*from) == PCO_REG_CLASS_SHARED) {
+      /* Past sh255 a shared register is read through an index register,
+       * which integer multiply-adds get wrong: only moves read those.
+       */
+      if (from->val > 255 && to_instr->op != PCO_OP_MBYP &&
+          to_instr->op != PCO_OP_VEC) {
+         return false;
+      }
+
       switch (to_instr->op) {
       case PCO_OP_LD:
       case PCO_OP_LD_REGBL:
