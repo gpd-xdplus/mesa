@@ -79,6 +79,7 @@ enum pco_debug {
    PCO_DEBUG_CAS_MUTEX = BITFIELD64_BIT(12),
    PCO_DEBUG_PPLOD = BITFIELD64_BIT(13),
    PCO_DEBUG_TAO_ARRAY = BITFIELD64_BIT(14),
+   PCO_DEBUG_NO_ALU_PAIR = BITFIELD64_BIT(15),
 };
 
 extern uint64_t pco_debug;
@@ -1821,6 +1822,7 @@ bool pco_end(pco_shader *shader);
 bool pco_group_instrs(pco_shader *shader);
 bool pco_index(pco_shader *shader, bool skip_ssa);
 bool pco_opt_comp_only_vecs(pco_shader *shader);
+bool pco_opt_pair_alu(pco_shader *shader);
 bool pco_nir_compute_instance_check(nir_shader *shader);
 bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer);
 bool pco_nir_link_multiview(nir_shader *producer,
