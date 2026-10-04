@@ -4063,6 +4063,17 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
  * \param[in] alu The nir alu instruction.
  * \return The PCO instruction.
  */
+/* A constant width of 1 to 31 bits needs no guard for the empty field. */
+static bool const_bitfield_width(nir_alu_instr *alu, unsigned src)
+{
+   if (!nir_src_is_const(alu->src[src].src))
+      return false;
+
+   unsigned bits = nir_src_comp_as_uint(alu->src[src].src,
+                                        alu->src[src].swizzle[0]) & 0x3f;
+   return bits >= 1 && bits <= 31;
+}
+
 static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 {
    const nir_op_info *info = &nir_op_infos[alu->op];
@@ -4364,6 +4375,11 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_ibitfield_extract: {
+      if (const_bitfield_width(alu, 2)) {
+         instr = pco_ibfe(&tctx->b, dest, src[0], src[1], src[2]);
+         break;
+      }
+
       pco_ref bfe = pco_ref_new_ssa32(tctx->func);
       pco_ibfe(&tctx->b, bfe, src[0], src[1], src[2]);
       instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
@@ -4371,6 +4387,11 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    }
 
    case nir_op_ubitfield_extract: {
+      if (const_bitfield_width(alu, 2)) {
+         instr = pco_ubfe(&tctx->b, dest, src[0], src[1], src[2]);
+         break;
+      }
+
       pco_ref bfe = pco_ref_new_ssa32(tctx->func);
       pco_ubfe(&tctx->b, bfe, src[0], src[1], src[2]);
       instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
@@ -4378,6 +4399,11 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    }
 
    case nir_op_bitfield_insert: {
+      if (const_bitfield_width(alu, 3)) {
+         instr = pco_bfi(&tctx->b, dest, src[0], src[1], src[2], src[3]);
+         break;
+      }
+
       pco_ref bfi = pco_ref_new_ssa32(tctx->func);
       pco_bfi(&tctx->b, bfi, src[0], src[1], src[2], src[3]);
       instr = pco_bcsel(&tctx->b, dest, src[3], bfi, src[0]);
