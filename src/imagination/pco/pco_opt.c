@@ -736,7 +736,7 @@ bool pco_shrink_vecs(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_instr_in_func (vec, func) {
+      pco_foreach_instr_in_func_safe (vec, func) {
          if (vec->op != PCO_OP_VEC)
             continue;
 
@@ -774,14 +774,30 @@ bool pco_shrink_vecs(pco_shader *shader)
          while (chans_kept < chans_used)
             chans_kept += pco_ref_get_chans(vec->src[srcs_kept++]);
 
-         /* Whole vec used, skip. */
-         if (srcs_kept == vec->num_srcs)
-            continue;
-
          /* Update the vec. */
-         vec->num_srcs = srcs_kept;
-         *pdest = pco_ref_chans(*pdest, chans_kept);
+         if (srcs_kept != vec->num_srcs) {
+            vec->num_srcs = srcs_kept;
+            *pdest = pco_ref_chans(*pdest, chans_kept);
+            progress = true;
+         }
 
+         /* A vec of one whole SSA source is that source: users read it. */
+         pco_ref src = vec->src[0];
+         if (vec->num_srcs != 1 || !pco_ref_is_ssa(src) ||
+             pco_ref_has_mods_set(src) ||
+             pco_ref_get_chans(src) != pco_ref_get_chans(*pdest) ||
+             pco_ref_get_bits(src) != pco_ref_get_bits(*pdest)) {
+            continue;
+         }
+
+         pco_foreach_instr_in_func_from (instr, vec) {
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               if (psrc->val == pdest->val)
+                  psrc->val = src.val;
+            }
+         }
+
+         pco_instr_delete(vec);
          progress = true;
       }
    }
