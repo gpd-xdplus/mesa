@@ -3217,6 +3217,38 @@ group_map(O_MBYP2,
    ]
 )
 
+for (_a, _b), _pair in ALU_PAIRS.items():
+   _na = _a.num_srcs
+   _nb = _b.num_srcs
+   group_map(_pair,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p1'),
+         ('olchk', OM_OLCHK),
+         ('w1p', True),
+         ('w0p', True),
+         ('cc', OM_EXEC_CND),
+         ('end', OM_END),
+         ('atom', OM_ATOM),
+         ('rpt', OM_RPT)
+      ]),
+      enc_ops=[
+         ('0', _a, [DEST(0)], [SRC(i) for i in range(_na)],
+          [(OM_SAT, OM_SAT)] if OM_SAT in _a.op_mods else []),
+         ('1', _b, [DEST(1)], [SRC(_na + i) for i in range(_nb)],
+          [(OM_SAT, OM_SAT)] if OM_SAT in _b.op_mods else [])
+      ],
+      srcs=[(f's[{i}]', ('0', SRC(i)), f's{i}') for i in range(_na)] +
+           [(f's[{3 + i}]', ('1', SRC(i)), f's{3 + i}') for i in range(_nb)],
+      iss=[
+         ('is[4]', 'ft0'),
+         ('is[5]', 'ft1'),
+      ],
+      dests=[
+         ('w[0]', ('0', DEST(0)), 'ft0'),
+         ('w[1]', ('1', DEST(0)), 'ft1'),
+      ]
+   )
+
 group_map(O_UVSW_WRITE,
    hdr=(I_IGRP_HDR_MAIN, [
       ('oporg', 'be'),
