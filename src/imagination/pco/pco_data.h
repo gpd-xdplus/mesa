@@ -111,6 +111,9 @@ typedef struct _pco_fs_data {
 
    gl_varying_slot view_index_slot;
 
+   /** No stage ahead of the fragment shader can pick a layer. */
+   bool single_layer;
+
    struct {
       bool w; /** Whether the shader uses pos.w. */
       bool z; /** Whether the shader uses pos.z */

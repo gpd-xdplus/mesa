@@ -1851,10 +1851,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       frag_coords = nir_f2i32(b, frag_coords);
       coords = nir_iadd(b, frag_coords, coords);
 
-      nir_def *layer = nir_load_layer_id(b);
+      nir_def *layer = NULL;
 
       /* Use the view index instead if we're in multiview. */
-      if (data->common.multiview) {
+      if (!data->common.multiview) {
+         if (!data->fs.single_layer)
+            layer = nir_load_layer_id(b);
+      } else {
          assert(data->fs.view_index_slot >= VARYING_SLOT_VAR0 &&
                 data->fs.view_index_slot < VARYING_SLOT_MAX);
          layer = nir_load_input(b,
@@ -1876,9 +1879,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          view_index_var->data.interpolation = INTERP_MODE_FLAT;
       }
 
-      coords = nir_pad_vector(b, coords, 3);
-      coords = nir_vector_insert_imm(b, coords, layer, 2);
-      is_array = true;
+      /* Only layer 0 can be rendered: a plain 2D fetch of the view. */
+      if (layer) {
+         coords = nir_pad_vector(b, coords, 3);
+         coords = nir_vector_insert_imm(b, coords, layer, 2);
+         is_array = true;
+      }
    } else if (data->common.image_2d_view_of_3d &&
               image_dim == GLSL_SAMPLER_DIM_2D && !is_array) {
       image_dim = GLSL_SAMPLER_DIM_3D;

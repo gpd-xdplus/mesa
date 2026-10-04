@@ -4615,6 +4615,13 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
                nir_pvr_lower_ycbcr_tex,
                lookup_ycbcr_conversion,
                &ycbcr_state);
+      if (stage == MESA_SHADER_FRAGMENT && !xfb) {
+         const nir_shader *last =
+            nir_shaders[tess ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX];
+         shader_data[stage].fs.single_layer =
+            last && !(last->info.outputs_written & VARYING_BIT_LAYER);
+      }
+
       pco_lower_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
 
       pco_postprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
