@@ -747,10 +747,23 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                         tex->is_array;
    bool is_2d_view_of_3d = false;
 
+   /* A buffer fetch past the view's last texel reads zero. */
+   nir_def *buf_in_bounds = NULL;
+
    /* Special case, override buffers to be 2D. */
    if ((tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) &&
        tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
       assert(!tex_src_is_float(tex, nir_tex_src_coord));
+
+      nir_def *buf_meta = nir_load_tex_meta_pco(b,
+                                                PCO_IMAGE_META_COUNT,
+                                                tex_elem,
+                                                .desc_set = tex_desc_set,
+                                                .binding = tex_binding);
+      buf_in_bounds =
+         nir_ult(b,
+                 tex_srcs[nir_tex_src_coord],
+                 nir_channel(b, buf_meta, PCO_IMAGE_META_BUFFER_ELEMS));
 
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       params.sampler_dim = tex->sampler_dim;
@@ -1045,6 +1058,10 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
       result = lower_tex_shadow(b, result, comparator, compare_op);
    }
+
+   if (buf_in_bounds)
+      result = nir_bcsel(b, buf_in_bounds, result, nir_imm_zero(b, result->num_components, result->bit_size));
+
    nir_def_rewrite_uses(&tex->def, result);
    return true;
 }
@@ -1863,8 +1880,23 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                                .desc_set = smp_desc,
                                                .binding = smp_desc);
 
+   /* A buffer load past the view's last texel reads zero. */
+   nir_def *buf_in_bounds = NULL;
+
    /* Special case, override buffers to be 2D. */
    if (image_dim == GLSL_SAMPLER_DIM_BUF) {
+      if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+         nir_def *buf_meta = nir_load_tex_meta_pco(b,
+                                                   PCO_IMAGE_META_COUNT,
+                                                   elem,
+                                                   .desc_set = desc_set,
+                                                   .binding = binding);
+         buf_in_bounds =
+            nir_ult(b,
+                    nir_channel(b, coords, 0),
+                    nir_channel(b, buf_meta, PCO_IMAGE_META_BUFFER_ELEMS));
+      }
+
       image_dim = GLSL_SAMPLER_DIM_2D;
       coords = nir_vec2(b,
                         nir_umod_imm(b, coords, 8192),
@@ -2022,7 +2054,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
 
    if (is_load) {
-      nir_def_rewrite_uses(&intr->def, &smp->def);
+      nir_def *loaded = &smp->def;
+      if (buf_in_bounds) {
+         loaded = nir_bcsel(b, buf_in_bounds, loaded,
+                            nir_imm_zero(b, loaded->num_components, loaded->bit_size));
+      }
+      nir_def_rewrite_uses(&intr->def, loaded);
       nir_instr_remove(&intr->instr);
       return true;
    }
