@@ -99,9 +99,14 @@ static void pvr_image_plane_init_physical_extent(
       assert(image->memlayout == PVR_MEMLAYOUT_LINEAR);
       plane->physical_extent = image->vk.extent;
 
-      /* Align the image for being rendered to (written by the PBE). */
+      /* Align the image for being rendered to (written by the PBE); a
+       * subsampled plane keeps that alignment after the division.
+       */
+      unsigned subsample = 1;
+      for (unsigned p = 0; ycbcr_info && p < ycbcr_info->n_planes; p++)
+         subsample = MAX2(subsample, ycbcr_info->planes[p].denominator_scales[0]);
       plane->physical_extent.width =
-         align(plane->physical_extent.width, pbe_stride_align);
+         align(plane->physical_extent.width, pbe_stride_align * subsample);
 
       if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
          const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
