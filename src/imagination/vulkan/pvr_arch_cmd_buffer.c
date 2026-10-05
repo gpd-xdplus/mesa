@@ -6605,21 +6605,18 @@ static VkResult pvr_setup_descriptor_mappings_for(
       unsigned num_clusters = PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 0U);
       assert(num_clusters);
 
-      /* If each workgroup doesn't fit in a slot, then we run one wg per
-       * cluster, so allocate memory for each cluster.
-       */
-      unsigned global_shmem_size = data->cs.shmem.count * num_clusters;
-
-      /* If each workgroup _does_ fit in a slot, then we can run one wg
-       * per slot, so ensure the buffer has enough space for each slot
-       * running simultaneously.
+      /* A workgroup that fits in a slot takes its slot's region; a wider
+       * one takes one of PCO_GLOBAL_SHMEM_REGIONS by workgroup ID.
        */
       unsigned local_size = data->cs.workgroup_size[0] *
                             data->cs.workgroup_size[1] *
                             data->cs.workgroup_size[2];
 
+      unsigned global_shmem_size = data->cs.shmem.count;
       if (local_size <= ROGUE_MAX_INSTANCES_PER_TASK)
-         global_shmem_size *= usc_slots;
+         global_shmem_size *= num_clusters * usc_slots;
+      else
+         global_shmem_size *= PCO_GLOBAL_SHMEM_REGIONS;
 
       /* Allocate the shmem buffer. */
       struct pvr_suballoc_bo *global_shmem_bo;
