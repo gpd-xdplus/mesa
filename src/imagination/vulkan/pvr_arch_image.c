@@ -220,7 +220,10 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    /* Create an additional texture state for cube type if storage
     * usage flag is set.
     */
-   if (info.is_cube && image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+   /* Separate stencil usage counts for any view that may see stencil. */
+   const VkImageUsageFlags usage = image->vk.usage | image->vk.stencil_usage;
+
+   if (info.is_cube && usage & VK_IMAGE_USAGE_STORAGE_BIT) {
       info.tex_state_type = PVR_TEXTURE_STATE_STORAGE;
 
       result =
@@ -231,7 +234,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
          goto err_vk_image_view_destroy;
    }
 
-   if (image->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) {
+   if (usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) {
       /* Attachment state is created as if the mipmaps are not supported, so the
        * baselevel is set to zero and num_mip_levels is set to 1. Which gives an
        * impression that this is the only level in the image. This also requires
