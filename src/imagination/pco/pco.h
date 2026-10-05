@@ -36,6 +36,11 @@ void pco_ctx_set_cas_lock_addr(pco_ctx *ctx, uint64_t addr);
 
 /* Lock words the emulated compare-and-swap hashes addresses into. */
 #define PCO_CAS_LOCK_COUNT 1024U
+
+/* Global shared memory regions for workgroups wider than a task; far more
+ * than the core can hold resident at once.
+ */
+#define PCO_GLOBAL_SHMEM_REGIONS 64U
 void pco_ctx_update_dev_info(pco_ctx *ctx,
                              const struct pvr_device_info *dev_info);
 const struct spirv_to_nir_options *pco_spirv_options(void);

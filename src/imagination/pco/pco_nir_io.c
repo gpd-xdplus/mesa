@@ -127,18 +127,25 @@ static bool lower_shared_io_to_global(nir_builder *b,
 
    b->cursor = nir_before_instr(&intr->instr);
 
-   /* If each wg fits inside a slot, then we run one wg per _slot_, so:
+   /* A wg that fits inside a slot runs in one slot, so:
     *
     * wg_idx = (cluster_num * slots_per_cluster) + slot_num
     *
-    * otherwise if > 1 slot is required, we run one wg per _cluster_:
-    *
-    * wg_idx = cluster_num
+    * A larger one spans slots, and a cluster runs several at once: each takes
+    * the region of its flattened workgroup ID, modulo the region count.
     */
-   nir_def *wg_idx = nir_load_cluster_num_pco(b);
+   nir_def *wg_idx;
    if (local_size <= ROGUE_MAX_INSTANCES_PER_TASK) {
-      wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
+      wg_idx = nir_imul_imm(b, nir_load_cluster_num_pco(b), usc_slots);
       wg_idx = nir_iadd(b, wg_idx, nir_load_slot_num_pco(b));
+   } else {
+      nir_def *id = nir_load_workgroup_id(b);
+      nir_def *num = nir_load_num_workgroups(b);
+      wg_idx = nir_imul(b, nir_channel(b, id, 2), nir_channel(b, num, 1));
+      wg_idx = nir_iadd(b, wg_idx, nir_channel(b, id, 1));
+      wg_idx = nir_imul(b, wg_idx, nir_channel(b, num, 0));
+      wg_idx = nir_iadd(b, wg_idx, nir_channel(b, id, 0));
+      wg_idx = nir_umod_imm(b, wg_idx, PCO_GLOBAL_SHMEM_REGIONS);
    }
 
    nir_src *offset_src = nir_get_io_offset_src(intr);
@@ -167,13 +174,48 @@ static bool lower_shared_io_to_global(nir_builder *b,
    }
 
    case nir_intrinsic_store_shared: {
+      /* idf: each store lands before the next instruction, so a barrier's
+       * arrival cannot overtake the data it publishes.
+       */
       nir_def *value = intr->src[0].ssa;
-      nir_store_global_2x32(b,
-                            value,
-                            addr,
-                            .write_mask = nir_intrinsic_write_mask(intr),
-                            .align_mul = nir_intrinsic_align_mul(intr),
-                            .align_offset = nir_intrinsic_align_offset(intr));
+      if (value->bit_size != 32) {
+         nir_store_global_2x32(b,
+                               value,
+                               addr,
+                               .write_mask = nir_intrinsic_write_mask(intr),
+                               .align_mul = nir_intrinsic_align_mul(intr),
+                               .align_offset = nir_intrinsic_align_offset(intr));
+         nir_instr_remove(&intr->instr);
+         break;
+      }
+
+      unsigned mask = nir_intrinsic_write_mask(intr);
+      if (mask == BITFIELD_MASK(value->num_components)) {
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS] = {
+            nir_channel(b, addr, 0),
+            nir_channel(b, addr, 1),
+         };
+         for (unsigned c = 0; c < value->num_components; c++)
+            comps[2 + c] = nir_channel(b, value, c);
+         nir_dma_st_pco(b,
+                        nir_vec(b, comps, 2 + value->num_components),
+                        .flags = 1);
+         nir_instr_remove(&intr->instr);
+         break;
+      }
+
+      u_foreach_bit (c, mask) {
+         nir_def *caddr = nir_uadd64_32(b,
+                                        nir_channel(b, addr, 0),
+                                        nir_channel(b, addr, 1),
+                                        nir_imm_int(b, c * 4));
+         nir_dma_st_pco(b,
+                        nir_vec3(b,
+                                 nir_channel(b, caddr, 0),
+                                 nir_channel(b, caddr, 1),
+                                 nir_channel(b, value, c)),
+                        .flags = 1);
+      }
 
       nir_instr_remove(&intr->instr);
       break;
