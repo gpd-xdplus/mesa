@@ -31,6 +31,7 @@
 #include "util/format/u_format.h"
 #include "util/macros.h"
 
+#include <math.h>
 #include <stdbool.h>
 
 /* Operand select codes of the extended/U8 form. */
@@ -259,6 +260,32 @@ static bool set_channel(struct blend_ctx *ctx,
           set_factor(ctx, in, df_pos, df, chan, alpha);
 }
 
+/* The SOP's factors are F16: only sampled texels, varyings and constants in
+ * its normal range go there (a uniform scale such as 1/65535 flushes to zero).
+ */
+static bool f16_safe_factor(nir_scalar s)
+{
+   if (nir_scalar_is_const(s)) {
+      float v = fabsf(nir_scalar_as_float(s));
+      return v == 0.0f || (v >= 0x1p-14f && v <= 65504.0f);
+   }
+
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fsat)
+      return true;
+
+   if (!nir_scalar_is_intrinsic(s))
+      return false;
+
+   switch (nir_scalar_intrinsic_op(s)) {
+   case nir_intrinsic_smp_pco:
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool blend_replace(const nir_lower_blend_channel *c)
 {
    return c->func == PIPE_BLEND_ADD && c->src_factor == PIPE_BLENDFACTOR_ONE &&
@@ -474,7 +501,9 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
       for (unsigned c = 0; c < src->num_components && c < 4; ++c) {
          nir_scalar s = nir_scalar_resolved(src, c);
          if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul ||
-             s.def->bit_size != 32) {
+             s.def->bit_size != 32 ||
+             !f16_safe_factor(nir_scalar_chase_alu_src(s, 0)) ||
+             !f16_safe_factor(nir_scalar_chase_alu_src(s, 1))) {
             continue;
          }
 
