@@ -1210,6 +1210,19 @@ static nir_def *f11_to_f10(nir_builder *b, nir_def *f11)
    return nir_ushr_imm(b, f11, 1);
 }
 
+/* A lone channel packs as the format's first (10-bit) field; the write keeps
+ * word 3's low two bits, so alpha is converted to two bits here.
+ */
+static nir_def *a2_from_float(nir_builder *b, nir_def *a, bool snorm)
+{
+   if (snorm) {
+      a = nir_fmin(b, nir_fmax(b, a, nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f));
+      return nir_iand_imm(b, nir_f2i32(b, nir_fround_even(b, a)), 0x3);
+   }
+
+   return nir_f2u32(b, nir_fround_even(b, nir_fmul_imm(b, nir_fsat(b, a), 3.0)));
+}
+
 static bool
 lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -1437,6 +1450,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                   if (pck_format == PCO_PCK_FORMAT_F111110)
                      chan[2] = f11_to_f10(b, chan[2]);
 
+                  if (pck_format == PCO_PCK_FORMAT_U1010102 ||
+                      pck_format == PCO_PCK_FORMAT_S1010102) {
+                     chan[3] = a2_from_float(b, nir_channel(b, write_data, 3),
+                                             pck_format == PCO_PCK_FORMAT_S1010102);
+                  }
+
                   write_data = nir_vec4(b, chan[0], chan[1], chan[2], chan[3]);
                }
             }
@@ -1490,6 +1509,17 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                       nir_ieq_imm(b, pck_format, PCO_PCK_FORMAT_F111110),
                       f11_to_f10(b, chan_noscale[2]),
                       chan_noscale[2]);
+
+         nir_def *a_u2 = a2_from_float(b, nir_channel(b, write_data, 3), false);
+         nir_def *a_s2 = a2_from_float(b, nir_channel(b, write_data, 3), true);
+         chan_scale[3] = nir_bcsel(
+            b,
+            nir_ieq_imm(b, pck_format, PCO_PCK_FORMAT_U1010102),
+            a_u2,
+            nir_bcsel(b,
+                      nir_ieq_imm(b, pck_format, PCO_PCK_FORMAT_S1010102),
+                      a_s2,
+                      chan_scale[3]));
 
          nir_def *write_data_scale = nir_vec(b, chan_scale, 4);
          nir_def *write_data_noscale = nir_vec(b, chan_noscale, 4);
