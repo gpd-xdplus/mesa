@@ -1762,6 +1762,31 @@ static void pvr_init_fs_blend(pco_data *data,
    }
 }
 
+/* The tile's output registers are emitted whether the shader wrote them or
+ * not: an attachment it leaves alone gets an output the compiler writes back
+ * from the tile.
+ */
+static void pvr_init_fs_unwritten_outputs(pco_data *data, nir_shader *nir)
+{
+   for (unsigned u = 0; u < PVR_MAX_COLOR_ATTACHMENTS; ++u) {
+      gl_frag_result location = FRAG_RESULT_DATA0 + u;
+      enum pipe_format format = data->fs.output_formats[location];
+      if (format == PIPE_FORMAT_NONE || location == data->fs.z_replicate ||
+          nir_find_variable_with_location(nir, nir_var_shader_out, location))
+         continue;
+
+      enum glsl_base_type base = util_format_is_pure_uint(format) ? GLSL_TYPE_UINT
+                                 : util_format_is_pure_sint(format) ? GLSL_TYPE_INT
+                                                                    : GLSL_TYPE_FLOAT;
+      nir_variable *var = nir_variable_create(nir,
+                                              nir_var_shader_out,
+                                              glsl_vector_type(base, 4),
+                                              "unwritten");
+      var->data.location = location;
+      data->fs.unwritten_outputs |= BITFIELD_BIT(u);
+   }
+}
+
 static void pvr_setup_fs_input_attachments(
    pco_data *data,
    nir_shader *nir,
@@ -2208,6 +2233,7 @@ pvr_preprocess_shader_data(pco_data *data,
       }
 
       pvr_init_fs_blend(data, state->cb);
+      pvr_init_fs_unwritten_outputs(data, nir);
       pvr_init_fs_tile_buffers(data);
 
       data->fs.uses.alpha_to_coverage = false;
