@@ -124,6 +124,14 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.format = pCreateInfo->format;
    info.layer_size = plane->layer_size;
 
+   /* A view of one plane starts at that plane, at its own resolution. */
+   if (ycbcr_image && !ycbcr_iview) {
+      const unsigned p = plane - image->planes;
+      info.offset += plane->offset;
+      info.extent.width /= ycbcr_image->planes[p].denominator_scales[0];
+      info.extent.height /= ycbcr_image->planes[p].denominator_scales[1];
+   }
+
    /* A 3D image's slices are twiddled together: address it whole. */
    if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
       info.offset = 0;
