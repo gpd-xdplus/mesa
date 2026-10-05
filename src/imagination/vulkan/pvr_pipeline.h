@@ -290,6 +290,19 @@ pvr_stage_mask(VkPipelineStageFlags2 stage_mask)
       stages |= PVR_PIPELINE_STAGE_GEOM_BIT;
    }
 
+   /* Tessellation, geometry and transform feedback run these stages as
+    * compute jobs ahead of the render.
+    */
+   if (stage_mask & (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT)) {
+      stages |= PVR_PIPELINE_STAGE_COMPUTE_BIT;
+   }
+
    if (stage_mask & (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
