@@ -2883,6 +2883,12 @@ get_stencil_blit_fallback_dsa(struct blitter_context_priv *ctx, unsigned i)
  * requiring stencil writes, updating a single bit per pixel at the time.
  */
 void
+util_blitter_set_transpose(struct blitter_context *blitter, bool transpose)
+{
+   ((struct blitter_context_priv *)blitter)->transpose = transpose;
+}
+
+void
 util_blitter_stencil_fallback(struct blitter_context *blitter,
                               struct pipe_resource *dst,
                               unsigned dst_level,
@@ -2966,14 +2972,32 @@ util_blitter_stencil_fallback(struct blitter_context *blitter,
          pipe->bind_depth_stencil_alpha_state(pipe,
             get_stencil_blit_fallback_dsa(ctx, i));
 
-         blitter->draw_rectangle(blitter, ctx->velem_state,
-                                 get_vs_passthrough_pos_generic,
-                                 dstbox->x, dstbox->y,
-                                 dstbox->x + dstbox->width,
-                                 dstbox->y + dstbox->height,
-                                 0, 1,
-                                 UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW,
-                                 &coord);
+         if (ctx->transpose) {
+            /* Walking along dst x walks along src y, as in blit_generic. */
+            static const unsigned corner[4] = { 0, 3, 2, 1 };
+            float tc[4][2];
+
+            set_texcoords_in_vertices(&coord, &tc[0][0], 2);
+            for (unsigned v = 0; v < 4; v++) {
+               ctx->vertices[v][1][0] = tc[corner[v]][0];
+               ctx->vertices[v][1][1] = tc[corner[v]][1];
+               ctx->vertices[v][1][2] = coord.texcoord.z;
+               ctx->vertices[v][1][3] = coord.texcoord.w;
+            }
+            blitter_draw(ctx, ctx->velem_state, get_vs_passthrough_pos_generic,
+                         dstbox->x, dstbox->y,
+                         dstbox->x + dstbox->width,
+                         dstbox->y + dstbox->height, 0, 1);
+         } else {
+            blitter->draw_rectangle(blitter, ctx->velem_state,
+                                    get_vs_passthrough_pos_generic,
+                                    dstbox->x, dstbox->y,
+                                    dstbox->x + dstbox->width,
+                                    dstbox->y + dstbox->height,
+                                    0, 1,
+                                    UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW,
+                                    &coord);
+         }
       }
    }
 
