@@ -98,6 +98,9 @@ typedef struct _pco_fs_data {
 
    gl_frag_result z_replicate;
 
+   /* Colour attachments the shader leaves alone: written back as read. */
+   uint8_t unwritten_outputs;
+
    /* Blend options. */
    nir_lower_blend_options blend_opts;
    pco_range blend_consts;

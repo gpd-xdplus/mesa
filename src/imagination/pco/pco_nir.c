@@ -298,6 +298,8 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
 
    data->fs.uses.fbfetch = nir->info.fs.uses_fbfetch_output;
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
+   /* Written back from the tile; the late gather sees only pixel outputs. */
+   data->fs.uses.fbfetch |= !!data->fs.unwritten_outputs;
 
    data->fs.uses.visible_output |= nir->info.writes_memory;
 
@@ -1216,6 +1218,57 @@ static bool check_mem_writes(nir_builder *b,
    return false;
 }
 
+/* Rewrites the tile's value of each colour output the shader never writes. */
+static bool pco_nir_write_back_outputs(nir_shader *nir, pco_fs_data *fs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+   u_foreach_bit (u, fs->unwritten_outputs) {
+      gl_frag_result location = FRAG_RESULT_DATA0 + u;
+      enum pipe_format format = fs->output_formats[location];
+      nir_alu_type type = util_format_is_pure_uint(format)   ? nir_type_uint32
+                          : util_format_is_pure_sint(format) ? nir_type_int32
+                                                             : nir_type_float32;
+
+      if (!nir_find_variable_with_location(nir, nir_var_shader_out, location)) {
+         nir_variable *var =
+            nir_variable_create(nir,
+                                nir_var_shader_out,
+                                glsl_vector_type(nir_get_glsl_base_type_for_nir_type(type), 4),
+                                "unwritten");
+         var->data.location = location;
+      }
+
+      nir_io_semantics sem = {
+         .location = location,
+         .num_slots = 1,
+         .fb_fetch_output = true,
+      };
+      nir_def *dst = nir_load_output(&b,
+                                     4,
+                                     32,
+                                     nir_imm_int(&b, 0),
+                                     .dest_type = type,
+                                     .io_semantics = sem);
+
+      sem.fb_fetch_output = false;
+      nir_store_output(&b,
+                       dst,
+                       nir_imm_int(&b, 0),
+                       .write_mask = 0xf,
+                       .src_type = type,
+                       .io_semantics = sem);
+
+      nir->info.outputs_read |= BITFIELD64_BIT(location);
+      nir->info.outputs_written |= BITFIELD64_BIT(location);
+      nir->info.fs.uses_fbfetch_output = true;
+      fs->uses.fbfetch = true;
+   }
+
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
 /**
  * \brief Runs pre-processing passes on a NIR shader.
  *
@@ -1920,6 +1973,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       if (!internal && data->fs.uses.alpha_to_coverage)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+
+      if (!internal && data->fs.unwritten_outputs)
+         NIR_PASS(_, nir, pco_nir_write_back_outputs, &data->fs);
 
       nir_lower_blend_options blend_opts = data->fs.blend_opts;
       if (!internal && !PCO_DEBUG(NO_SOP))
