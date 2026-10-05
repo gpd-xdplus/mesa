@@ -400,6 +400,7 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data, pco_ctx *ctx)
 struct subgroup_state {
    nir_variable *per_subgroup_var;
    nir_variable *per_invoc_var;
+   nir_variable *ballot_var;
 };
 
 static nir_variable *
@@ -449,6 +450,22 @@ subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
    return state->per_invoc_var;
 }
 
+/* A common store write can become visible to the other instances after
+ * their next reads, so a writer spins until it reads its own value back.
+ * The instances leave the loop together.
+ */
+static void sg_store(nir_builder *b, nir_deref_instr *deref, nir_def *value)
+{
+   nir_store_deref_with_access(b, deref, value, 1, ACCESS_VOLATILE);
+
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_def *seen = nir_load_deref_with_access(b, deref, ACCESS_VOLATILE);
+      nir_break_if(b, nir_ieq(b, seen, value));
+   }
+   nir_pop_loop(b, loop);
+}
+
 static nir_def *
 lower_read_invocation(nir_builder *b,
                       nir_intrinsic_instr *intr,
@@ -470,7 +487,7 @@ lower_read_invocation(nir_builder *b,
 
    nir_if *nif = nir_push_if(b, nir_ieq(b, invoc, invocation_id));
    {
-      nir_store_deref(b, deref, value, 1);
+      sg_store(b, deref, value);
    }
    nir_pop_if(b, nif);
 
@@ -478,9 +495,61 @@ lower_read_invocation(nir_builder *b,
    return nir_load_deref(b, deref);
 }
 
-static inline nir_def *elect(nir_builder *b)
+static nir_def *ballot_slot(nir_builder *b)
 {
-   return nir_ieq(b, nir_load_instance_num_pco(b), nir_first_invocation(b));
+   nir_def *subgroup_id = nir_udiv_imm(b,
+                                       nir_load_local_invocation_index(b),
+                                       ROGUE_MAX_INSTANCES_PER_TASK);
+   return nir_iadd(b,
+                   nir_imul_imm(b, subgroup_id, ROGUE_MAX_INSTANCES_PER_TASK),
+                   nir_load_instance_num_pco(b));
+}
+
+/* Each lane owns one ballot slot, zero between ballots: zeroed by its lane at
+ * entry and once read. Common store atomics lose updates.
+ */
+static nir_def *
+emit_ballot(nir_builder *b, struct subgroup_state *state, nir_def *pred)
+{
+   if (!state->ballot_var) {
+      struct shader_info *info = &b->shader->info;
+      unsigned num_invocations_aligned =
+         ALIGN_POT(info->workgroup_size[0] * info->workgroup_size[1] *
+                      info->workgroup_size[2],
+                   ROGUE_MAX_INSTANCES_PER_TASK);
+
+      state->ballot_var =
+         nir_variable_create(b->shader,
+                             nir_var_mem_shared,
+                             glsl_array_type(glsl_uint_type(),
+                                             num_invocations_aligned,
+                                             0),
+                             "ballot_var");
+   }
+
+   nir_def *subgroup_base =
+      nir_imul_imm(b,
+                   nir_udiv_imm(b,
+                                nir_load_local_invocation_index(b),
+                                ROGUE_MAX_INSTANCES_PER_TASK),
+                   ROGUE_MAX_INSTANCES_PER_TASK);
+   nir_def *invocation_id = nir_load_instance_num_pco(b);
+
+   nir_deref_instr *deref = nir_build_deref_var(b, state->ballot_var);
+   nir_deref_instr *own = nir_build_deref_array(b, deref, ballot_slot(b));
+
+   sg_store(b, own, nir_ishl(b, nir_b2i32(b, pred), invocation_id));
+
+   nir_def *ballot = nir_imm_int(b, 0);
+   for (unsigned i = 0; i < ROGUE_MAX_INSTANCES_PER_TASK; i++) {
+      nir_deref_instr *slot =
+         nir_build_deref_array(b, deref, nir_iadd_imm(b, subgroup_base, i));
+      ballot = nir_ior(b, ballot, nir_load_deref(b, slot));
+   }
+
+   sg_store(b, own, nir_imm_int(b, 0));
+
+   return ballot;
 }
 
 static nir_def *
@@ -488,35 +557,7 @@ lower_ballot(nir_builder *b,
              nir_intrinsic_instr *intr,
              struct subgroup_state *state)
 {
-   nir_def *subgroup_id =
-      nir_udiv_imm(b,
-                   nir_load_local_invocation_index(b),
-                   ROGUE_MAX_INSTANCES_PER_TASK);
-
-   nir_variable *var = subgroup_var(b->shader, state, false);
-   nir_deref_instr *deref = nir_build_deref_var(b, var);
-   deref = nir_build_deref_array(b, deref, subgroup_id);
-
-   /* Initialize the ballot shared var to zero. */
-   nir_if *nif = nir_push_if(b, elect(b));
-   {
-      nir_store_deref(b, deref, nir_imm_int(b, 0), 1);
-   }
-   nir_pop_if(b, nif);
-
-   /* Each mask = value << invocation_num */
-   nir_def *ballot_mask =
-      nir_ishl(b, nir_b2i32(b, intr->src[0].ssa), nir_load_instance_num_pco(b));
-
-   /* OR all the masks together. */
-   nir_deref_atomic(b,
-                    intr->def.bit_size,
-                    &deref->def,
-                    ballot_mask,
-                    .atomic_op = nir_atomic_op_ior);
-
-   /* Retrieve the value. */
-   return nir_load_deref(b, deref);
+   return emit_ballot(b, state, intr->src[0].ssa);
 }
 
 static inline nir_def *
@@ -657,28 +698,10 @@ lower_reduction(nir_builder *b,
    nir_variable *i_var =
       nir_local_variable_create(b->impl, glsl_uint_type(), "reduction_iter");
 
-   /* Initialise the reduction vars to the initial value in each subgroup. */
-   nir_if *nif = nir_push_if(b, elect(b));
-   {
-      nir_store_var(b, i_var, nir_imm_int(b, 0), 1);
-
-      nir_loop *loop = nir_push_loop(b);
-      {
-         nir_def *i = nir_load_var(b, i_var);
-         nir_break_if(b, nir_uge_imm(b, i, ROGUE_MAX_INSTANCES_PER_TASK));
-
-         nir_def *invoc_index = nir_iadd(b, reduction_base, i);
-
-         nir_deref_instr *deref_invoc =
-            nir_build_deref_array(b, deref, invoc_index);
-
-         nir_store_deref(b, deref_invoc, init_val, 1);
-
-         nir_store_var(b, i_var, nir_iadd_imm(b, i, 1), 1);
-      }
-      nir_pop_loop(b, loop);
-   }
-   nir_pop_if(b, nif);
+   /* Slots of inactive lanes hold stale data; only active ones are summed. */
+   nir_def *active = emit_ballot(b, state, nir_imm_true(b));
+   nir_def *cluster_active =
+      nir_ushr(b, active, nir_imul_imm(b, cluster_num, cluster_size));
 
    /* Have each running invocation store its value. */
    nir_deref_instr *deref_invoc =
@@ -686,7 +709,7 @@ lower_reduction(nir_builder *b,
                             deref,
                             nir_iadd(b, reduction_base, invocation_id));
 
-   nir_store_deref(b, deref_invoc, value, 1);
+   sg_store(b, deref_invoc, value);
 
    nir_def *cluster_base = nir_iadd(b,
                                     reduction_base,
@@ -735,7 +758,13 @@ lower_reduction(nir_builder *b,
 
       nir_def *iter_value = nir_load_deref(b, deref_invoc);
 
-      accum = do_reduction_op(b, reduction_op, accum, iter_value);
+      nir_def *lane_active =
+         nir_ine_imm(b, nir_iand_imm(b, nir_ushr(b, cluster_active, i), 1), 0);
+
+      accum = nir_bcsel(b,
+                        lane_active,
+                        do_reduction_op(b, reduction_op, accum, iter_value),
+                        accum);
 
       nir_store_var(b, accum_var, accum, 1);
 
@@ -776,7 +805,7 @@ lower_shuffle(nir_builder *b,
                             deref,
                             nir_iadd(b, subgroup_base, invocation_id));
 
-   nir_store_deref(b, deref_invoc, value, 1);
+   sg_store(b, deref_invoc, value);
 
    /* Load the value from the specified invocation. */
    nir_def *invoc_index = nir_iadd(b, subgroup_base, index);
@@ -825,6 +854,14 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
       new_def = lower_read_invocation(b, intr, state);
       break;
 
+   case nir_intrinsic_first_invocation:
+      /* The link register elect misses every lane in some divergent tasks. */
+      if (b->shader->info.stage != MESA_SHADER_COMPUTE)
+         return false;
+
+      new_def = nir_find_lsb(b, emit_ballot(b, state, nir_imm_true(b)));
+      break;
+
    case nir_intrinsic_ballot:
    case nir_intrinsic_ballot_relaxed:
       new_def = lower_ballot(b, intr, state);
@@ -856,8 +893,24 @@ bool pco_nir_lower_subgroups(nir_shader *shader)
           shader->info.api_subgroup_size == ROGUE_MAX_INSTANCES_PER_TASK);
 
    struct subgroup_state state = { 0 };
-   return nir_shader_intrinsics_pass(shader,
-                                     lower_subgroup_intrinsic,
-                                     nir_metadata_none,
-                                     &state);
+   bool progress = nir_shader_intrinsics_pass(shader,
+                                              lower_subgroup_intrinsic,
+                                              nir_metadata_none,
+                                              &state);
+
+   /* Ballot slots start at zero without a coefficient update task. */
+   if (state.ballot_var) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+      nir_deref_instr *own =
+         nir_build_deref_array(&b,
+                               nir_build_deref_var(&b, state.ballot_var),
+                               ballot_slot(&b));
+      sg_store(&b, own, nir_imm_int(&b, 0));
+
+      nir_progress(true, impl, nir_metadata_none);
+   }
+
+   return progress;
 }
