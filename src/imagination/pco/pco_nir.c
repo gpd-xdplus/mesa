@@ -1269,6 +1269,58 @@ static bool pco_nir_write_back_outputs(nir_shader *nir, pco_fs_data *fs)
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+/* A common store write can reach the other instances after their next
+ * reads, so a writer reads it back before going on. Bounded: lanes racing on
+ * one word with different values must not spin forever.
+ */
+#define SHARED_STORE_VERIFY_TRIES 64
+
+static bool verify_shared_store(nir_builder *b,
+                                nir_intrinsic_instr *intr,
+                                UNUSED void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_shared)
+      return false;
+
+   nir_def *value = intr->src[0].ssa;
+   nir_def *offset = intr->src[1].ssa;
+   if (value->num_components != 1 || value->bit_size != 32)
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+
+   nir_variable *tries =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "store_tries");
+   nir_store_var(b, tries, nir_imm_int(b, 0), 0x1);
+
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_def *n = nir_load_var(b, tries);
+      nir_def *seen = nir_load_shared(b,
+                                      1,
+                                      32,
+                                      offset,
+                                      .base = nir_intrinsic_base(intr),
+                                      .access = ACCESS_VOLATILE);
+      nir_break_if(b,
+                   nir_ior(b,
+                           nir_ieq(b, seen, value),
+                           nir_uge_imm(b, n, SHARED_STORE_VERIFY_TRIES)));
+      nir_store_var(b, tries, nir_iadd_imm(b, n, 1), 0x1);
+   }
+   nir_pop_loop(b, loop);
+
+   return true;
+}
+
+static bool pco_nir_verify_shared_stores(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir,
+                                     verify_shared_store,
+                                     nir_metadata_none,
+                                     NULL);
+}
+
 /**
  * \brief Runs pre-processing passes on a NIR shader.
  *
@@ -1910,6 +1962,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       unsigned usc_slots = PVR_GET_FEATURE_VALUE(ctx->dev_info, usc_slots, 0U);
       NIR_PASS(_, nir, pco_nir_lower_shared_io_to_global, usc_slots);
       data->cs.global_shmem = true;
+   }
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE && !data->cs.global_shmem) {
+      bool verified = false;
+      NIR_PASS(verified, nir, pco_nir_verify_shared_stores);
+      if (verified)
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    }
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
