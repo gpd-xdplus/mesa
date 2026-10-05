@@ -408,6 +408,9 @@ void util_blitter_custom_shader(struct blitter_context *blitter,
                                 unsigned width, unsigned height,
                                 void *custom_vs, void *custom_fs);
 
+/* The next stencil fallback blit transposes (pipe_blit_info::transpose). */
+void util_blitter_set_transpose(struct blitter_context *blitter, bool transpose);
+
 /* Used by D3D12 for non-MSAA -> MSAA stencil blits */
 void util_blitter_stencil_fallback(struct blitter_context *blitter,
                                    struct pipe_resource *dst,
