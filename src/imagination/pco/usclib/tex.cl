@@ -35,7 +35,8 @@ usclib_tex_state_levels(uint4 tex_state)
       struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 texstate_stride_struct;
 
       ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_stride_struct);
-      return texstate_stride_struct.num_mip_levels;
+      /* A stride texture has one level, whether or not the field says so. */
+      return max(texstate_stride_struct.num_mip_levels, 1u);
    }
 
    struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
