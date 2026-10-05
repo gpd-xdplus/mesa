@@ -1367,22 +1367,37 @@ clone_clip_cull_stores(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
 
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-   if (deref->deref_type != nir_deref_type_array)
-      return false;
-
    nir_variable *var = nir_deref_instr_get_variable(deref);
    if (var->data.location != VARYING_SLOT_CLIP_DIST0 &&
        var->data.location != VARYING_SLOT_CLIP_DIST1)
       return false;
 
-   b->cursor = nir_after_instr(&intr->instr);
-
    unsigned var_index = var->data.location - VARYING_SLOT_CLIP_DIST0;
+   nir_variable *clone_var = data;
+
+   /* A geometry rasterization shader rebuilds them as plain vec4s. */
+   if (deref->deref_type == nir_deref_type_var &&
+       glsl_type_is_vector_or_scalar(deref->type)) {
+      b->cursor = nir_after_instr(&intr->instr);
+      unsigned max = glsl_get_length(clone_var->type);
+      u_foreach_bit (c, nir_intrinsic_write_mask(intr)) {
+         unsigned index = var_index * 4 + var->data.location_frac + c;
+         if (index < max) {
+            nir_store_array_var_imm(b, clone_var, index,
+                                    nir_channel(b, intr->src[1].ssa, c), 1);
+         }
+      }
+      return true;
+   }
+
+   if (deref->deref_type != nir_deref_type_array)
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
    nir_def *index =
       nir_iadd_imm(b, deref->arr.index.ssa, var->data.location_frac);
    index = nir_iadd_imm(b, index, var_index * 4);
 
-   nir_variable *clone_var = data;
    nir_store_array_var(b, clone_var, index, intr->src[1].ssa, 1);
 
    return true;
