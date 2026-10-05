@@ -2651,6 +2651,18 @@ static unsigned pvr_tess_type_size(const struct glsl_type *type,
 static void pvr_tess_lower_io(nir_shader *nir, nir_variable_mode modes)
 {
    NIR_PASS(_, nir, nir_lower_var_copies);
+
+   /* nir_lower_io takes a compact (clip/cull) array index as a component
+    * only when it is constant.
+    */
+   struct set *compact = _mesa_pointer_set_create(NULL);
+   nir_foreach_variable_with_modes (var, nir, modes) {
+      if (var->data.compact)
+         _mesa_set_add(compact, var);
+   }
+   if (compact->entries)
+      NIR_PASS(_, nir, nir_lower_indirect_var_derefs_to_if_else_trees, compact);
+   _mesa_set_destroy(compact, NULL);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
    if (modes & nir_var_shader_in)
