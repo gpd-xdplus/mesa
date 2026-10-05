@@ -38,6 +38,8 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
       key->outputs & ~(VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
 
    s->info.outputs_written = s->info.inputs_read = outputs;
+   if (key->primitive_id)
+      s->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
    s->info.clip_distance_array_size = key->clip_distance_array_size;
    s->info.cull_distance_array_size = key->cull_distance_array_size;
    s->info.stage = MESA_SHADER_GEOMETRY;
@@ -107,6 +109,13 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
                              .src_type = type,
                              .component = c);
          }
+      }
+
+      if (key->primitive_id) {
+         nir_store_output(b, nir_load_primitive_id(b), zero,
+                          .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                          .io_semantics.num_slots = 1,
+                          .src_type = nir_type_uint32);
       }
 
       nir_emit_vertex(b, 0);

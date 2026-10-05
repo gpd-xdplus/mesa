@@ -4387,8 +4387,33 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
    struct pvr_passthrough_src xfb_src = { 0 };
    const bool gs_api = gfx_pipeline->gs.api;
 
+   /* gl_PrimitiveID has no source without a geometry stage: such a fragment
+    * shader gets the passthrough geometry shader that writes it.
+    */
+   bool fs_prim_id = false;
+   const size_t fs_index = gfx_pipeline->stage_indices[MESA_SHADER_FRAGMENT];
+   if (!tess && !gs_api && fs_index != ~0) {
+      result =
+         vk_pipeline_shader_stage_to_nir(&device->vk,
+                                         gfx_pipeline->base.pipeline_flags,
+                                         &pCreateInfo->pStages[fs_index],
+                                         pco_spirv_options(),
+                                         pco_nir_options(),
+                                         shader_mem_ctx,
+                                         &nir_shaders[MESA_SHADER_FRAGMENT]);
+      if (result != VK_SUCCESS)
+         goto err_free_build_context;
+
+      fs_prim_id = nir_find_variable_with_location(
+                      nir_shaders[MESA_SHADER_FRAGMENT],
+                      nir_var_system_value,
+                      SYSTEM_VALUE_PRIMITIVE_ID) != NULL;
+   }
+
    struct pvr_scache sc;
    pvr_scache_init(&sc, device, pCreateInfo, gfx_pipeline, state);
+   if (fs_prim_id)
+      sc.enabled = false;
 
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
       size_t stage_index = gfx_pipeline->stage_indices[stage];
@@ -4396,6 +4421,9 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       /* Skip unused/inactive stages. */
       if (stage_index == ~0)
          continue;
+
+      if (nir_shaders[stage])
+         goto converted;
 
       result =
          vk_pipeline_shader_stage_to_nir(&device->vk,
@@ -4408,6 +4436,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       if (result != VK_SUCCESS)
          goto err_free_build_context;
 
+   converted:
       pvr_early_init_shader_data(&shader_data[stage],
                                  nir_shaders[stage],
                                  pCreateInfo,
@@ -4450,7 +4479,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       }
 
       if (!tess && !gs_api && stage == MESA_SHADER_VERTEX &&
-          pvr_pipeline_wants_xfb(device, nir_shaders[stage])) {
+          (fs_prim_id || pvr_pipeline_wants_xfb(device, nir_shaders[stage]))) {
          gfx_pipeline->gs.enabled = true;
          xfb_src.prim = u_decomposed_prim(
             vk_topology_to_mesa(state->ia->primitive_topology));
@@ -4511,6 +4540,16 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
 
    const bool xfb = gfx_pipeline->gs.enabled;
    if (xfb && !gs_api) {
+      if (fs_prim_id) {
+         xfb_src.key->primitive_id = true;
+         nir_variable *var = nir_variable_create(xfb_src.templates,
+                                                 nir_var_shader_out,
+                                                 glsl_uint_type(),
+                                                 "gl_PrimitiveID");
+         var->data.location = VARYING_SLOT_PRIMITIVE_ID;
+         var->data.interpolation = INTERP_MODE_FLAT;
+      }
+
       pvr_xfb_build_gs(gfx_pipeline,
                        pco_ctx,
                        &xfb_src,
@@ -4522,6 +4561,11 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
                        &sc,
                        obj,
                        shader_mem_ctx);
+
+      if (fs_prim_id) {
+         pvr_gs_link_primitive_id(nir_shaders[MESA_SHADER_GEOMETRY],
+                                  nir_shaders[MESA_SHADER_FRAGMENT]);
+      }
    }
 
    if (sc.enabled) {
