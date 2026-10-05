@@ -58,6 +58,7 @@ typedef struct _pco_ra_ctx {
    unsigned allocable_interns;
 
    unsigned temp_alloc_offset;
+   unsigned spill_rounds;
    unsigned spilled_temps;
 
    pco_ref spill_inst_addr_comps[2];
@@ -455,8 +456,6 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
          *pdest = ctx->spill_data;
       }
    }
-
-   pco_index(func->parent_shader, false);
 }
 
 /**
@@ -895,8 +894,27 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       unsigned *uses = rzalloc_array_size(ra_regs, sizeof(*uses), num_ssas);
+      BITSET_WORD *pinned = rzalloc_array_size(ra_regs, sizeof(BITSET_WORD), BITSET_WORDS(num_ssas));
       pco_foreach_instr_in_func (instr, func) {
+         bool has_spill = false;
+         pco_foreach_instr_src (psrc, instr) {
+            if (pco_refs_are_equal(*psrc, ctx->spill_data, true))
+               has_spill = true;
+         }
+         pco_foreach_instr_dest (pdest, instr) {
+            if (pco_refs_are_equal(*pdest, ctx->spill_data, true))
+               has_spill = true;
+         }
+
+         if (has_spill) {
+            pco_foreach_instr_dest_ssa (pdest, instr)
+               BITSET_SET(pinned, pdest->val);
+         }
+
          pco_foreach_instr_src_ssa (psrc, instr) {
+            if (has_spill)
+               BITSET_SET(pinned, psrc->val);
+
             if (pco_ref_get_chans(*psrc) > 1)
                continue;
 
@@ -904,16 +922,63 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          }
       }
 
+      /* Spilled values all reload into one temp: an instruction may read
+       * only one of them.
+       */
       for (unsigned u = 0; u < num_ssas; ++u)
-         ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
+         ra_set_node_spill_cost(ra_graph, u,
+                                BITSET_TEST(pinned, u) ? -1.0f : (float)uses[u]);
 
-      unsigned spill_index = ra_get_best_spill_node(ra_graph);
-      if (spill_index == ~0) {
-         fprintf(stderr, "FATAL: Failed to get best spill node.\n");
-         abort();
+      /* One spill per round, doubling every other round: every round
+       * rebuilds the whole interference graph.
+       */
+      unsigned batch = 1u << MIN2(ctx->spill_rounds++ / 2, 10);
+      for (unsigned n = 0; n < batch; ++n) {
+         unsigned spill_index = ra_get_best_spill_node(ra_graph);
+         if (spill_index == ~0 && !n) {
+            /* Everything left shares an instruction with a spill. */
+            for (unsigned u = 0; u < num_ssas; ++u)
+               ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
+            spill_index = ra_get_best_spill_node(ra_graph);
+         }
+
+         if (spill_index == ~0) {
+            if (n)
+               break;
+
+            fprintf(stderr, "FATAL: Failed to get best spill node.\n");
+            abort();
+         }
+
+         spill(spill_index, func, ctx);
+
+         /* Nothing that shares an instruction with it in this round. */
+         ra_set_node_spill_cost(ra_graph, spill_index, -1.0f);
+         pco_foreach_instr_in_func (instr, func) {
+            bool touches = false;
+            pco_foreach_instr_src (psrc, instr) {
+               if (pco_refs_are_equal(*psrc, ctx->spill_data, true))
+                  touches = true;
+            }
+            pco_foreach_instr_dest (pdest, instr) {
+               if (pco_refs_are_equal(*pdest, ctx->spill_data, true))
+                  touches = true;
+            }
+            if (!touches)
+               continue;
+
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               if (psrc->val < num_ssas)
+                  ra_set_node_spill_cost(ra_graph, psrc->val, -1.0f);
+            }
+            pco_foreach_instr_dest_ssa (pdest, instr) {
+               if (pdest->val < num_ssas)
+                  ra_set_node_spill_cost(ra_graph, pdest->val, -1.0f);
+            }
+         }
       }
 
-      spill(spill_index, func, ctx);
+      pco_index(func->parent_shader, false);
 
       ralloc_free(ra_regs);
       return false;
