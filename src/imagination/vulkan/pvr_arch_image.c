@@ -151,6 +151,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    }
 
    pvr_adjust_non_compressed_view(image, plane, &info);
+   info.level_offset = plane->mip_levels[info.base_level].offset;
 
    if (ycbcr_iview) {
       const VkSamplerYcbcrConversionInfo *pConversion =
@@ -249,6 +250,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       info.mipmaps_present = false;
       info.stride = u_minify(plane->physical_extent.width, info.base_level);
       info.base_level = 0;
+      info.level_offset = 0;
       info.tex_state_type = PVR_TEXTURE_STATE_ATTACHMENT;
 
       if (image->vk.image_type == VK_IMAGE_TYPE_3D &&

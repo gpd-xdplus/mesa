@@ -30,7 +30,6 @@
 struct state {
    pco_data *data;
    pco_ctx *ctx;
-   /* (desc_set << 16) | binding of every image with atomics. */
 };
 
 static inline nir_def *get_src_def(nir_tex_instr *tex,
@@ -1172,23 +1171,23 @@ image_desc_has_nonatomic_io(nir_shader *shader, unsigned desc_set, unsigned bind
    return ctx.has_nonatomic_io;
 }
 
-/* Image atomics run in the MCU, and a coherent TPU load bypasses it, so it
- * misses other invocations' atomics, earlier dispatches' included; read such
- * texels with a DMA load.
+/* Image atomics run in the MCU, which TPU loads and stores bypass; coherent
+ * 32-bit texels are read and written with DMA so all three meet there.
  */
-static bool load_needs_dma(nir_intrinsic_instr *intr, enum pipe_format format)
+static bool image_needs_dma(nir_intrinsic_instr *intr)
 {
    if (!(nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
       return false;
 
+   enum pipe_format format = nir_intrinsic_format(intr);
    if (format != PIPE_FORMAT_R32_UINT && format != PIPE_FORMAT_R32_SINT &&
        format != PIPE_FORMAT_R32_FLOAT)
       return false;
 
-   if (intr->def.bit_size != 32)
-      return false;
-
-   return true;
+   unsigned bit_size = intr->intrinsic == nir_intrinsic_image_deref_store
+                          ? intr->src[3].ssa->bit_size
+                          : intr->def.bit_size;
+   return bit_size == 32;
 }
 
 /* A lone channel packed as F111110 lands as an 11-bit float in the low bits;
@@ -1577,15 +1576,17 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    if (coords)
       coords = nir_trim_vector(b, coords, num_coord_comps);
 
-   bool dma_load = intr->intrinsic == nir_intrinsic_image_deref_load &&
-                   load_needs_dma(intr, format) &&
-                   (image_dim == GLSL_SAMPLER_DIM_BUF || image_dim == GLSL_SAMPLER_DIM_1D ||
-                    image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D ||
-                    image_dim == GLSL_SAMPLER_DIM_CUBE);
+   bool dma = (intr->intrinsic == nir_intrinsic_image_deref_load ||
+               intr->intrinsic == nir_intrinsic_image_deref_store) &&
+              image_needs_dma(intr) &&
+              (image_dim == GLSL_SAMPLER_DIM_BUF || image_dim == GLSL_SAMPLER_DIM_1D ||
+               image_dim == GLSL_SAMPLER_DIM_2D || image_dim == GLSL_SAMPLER_DIM_3D ||
+               image_dim == GLSL_SAMPLER_DIM_CUBE);
 
-   if (dma_load) {
+   if (dma) {
+      const unsigned blocksize = sizeof(uint32_t);
       nir_def *offset;
-      nir_def *in_bounds = NULL;
+      nir_def *in_bounds;
       /* Addressed as the atomic path does: a cube is a 2D array. */
       enum glsl_sampler_dim dma_dim =
          image_dim == GLSL_SAMPLER_DIM_CUBE ? GLSL_SAMPLER_DIM_2D : image_dim;
@@ -1601,68 +1602,64 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
             nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
          nir_def *texel = nir_channel(b, coords, 0);
          in_bounds = nir_ult(b, texel, buf_elems);
-         offset = nir_imul_imm(b, texel, 4);
-      } else if (dma_dim == GLSL_SAMPLER_DIM_1D) {
-         offset = nir_imul_imm(b, nir_channel(b, coords, 0),
-                               util_format_get_blocksize(format));
+         offset = nir_imul_imm(b, texel, blocksize);
       } else {
-         /* Twiddled offset, as the atomic path computes it. */
-         nir_def *size_comps =
-            usclib_tex_state_size(b,
-                                  tex_state,
-                                  nir_imm_int(b, dma_dim == GLSL_SAMPLER_DIM_2D ? 2 : 3),
-                                  nir_imm_int(b, dma_dim),
-                                  nir_imm_bool(b, dma_array),
-                                  nir_imm_bool(b, true),
-                                  lod);
-         offset = dma_dim == GLSL_SAMPLER_DIM_2D
-                     ? usclib_twiddle2d(b,
-                                        nir_channels(b, coords, 0b11),
-                                        nir_channels(b, size_comps, 0b11))
-                     : usclib_twiddle3d(b, coords, size_comps);
+         /* Out-of-bounds texels are skipped (robustImageAccess). */
+         unsigned num_comps = (dma_dim == GLSL_SAMPLER_DIM_1D ? 1
+                               : dma_dim == GLSL_SAMPLER_DIM_2D ? 2 : 3) +
+                              dma_array;
+         nir_def *bounds = usclib_tex_state_size(b,
+                                                 tex_state,
+                                                 nir_imm_int(b, num_comps),
+                                                 nir_imm_int(b, dma_dim),
+                                                 nir_imm_bool(b, dma_array),
+                                                 nir_imm_bool(b, true),
+                                                 lod);
          data->common.uses.usclib = true;
+         in_bounds = nir_ball(b, nir_ult(b, nir_trim_vector(b, coords, num_comps),
+                                         nir_trim_vector(b, bounds, num_comps)));
 
-         offset = nir_imul_imm(b, offset, util_format_get_blocksize(format));
-      }
-
-      if (dma_array && dma_dim != GLSL_SAMPLER_DIM_BUF) {
-         nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
-         data->common.uses.usclib = true;
-         nir_def *array_index = nir_iclamp(b,
-                                           nir_channel(b, coords,
-                                                       dma_dim == GLSL_SAMPLER_DIM_1D ? 1 : 2),
-                                           nir_imm_int(b, 0),
-                                           array_max);
+         if (dma_dim == GLSL_SAMPLER_DIM_1D) {
+            offset = nir_imul_imm(b, nir_channel(b, coords, 0), blocksize);
+         } else {
+            /* Twiddled offset, as the atomic path computes it. */
+            nir_def *size_comps =
+               usclib_tex_state_size(b,
+                                     tex_state,
+                                     nir_imm_int(b, dma_dim == GLSL_SAMPLER_DIM_2D ? 2 : 3),
+                                     nir_imm_int(b, dma_dim),
+                                     nir_imm_bool(b, dma_array),
+                                     nir_imm_bool(b, true),
+                                     lod);
+            offset = dma_dim == GLSL_SAMPLER_DIM_2D
+                        ? usclib_twiddle2d(b,
+                                           nir_channels(b, coords, 0b11),
+                                           nir_channels(b, size_comps, 0b11))
+                        : usclib_twiddle3d(b, coords, size_comps);
+            offset = nir_imul_imm(b, offset, blocksize);
+         }
 
          nir_def *tex_meta = nir_load_tex_meta_pco(b,
                                                    PCO_IMAGE_META_COUNT,
                                                    elem,
                                                    .desc_set = desc_set,
                                                    .binding = binding);
+         offset = nir_iadd(b, offset,
+                           nir_channel(b, tex_meta, PCO_IMAGE_META_LEVEL_OFFSET));
 
-         nir_def *array_offset =
-            nir_imul(b, array_index, nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE));
-         offset = nir_iadd(b, offset, array_offset);
+         if (dma_array) {
+            nir_def *array_index =
+               nir_channel(b, coords, dma_dim == GLSL_SAMPLER_DIM_1D ? 1 : 2);
+            nir_def *array_offset =
+               nir_imul(b, array_index, nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE));
+            offset = nir_iadd(b, offset, array_offset);
+         }
       }
 
       nir_def *zero = nir_imm_int(b, 0);
-
-      nir_def *value;
-      if (in_bounds) {
-         nir_push_if(b, in_bounds);
-         {
-            nir_def *base_addr = usclib_tex_state_address(b, tex_state);
-            data->common.uses.usclib = true;
-
-            nir_def *addr = nir_uadd64_32(b,
-                                          nir_channel(b, base_addr, 0),
-                                          nir_channel(b, base_addr, 1),
-                                          offset);
-            value = nir_dma_ld_pco(b, 1, addr);
-         }
-         nir_pop_if(b, NULL);
-         value = nir_if_phi(b, value, zero);
-      } else {
+      nir_def *value = NULL;
+      nir_push_if(b, in_bounds);
+      {
          nir_def *base_addr = usclib_tex_state_address(b, tex_state);
          data->common.uses.usclib = true;
 
@@ -1670,9 +1667,25 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                        nir_channel(b, base_addr, 0),
                                        nir_channel(b, base_addr, 1),
                                        offset);
-         value = nir_dma_ld_pco(b, 1, addr);
+         if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+            nir_dma_st_pco(b,
+                           nir_vec3(b,
+                                    nir_channel(b, addr, 0),
+                                    nir_channel(b, addr, 1),
+                                    nir_channel(b, intr->src[3].ssa, 0)),
+                           .flags = 1);
+         } else {
+            value = nir_dma_ld_pco(b, 1, addr);
+         }
+      }
+      nir_pop_if(b, NULL);
+
+      if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+         nir_instr_remove(&intr->instr);
+         return true;
       }
 
+      value = nir_if_phi(b, value, zero);
       nir_def *one = nir_alu_type_get_base_type(type) == nir_type_float
                         ? nir_imm_float(b, 1.0f)
                         : nir_imm_int(b, 1);
@@ -1701,10 +1714,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       assert(util_format_get_blockdepth(format) == 1);
       assert(util_format_get_blocksize(format) == sizeof(uint32_t));
 
+      const bool buffer_image = image_dim == GLSL_SAMPLER_DIM_BUF;
       if (image_dim == GLSL_SAMPLER_DIM_CUBE) {
          image_dim = GLSL_SAMPLER_DIM_2D;
          is_array = true;
-      } else if (image_dim == GLSL_SAMPLER_DIM_BUF) {
+      } else if (buffer_image) {
          image_dim = GLSL_SAMPLER_DIM_1D;
       }
 
@@ -1778,6 +1792,17 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       }
 
       assert(twiddled_offset);
+
+      if (!buffer_image) {
+         nir_def *level_meta = nir_load_tex_meta_pco(b,
+                                                     PCO_IMAGE_META_COUNT,
+                                                     elem,
+                                                     .desc_set = desc_set,
+                                                     .binding = binding);
+         twiddled_offset =
+            nir_iadd(b, twiddled_offset,
+                     nir_channel(b, level_meta, PCO_IMAGE_META_LEVEL_OFFSET));
+      }
 
       if (is_array) {
          assert(array_index);

@@ -167,6 +167,11 @@ enum pco_image_meta {
    PCO_IMAGE_META_COUNT,
 };
 
+/* A non-buffer image's base level offset within a layer, for addressed
+ * access; it has no element count to keep there.
+ */
+#define PCO_IMAGE_META_LEVEL_OFFSET PCO_IMAGE_META_BUFFER_ELEMS
+
 /* BUFFER_ELEMS of a null combined image sampler, whose state samples zeros. */
 #define PCO_IMAGE_META_NULL 0xffffffffu
 
