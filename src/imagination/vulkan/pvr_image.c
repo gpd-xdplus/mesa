@@ -164,9 +164,11 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    assert(image->vk.mip_levels <= ARRAY_SIZE(plane->mip_levels));
 
    plane->layer_size = 0;
+   bool tail_added = false;
 
    for (uint32_t i = 0; i < image->vk.mip_levels; i++) {
       struct pvr_mip_level *mip_level = &plane->mip_levels[i];
+      tail_added = extent.width == 1 && extent.height == 1 && extent.depth == 1;
 
       mip_level->pitch = cpp * align(extent.width, extent_alignment);
       mip_level->height_pitch = align(extent.height, extent_alignment);
@@ -183,15 +185,15 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    }
 
    if (image->vk.mip_levels > 1) {
-      /* The hw calculates layer strides as if a full mip chain up until 1x1x1
-       * were present so we need to account for that in the `layer_size`.
-       */
-      while (extent.height != 1 || extent.width != 1 || extent.depth != 1) {
+      /* The hw strides layers by the physical extent's full mip chain down to
+       * 1x1x1, which can be a level longer than the API chain. */
+      while (!tail_added) {
          const uint32_t height_pitch = align(extent.height, extent_alignment);
          const uint32_t pitch = cpp * align(extent.width, extent_alignment);
 
          plane->layer_size += image->vk.samples * pitch * height_pitch *
                               align(extent.depth, extent_alignment);
+         tail_added = extent.width == 1 && extent.height == 1 && extent.depth == 1;
 
          extent.height = u_minify(extent.height, 1);
          extent.width = u_minify(extent.width, 1);
