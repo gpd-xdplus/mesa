@@ -1155,19 +1155,6 @@ static bool instr_writes_vreg(pco_instr *instr, unsigned vreg)
    return false;
 }
 
-static unsigned count_ssa_uses(pco_func *func, unsigned val)
-{
-   unsigned uses = 0;
-   pco_foreach_instr_in_func (instr, func) {
-      pco_foreach_instr_src_ssa (psrc, instr) {
-         if (psrc->val == val)
-            ++uses;
-      }
-   }
-
-   return uses;
-}
-
 #define block_instr_next(instr) list_entry((instr)->link.next, pco_instr, link)
 #define block_instr_prev(instr) list_entry((instr)->link.prev, pco_instr, link)
 #define block_instr_end(instr, block) (&(instr)->link == &(block)->instrs)
@@ -1188,6 +1175,14 @@ bool pco_opt_vreg_copies(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
+      /* Counted once: folds only ever remove uses, and zero their counts. */
+      unsigned *uses = rzalloc_array_size(NULL, sizeof(*uses), func->next_ssa);
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            ++uses[psrc->val];
+         }
+      }
+
       pco_foreach_block_in_func (block, func) {
          pco_foreach_instr_in_block_safe (copy, block) {
             if (!is_plain_copy(copy))
@@ -1198,8 +1193,7 @@ bool pco_opt_vreg_copies(pco_shader *shader)
 
             /* SSA result copied into a vreg: write the vreg directly. */
             if (pco_ref_is_vreg(dest) && pco_ref_is_ssa(src) &&
-                pco_ref_get_chans(src) == 1 &&
-                count_ssa_uses(func, src.val) == 1) {
+                pco_ref_get_chans(src) == 1 && uses[src.val] == 1) {
                pco_instr *def = NULL;
                bool clobbered = false;
                for (pco_instr *it = block_instr_prev(copy);
@@ -1238,6 +1232,7 @@ bool pco_opt_vreg_copies(pco_shader *shader)
                pco_ref_xfer_mods(&new_dest, &def->dest[0], false);
                def->dest[0] = new_dest;
                pco_instr_delete(copy);
+               uses[src.val] = 0;
                progress = true;
                continue;
             }
@@ -1245,7 +1240,7 @@ bool pco_opt_vreg_copies(pco_shader *shader)
             /* Copy out of a vreg: read the vreg directly. */
             if (pco_ref_is_ssa(dest) && pco_ref_is_vreg(src)) {
                bool ok = true;
-               unsigned remaining = count_ssa_uses(func, dest.val);
+               unsigned remaining = uses[dest.val];
                for (pco_instr *it = block_instr_next(copy);
                     remaining && !block_instr_end(it, block);
                     it = block_instr_next(it)) {
@@ -1278,10 +1273,13 @@ bool pco_opt_vreg_copies(pco_shader *shader)
                }
 
                pco_instr_delete(copy);
+               uses[dest.val] = 0;
                progress = true;
             }
          }
       }
+
+      ralloc_free(uses);
    }
 
    return progress;
