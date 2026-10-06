@@ -316,7 +316,8 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    }
 
    state->meta[PCO_IMAGE_META_LAYER_SIZE] = info->layer_size;
-   state->meta[PCO_IMAGE_META_BUFFER_ELEMS] = info->buffer_elems;
+   state->meta[PCO_IMAGE_META_BUFFER_ELEMS] =
+      info->buffer_elems ? info->buffer_elems : info->level_offset;
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
    state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format);
 

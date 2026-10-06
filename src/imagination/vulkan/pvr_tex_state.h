@@ -107,6 +107,7 @@ struct pvr_texture_state_info {
    uint32_t layer_size;
    uint32_t buffer_elems;
    uint32_t z_slice;
+   uint32_t level_offset;
 
    /**
     * YCbCr CSC matrix
