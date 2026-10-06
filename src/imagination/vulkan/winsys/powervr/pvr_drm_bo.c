@@ -303,6 +303,7 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 {
    struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(bo->ws);
+   const uint64_t len = bo->map_len ? bo->map_len : bo->size;
    uint64_t offset = 0;
    void *map = NULL;
    VkResult result;
@@ -330,7 +331,7 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
       }
 
       result = pvr_mmap(addr,
-                        bo->size,
+                        len,
                         PROT_READ | PROT_WRITE,
                         MAP_SHARED,
                         fd,
@@ -345,7 +346,7 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
          goto err_out;
 
       result = pvr_mmap(addr,
-                        bo->size,
+                        len,
                         PROT_READ | PROT_WRITE,
                         MAP_SHARED,
                         drm_ws->base.render_fd,
@@ -355,9 +356,10 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
          goto err_out;
    }
 
-   VG(VALGRIND_MALLOCLIKE_BLOCK(map, bo->size, 0, true));
+   VG(VALGRIND_MALLOCLIKE_BLOCK(map, len, 0, true));
 
    pvr_drm_buffer_acquire(drm_bo);
+   bo->map_len = len;
    bo->map = map;
    bo->map_count = 1;
 
@@ -377,11 +379,12 @@ VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
    if (--bo->map_count > 0)
       return VK_SUCCESS;
 
-   result = pvr_munmap(bo->map, bo->size, reserve);
+   result = pvr_munmap(bo->map, bo->map_len ? bo->map_len : bo->size, reserve);
 
    VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
 
    bo->map = NULL;
+   bo->map_len = 0;
 
    pvr_drm_buffer_release(drm_bo);
 
