@@ -94,8 +94,9 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
       return VK_SUCCESS;
    }
 
-   /* Chain the waits on a scratch timeline and move its last point, which
-    * signals once every earlier point has, into the signal sync.
+   /* Merge the waits as sync files, not on a timeline: a signalled chain
+    * reports only its last point's time, so a sync file exported from it
+    * could say the work finished before it did.
     */
    simple_mtx_lock(&drm_ws->null_job_mtx);
 
@@ -119,25 +120,54 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
 
    tmp_syncobj = drm_ws->null_job_syncobj;
 
+   int merged_fd = -1;
    for (uint32_t i = 0; i < wait_count; i++) {
       struct vk_sync *src_sync = waits[i].sync;
+      int fd = -1;
 
       if (!src_sync)
          continue;
 
       ret = drmSyncobjTransfer(drm_ws->base.render_fd,
                                tmp_syncobj,
-                               i + 1,
+                               0,
                                vk_sync_as_drm_syncobj(src_sync)->syncobj,
                                waits[i].wait_value,
                                0);
+      if (!ret)
+         ret = drmSyncobjExportSyncFile(drm_ws->base.render_fd, tmp_syncobj, &fd);
+      if (!ret && merged_fd >= 0) {
+         int both = sync_merge("pvr null job", merged_fd, fd);
+         close(fd);
+         close(merged_fd);
+         merged_fd = both;
+         if (both < 0)
+            ret = -1;
+      } else if (!ret) {
+         merged_fd = fd;
+      }
       if (ret) {
+         if (merged_fd >= 0)
+            close(merged_fd);
          result =
             vk_errorf(NULL,
                       VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                      "Failed to create temporary syncobj. Errno: %d - %s.",
+                      "Failed to merge null job waits. Errno: %d - %s.",
                       errno,
                       strerror(errno));
+         goto out_unlock;
+      }
+   }
+
+   if (merged_fd >= 0) {
+      ret = drmSyncobjImportSyncFile(drm_ws->base.render_fd, tmp_syncobj, merged_fd);
+      close(merged_fd);
+      if (ret) {
+         result = vk_errorf(NULL,
+                            VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                            "Failed to import merged waits. Errno: %d - %s.",
+                            errno,
+                            strerror(errno));
          goto out_unlock;
       }
    }
@@ -146,7 +176,7 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
                             vk_sync_as_drm_syncobj(signal_sync->sync)->syncobj,
                             signal_sync->signal_value,
                             tmp_syncobj,
-                            wait_count,
+                            0,
                             0);
    if (ret) {
       result = vk_errorf(NULL,
