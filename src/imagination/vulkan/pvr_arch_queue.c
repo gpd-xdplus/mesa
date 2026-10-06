@@ -414,6 +414,13 @@ static VkResult pvr_queue_init(struct pvr_device *device,
    const VkQueueGlobalPriority global_priority =
       gp ? gp->globalPriority : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
 
+   /* With the priority query enabled, only the priorities the queue family
+    * reports may be requested; realtime is not one of them.
+    */
+   if (device->vk.enabled_features.globalPriorityQuery &&
+       global_priority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME)
+      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+
    /* A high-priority context needs a capability the kernel grants to few
     * processes, so ask for it and drop to medium when it is refused.
     */
