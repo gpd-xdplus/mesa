@@ -4234,6 +4234,45 @@ static bool pvr_pipeline_wants_xfb(const struct pvr_device *device,
           vs->xfb_info->output_count;
 }
 
+/* With tessellation and no geometry shader the fragment shader's
+ * gl_PrimitiveID is the evaluation shader's, handed over as a flat varying.
+ */
+static void pvr_tes_link_primitive_id(nir_shader *tes, nir_shader *fs)
+{
+   nir_variable *in = nir_find_variable_with_location(fs,
+                                                      nir_var_system_value,
+                                                      SYSTEM_VALUE_PRIMITIVE_ID);
+   if (!in)
+      return;
+
+   nir_function_impl *tes_impl = nir_shader_get_entrypoint(tes);
+   nir_shader_gather_info(tes, tes_impl);
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+
+   const uint64_t used = tes->info.outputs_written | fs->info.inputs_read;
+   unsigned slot = VARYING_SLOT_VAR0;
+   while (slot < VARYING_SLOT_VAR31 && (used & BITFIELD64_BIT(slot)))
+      slot++;
+
+   in->data.mode = nir_var_shader_in;
+   in->data.location = slot;
+   in->data.interpolation = INTERP_MODE_FLAT;
+   nir_fixup_deref_modes(fs);
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+
+   nir_variable *out = nir_variable_create(tes,
+                                           nir_var_shader_out,
+                                           in->type,
+                                           "pvr_primitive_id");
+   out->data.location = slot;
+   out->data.interpolation = INTERP_MODE_FLAT;
+
+   nir_builder b = nir_builder_at(nir_before_impl(tes_impl));
+   nir_store_var(&b, out, nir_load_primitive_id(&b), 0x1);
+   nir_progress(true, tes_impl, nir_metadata_control_flow);
+   nir_shader_gather_info(tes, tes_impl);
+}
+
 /* The vertex pipeline has no slot for gl_PrimitiveID: the rasterization
  * shader hands it to the fragment shader as a flat generic varying.
  */
@@ -4426,11 +4465,12 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
    const bool gs_api = gfx_pipeline->gs.api;
 
    /* gl_PrimitiveID has no source without a geometry stage: such a fragment
-    * shader gets the passthrough geometry shader that writes it.
+    * shader gets the passthrough geometry shader that writes it, or with
+    * tessellation the evaluation shader's.
     */
    bool fs_prim_id = false;
    const size_t fs_index = gfx_pipeline->stage_indices[MESA_SHADER_FRAGMENT];
-   if (!tess && !gs_api && fs_index != ~0) {
+   if (!gs_api && fs_index != ~0) {
       result =
          vk_pipeline_shader_stage_to_nir(&device->vk,
                                          gfx_pipeline->base.pipeline_flags,
@@ -4514,6 +4554,12 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       if (tess && stage == MESA_SHADER_TESS_EVAL && !gs_api &&
           pvr_pipeline_wants_xfb(device, nir_shaders[stage])) {
          gfx_pipeline->gs.enabled = true;
+      }
+
+      if (tess && stage == MESA_SHADER_TESS_EVAL && fs_prim_id &&
+          !gfx_pipeline->gs.enabled) {
+         pvr_tes_link_primitive_id(nir_shaders[stage],
+                                   nir_shaders[MESA_SHADER_FRAGMENT]);
       }
 
       if (!tess && !gs_api && stage == MESA_SHADER_VERTEX &&
