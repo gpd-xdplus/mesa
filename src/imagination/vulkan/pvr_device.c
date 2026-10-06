@@ -624,11 +624,17 @@ VkResult pvr_MapMemory2(VkDevice _device,
       vk_debug_ignored_stype(sType);
    }
 
-   /* Map it all at once */
+   /* A placed map covers only the allocation: the bo may be larger, and the
+    * pages after the allocation belong to the application.
+    */
    simple_mtx_lock(&pvr_host_map_mtx);
+   if (addr && !mem->bo->map)
+      mem->bo->map_len = ALIGN_POT(mem->vk.size, device->ws->page_size);
    result = device->ws->ops->buffer_map(mem->bo, addr);
    if (result == VK_SUCCESS)
       mem->map = mem->bo->map;
+   else if (!mem->bo->map)
+      mem->bo->map_len = 0;
    simple_mtx_unlock(&pvr_host_map_mtx);
    if (result != VK_SUCCESS)
       return result;

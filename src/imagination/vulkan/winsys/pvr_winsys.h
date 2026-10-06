@@ -127,6 +127,8 @@ struct pvr_winsys_bo {
    /* Host mappings of this bo; a dma-buf imported twice shares one bo. */
    uint32_t map_count;
    uint64_t size;
+   /* Bytes the next host mapping covers, 0 for the whole bo. */
+   uint64_t map_len;
 
    bool is_imported;
 
