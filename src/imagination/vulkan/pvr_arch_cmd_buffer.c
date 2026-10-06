@@ -1863,9 +1863,16 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
             pds_pixel_event_program.data_offset;
       }
 
+      /* A z-only render shades no opaque or translucent object, so a load op
+       * (e.g. depth replicated for an input attachment) would never run.
+       */
+      bool has_load_op = hw_render->load_op_state != NULL;
+      for (uint32_t i = 0; i < hw_render->subpass_count && !has_load_op; i++)
+         has_load_op = hw_render->subpasses[i].load_op != NULL;
+
       job->z_only_render = !hw_render->eot_surface_count &&
                            !sub_cmd->frag_has_side_effects &&
-                           !sub_cmd->has_depth_feedback;
+                           !sub_cmd->has_depth_feedback && !has_load_op;
 
       memcpy(job->pbe_reg_words,
              emit_state.pbe_reg_words,
