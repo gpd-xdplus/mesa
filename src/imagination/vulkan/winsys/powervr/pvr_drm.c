@@ -957,15 +957,22 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    if (result != VK_SUCCESS)
       goto err_pvr_free_static_memory;
 
-   /* Without the page, shaders fall back to the mutex emulation. */
-   if (drm_ws->base.cas_lock_addr.addr &&
-       pvr_winsys_helper_allocate_cas_lock_memory(&drm_ws->base,
-                                                  pvr_drm_heap_alloc_carveout,
-                                                  &drm_ws->general_heap.base,
-                                                  &drm_ws->cas_lock_vma) !=
-          VK_SUCCESS) {
-      drm_ws->base.cas_lock_addr = PVR_DEV_ADDR_INVALID;
-      drm_ws->cas_lock_vma = NULL;
+   /* Without the page, shaders fall back to the mutex emulation; out of
+    * memory is reported as such, not as a missing page.
+    */
+   if (drm_ws->base.cas_lock_addr.addr) {
+      result =
+         pvr_winsys_helper_allocate_cas_lock_memory(&drm_ws->base,
+                                                    pvr_drm_heap_alloc_carveout,
+                                                    &drm_ws->general_heap.base,
+                                                    &drm_ws->cas_lock_vma);
+      if (result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+          result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+         goto err_pvr_free_static_memory;
+      if (result != VK_SUCCESS) {
+         drm_ws->base.cas_lock_addr = PVR_DEV_ADDR_INVALID;
+         drm_ws->cas_lock_vma = NULL;
+      }
    }
 
    *ws_out = &drm_ws->base;
