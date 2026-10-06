@@ -1188,9 +1188,11 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
          uint32_t row_count;
 
          /* The texel unwind for addresses off 4 bytes only keeps the first
-          * row in place, so such copies go one row per transfer.
+          * row in place, and an odd stride in texels misplaces every row, so
+          * such copies go one row per transfer.
           */
-         if (((dst_surface.dev_addr.addr | row_pitch) & 3U) == 0)
+         if (((dst_surface.dev_addr.addr | row_pitch) & 3U) == 0 &&
+             !(dst_surface.stride & 1U))
             rows = dst_rect.extent.height;
 
          row_count = DIV_ROUND_UP(dst_rect.extent.height, rows);
