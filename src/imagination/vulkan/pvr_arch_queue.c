@@ -1131,6 +1131,8 @@ struct pvr_suspended_data {
    bool disable_compute_overlap;
    bool get_vis_results;
    const struct pvr_query_pool *query_pool;
+   pvr_dev_addr_t scissor_table_addr;
+   pvr_dev_addr_t depth_bias_table_addr;
 };
 
 static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
@@ -1195,6 +1197,19 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
             sub_cmd->gfx.job.disable_compute_overlap |=
                suspended_data->disable_compute_overlap;
             sub_cmd->gfx.job.get_vis_results |= suspended_data->get_vis_results;
+
+            /* The last part's fragment job rasterizes the earlier parts'
+             * primitives too: a part with no table keeps theirs.
+             */
+            if (!sub_cmd->gfx.job.scissor_table_addr.addr) {
+               sub_cmd->gfx.job.scissor_table_addr =
+                  suspended_data->scissor_table_addr;
+            }
+            if (!sub_cmd->gfx.job.depth_bias_table_addr.addr) {
+               sub_cmd->gfx.job.depth_bias_table_addr =
+                  suspended_data->depth_bias_table_addr;
+            }
+
             if (!sub_cmd->gfx.query_pool) {
                sub_cmd->gfx.query_pool = suspended_data->query_pool;
             } else if (suspended_data->query_pool &&
@@ -1212,12 +1227,18 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                sub_cmd->gfx.job.disable_compute_overlap;
             suspended_data->get_vis_results = sub_cmd->gfx.job.get_vis_results;
             suspended_data->query_pool = sub_cmd->gfx.query_pool;
+            suspended_data->scissor_table_addr =
+               sub_cmd->gfx.job.scissor_table_addr;
+            suspended_data->depth_bias_table_addr =
+               sub_cmd->gfx.job.depth_bias_table_addr;
          } else {
             suspended_data->rts = NULL;
             suspended_data->frag_uses_atomic_ops = false;
             suspended_data->disable_compute_overlap = false;
             suspended_data->get_vis_results = false;
             suspended_data->query_pool = NULL;
+            suspended_data->scissor_table_addr = PVR_DEV_ADDR_INVALID;
+            suspended_data->depth_bias_table_addr = PVR_DEV_ADDR_INVALID;
          }
 
          assert(sub_cmd->gfx.job.view_state.rt_datasets);
