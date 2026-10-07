@@ -66,6 +66,8 @@ static const struct debug_named_value debug_control[] = {
      "Make every job wait for all earlier jobs, to find missing synchronisation." },
    { "emptytiles", PVR_DEBUG_PROCESS_EMPTY_TILES,
      "Load and store the empty tiles of renders that rasterize." },
+   { "nopixmerge", PVR_DEBUG_NO_PIXEL_MERGE,
+     "Keep the ISP from merging pixels of different primitives into one USC task." },
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
