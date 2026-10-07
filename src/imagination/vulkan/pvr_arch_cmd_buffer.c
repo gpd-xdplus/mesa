@@ -2196,10 +2196,13 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->run_frag = true;
    }
 
-   /* Nothing rasterized: tiles without primitives keep their contents, so
-    * the fragment job need not load and store them.
+   /* Tiles without primitives keep their contents, so the fragment job need
+    * not load and store them.
     */
-   if (!sub_cmd->rasterizes && !sub_cmd->barrier_load &&
+   const bool skip_ok = !hw_render->requires_frag_pr &&
+                        !sub_cmd->multiview_enabled &&
+                        !PVR_IS_DEBUG_SET(PROCESS_EMPTY_TILES);
+   if ((!sub_cmd->rasterizes || skip_ok) && !sub_cmd->barrier_load &&
        !sub_cmd->barrier_store && !sub_cmd->query_pool &&
        !cmd_buffer->state.current_sub_cmd->is_resume &&
        pvr_render_preserves_empty_tiles(hw_render)) {
