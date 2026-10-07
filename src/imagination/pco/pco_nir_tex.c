@@ -886,6 +886,17 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    }
 
    if (tex->is_array && tex->op != nir_texop_lod) {
+      /* A fetch from a layer past the view reads zero (robustImageAccess). */
+      if (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) {
+         nir_def *layer_ok =
+            nir_ult(b,
+                    int_array_index,
+                    nir_iadd_imm(b, usclib_tex_state_array_max(b, tex_state), 1));
+         buf_in_bounds =
+            buf_in_bounds ? nir_iand(b, buf_in_bounds, layer_ok) : layer_ok;
+         data->common.uses.usclib = true;
+      }
+
       if (hw_array_support) {
          /* The TPU takes the layer as a float. */
          nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
@@ -2026,6 +2037,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          assert(array_index);
 
          nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
+         if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+            nir_def *layer_ok =
+               nir_ult(b, array_index, nir_iadd_imm(b, array_max, 1));
+            buf_in_bounds =
+               buf_in_bounds ? nir_iand(b, buf_in_bounds, layer_ok) : layer_ok;
+         }
          array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
 
          nir_def *tex_meta = nir_load_tex_meta_pco(b,
