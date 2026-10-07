@@ -618,6 +618,37 @@ static bool fs_reads_helper(nir_shader *shader)
    return false;
 }
 
+/* Whether a demote or terminate comes after the instruction: the discard
+ * condition read before it would miss that kill.
+ */
+static bool kill_follows(nir_intrinsic_instr *store)
+{
+   bool after = false;
+   nir_foreach_block (block, nir_cf_node_get_function(&store->instr.block->cf_node)) {
+      nir_foreach_instr (instr, block) {
+         if (instr == &store->instr) {
+            after = true;
+            continue;
+         }
+
+         if (!after || instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+         case nir_intrinsic_terminate:
+         case nir_intrinsic_terminate_if:
+            return true;
+         default:
+            break;
+         }
+      }
+   }
+
+   return false;
+}
+
 static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 {
    nir_shader *shader = b->shader;
@@ -649,7 +680,8 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
     * or if there are no stores, at the end; the stores sink below it later.
     * A depth written after that store is not defined there yet.
     */
-   if (state->stores.size > 0 && !state->depth_after_color)
+   if (state->stores.size > 0 && !state->depth_after_color &&
+       !kill_follows(*(nir_intrinsic_instr **)util_dynarray_begin(&state->stores)))
       b->cursor = nir_before_instr(
          &(*(nir_intrinsic_instr **)util_dynarray_begin(&state->stores))->instr);
    else
