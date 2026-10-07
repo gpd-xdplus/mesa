@@ -552,6 +552,18 @@ static void pvr_pipeline_finish(struct pvr_device *device,
    vk_object_base_finish(&pipeline->base);
 }
 
+static bool pvr_lower_view_index_zero(nir_builder *b,
+                                      nir_intrinsic_instr *intr,
+                                      UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_view_index)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_int(b, 0));
+   return true;
+}
+
 static void pvr_early_init_shader_data(pco_data *data,
                                        nir_shader *nir,
                                        const void *pCreateInfo,
@@ -2427,11 +2439,21 @@ static void pvr_early_init_shader_data(pco_data *data,
             data->common.multiview = false;
       }
 
-      nir_foreach_variable_with_modes (var, nir, nir_var_system_value) {
-         if (var->data.location == SYSTEM_VALUE_VIEW_INDEX) {
-            data->common.multiview = true;
-            break;
-         }
+      /* Without a view mask the view index is 0, whatever the stage
+       * feeding the fragment shader holds.
+       */
+      bool reads_view_index = false;
+      nir_foreach_variable_with_modes (var, nir, nir_var_system_value)
+         reads_view_index |= var->data.location == SYSTEM_VALUE_VIEW_INDEX;
+
+      if (!data->common.multiview && reads_view_index) {
+         NIR_PASS(_, nir, nir_lower_system_values);
+         NIR_PASS(_,
+                  nir,
+                  nir_shader_intrinsics_pass,
+                  pvr_lower_view_index_zero,
+                  nir_metadata_control_flow,
+                  NULL);
       }
 
       break;
