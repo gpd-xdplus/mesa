@@ -3029,6 +3029,14 @@ static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
    pvr_tess_merge_info(&gfx_pipeline->tess.info, &nir->info);
 
    const struct pvr_tess_info *info = &gfx_pipeline->tess.info;
+
+   /* The modes may be declared in the control shader only; the evaluation
+    * shader's lowering reads its own.
+    */
+   nir->info.tess._primitive_mode = info->mode;
+   nir->info.tess.spacing = info->spacing;
+   nir->info.tess.ccw = info->ccw;
+   nir->info.tess.point_mode = info->points;
    if (info->points)
       gfx_pipeline->tess.prim = MESA_PRIM_POINTS;
    else if (info->mode == TESS_PRIMITIVE_ISOLINES)
