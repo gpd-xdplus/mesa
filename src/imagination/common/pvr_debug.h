@@ -52,6 +52,7 @@ extern uint32_t PVR_DEBUG;
 #define PVR_DEBUG_SLC_MEM BITFIELD_BIT(15)
 #define PVR_DEBUG_SERIAL BITFIELD_BIT(16)
 #define PVR_DEBUG_PROCESS_EMPTY_TILES BITFIELD_BIT(17)
+#define PVR_DEBUG_NO_PIXEL_MERGE BITFIELD_BIT(18)
 
 void pvr_process_debug_variable(void);
 
