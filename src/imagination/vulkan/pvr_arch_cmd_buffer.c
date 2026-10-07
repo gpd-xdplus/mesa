@@ -2209,8 +2209,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->process_empty_tiles = false;
    }
 
-   /* TODO: Enable pixel merging when it's safe to do. */
-   job->disable_pixel_merging = true;
+   job->disable_pixel_merging = PVR_IS_DEBUG_SET(NO_PIXEL_MERGE);
 
    return VK_SUCCESS;
 }
