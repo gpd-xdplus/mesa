@@ -1877,6 +1877,29 @@ nir_remove_non_entrypoints_or_preamble(nir_shader *nir)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
+/* Texture lowering reads descriptor state per sample; inside a loop that
+ * state, and arithmetic on it, may be hoisted even past a break.
+ */
+static bool licm_tex_state_filter(nir_instr *instr,
+                                  UNUSED nir_loop *loop,
+                                  UNUSED bool dominates_exit)
+{
+   if (instr->type == nir_instr_type_alu)
+      return true;
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_tex_state_pco:
+   case nir_intrinsic_load_smp_state_pco:
+   case nir_intrinsic_load_tex_meta_pco:
+      return true;
+   default:
+      return false;
+   }
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -2028,6 +2051,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             });
    NIR_PASS(_, nir, pco_nir_lower_tex_border, data);
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
+   NIR_PASS(_, nir, nir_opt_licm, licm_tex_state_filter);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       if (!internal && data->fs.uses.alpha_to_coverage)
