@@ -6199,6 +6199,8 @@ static VkResult pvr_flush_push_descriptors(
       push_set->instantiate_set.size = push_set->layout->size;
       push_set->instantiate_set.dev_addr = bo->dev_addr;
       push_set->instantiate_set.mapping = pvr_bo_suballoc_get_map_addr(bo);
+      /* The pushed data is the set's host copy. */
+      push_set->instantiate_set.host = push_set->data;
 
       desc_state->push_set_dirty = false;
    }
@@ -6316,7 +6318,7 @@ static VkResult pvr_setup_descriptor_mappings_for(
                                                    ubo->elem];
          } else {
             memcpy(&desc,
-                   (uint8_t *)descriptor_set->mapping + binding->offset +
+                   (uint8_t *)descriptor_set->host + binding->offset +
                       ubo->elem * binding->stride,
                    sizeof(desc));
          }

@@ -19,6 +19,23 @@
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
 
+/* Writes one descriptor to the set's host copy and its GPU memory. */
+static void
+desc_put(const struct pvr_descriptor_set *set,
+         unsigned offset,
+         const void *src,
+         size_t size)
+{
+   void *host = (uint8_t *)set->host + offset;
+
+   if (src)
+      memcpy(host, src, size);
+   else
+      memset(host, 0, size);
+
+   memcpy((uint8_t *)set->mapping + offset, host, size);
+}
+
 static void
 write_buffer(const struct pvr_descriptor_set *set,
              const VkDescriptorBufferInfo *buffer_info,
@@ -26,10 +43,9 @@ write_buffer(const struct pvr_descriptor_set *set,
              uint32_t elem)
 {
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
-   void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(struct pvr_buffer_descriptor));
+      desc_put(set, desc_offset, NULL, sizeof(struct pvr_buffer_descriptor));
       return;
    }
 
@@ -46,7 +62,7 @@ write_buffer(const struct pvr_descriptor_set *set,
       .size = range,
    };
 
-   memcpy(desc_mapping, &buffer_desc, sizeof(buffer_desc));
+   desc_put(set, desc_offset, &buffer_desc, sizeof(buffer_desc));
 }
 
 static void
@@ -84,7 +100,6 @@ write_sampler(const struct pvr_descriptor_set *set,
               uint32_t elem)
 {
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
-   void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
    struct pvr_sampler *sampler;
 
    if (binding->immutable_sampler_count) {
@@ -96,7 +111,7 @@ write_sampler(const struct pvr_descriptor_set *set,
    }
 
    struct pvr_sampler_descriptor sampler_desc = sampler->descriptor;
-   memcpy(desc_mapping, &sampler_desc, sizeof(sampler_desc));
+   desc_put(set, desc_offset, &sampler_desc, sizeof(sampler_desc));
 }
 
 static void
@@ -106,7 +121,6 @@ write_image_sampler(const struct pvr_descriptor_set *set,
                     uint32_t elem)
 {
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
-   void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    struct pvr_combined_image_sampler_descriptor image_sampler_desc = { 0 };
 
@@ -157,7 +171,7 @@ write_image_sampler(const struct pvr_descriptor_set *set,
       image_sampler_desc.image = device->null_state.null_image;
    }
 
-   memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
+   desc_put(set, desc_offset, &image_sampler_desc, sizeof(image_sampler_desc));
 }
 
 static void
@@ -169,12 +183,11 @@ write_input_attachment(const struct pvr_descriptor_set *set,
    VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
 
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
-   void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    struct pvr_image_descriptor image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT];
 
-   memcpy(desc_mapping, &image_desc, sizeof(image_desc));
+   desc_put(set, desc_offset, &image_desc, sizeof(image_desc));
 }
 
 static void
@@ -187,7 +200,6 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
 
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
-   void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    struct pvr_image_descriptor sampled_image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
@@ -195,7 +207,7 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    /* YCbCr must use combined image smapler */
    assert(!image_view->sampler_words[0] && !image_view->sampler_words[1]);
 
-   memcpy(desc_mapping, &sampled_image_desc, sizeof(sampled_image_desc));
+   desc_put(set, desc_offset, &sampled_image_desc, sizeof(sampled_image_desc));
 }
 
 static void
@@ -206,10 +218,9 @@ write_storage_image(const struct pvr_descriptor_set *set,
                     const struct pvr_device_info *dev_info)
 {
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
-   void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (image_info->imageView == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      desc_put(set, desc_offset, NULL, sizeof(struct pvr_image_descriptor));
       return;
    }
 
@@ -232,7 +243,7 @@ write_storage_image(const struct pvr_descriptor_set *set,
                                              &word1);
    }
 
-   memcpy(desc_mapping, &storage_image_desc, sizeof(storage_image_desc));
+   desc_put(set, desc_offset, &storage_image_desc, sizeof(storage_image_desc));
 }
 
 static void
@@ -244,10 +255,9 @@ write_buffer_view(const struct pvr_descriptor_set *set,
                   const struct pvr_device_info *dev_info)
 {
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
-   void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (_buffer_view == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      desc_put(set, desc_offset, NULL, sizeof(struct pvr_image_descriptor));
       return;
    }
 
@@ -265,7 +275,7 @@ write_buffer_view(const struct pvr_descriptor_set *set,
                                              &word1);
    }
 
-   memcpy(desc_mapping, &buffer_view_state, sizeof(buffer_view_state));
+   desc_put(set, desc_offset, &buffer_view_state, sizeof(buffer_view_state));
 }
 
 static void write_inline_uniform_block(
@@ -276,9 +286,8 @@ static void write_inline_uniform_block(
 {
    assert(binding->stride == 1);
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
-   void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
-   memcpy(desc_mapping, write_iub->pData, write_iub->dataSize);
+   desc_put(set, desc_offset, write_iub->pData, write_iub->dataSize);
 }
 
 void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
@@ -471,16 +480,14 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             const unsigned src_desc_offset =
                src_binding->offset +
                ((copy->srcArrayElement + j) * src_binding->stride);
-            const void *src_desc_mapping =
-               (uint8_t *)src_set->mapping + src_desc_offset;
+            const void *src_desc =
+               (uint8_t *)src_set->host + src_desc_offset;
 
             const unsigned dst_desc_offset =
                dst_binding->offset +
                ((copy->dstArrayElement + j) * dst_binding->stride);
-            void *dst_desc_mapping =
-               (uint8_t *)dst_set->mapping + dst_desc_offset;
 
-            memcpy(dst_desc_mapping, src_desc_mapping, src_binding->stride);
+            desc_put(dst_set, dst_desc_offset, src_desc, src_binding->stride);
          }
       }
    }
