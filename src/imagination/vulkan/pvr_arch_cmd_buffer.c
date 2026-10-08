@@ -1772,6 +1772,17 @@ pvr_render_preserves_empty_tiles(const struct pvr_renderpass_hwsetup_render *hw_
    return true;
 }
 
+/* A layered render always partial-renders into the scratch buffer: a partial
+ * render straight into its attachments loses later draws of a layer.
+ */
+static bool
+pvr_render_prs_to_scratch(const struct pvr_renderpass_hwsetup_render *hw_render,
+                          const struct pvr_render_state *rstate)
+{
+   return hw_render->requires_frag_pr ||
+          (rstate && rstate->layers > 1 && !hw_render->multiview_enabled);
+}
+
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -1918,7 +1929,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       /* After a partial render into the scratch buffer the pass restarts
        * from what it stored there, not from its own load op.
        */
-      if (hw_render->requires_frag_pr) {
+      if (pvr_render_prs_to_scratch(hw_render, rstate)) {
          for (uint32_t i = 0; i < load_op_state->load_op_count; i++) {
             const uint32_t v = load_op_state->load_ops[i].view_indices[0];
 
@@ -1932,7 +1943,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->process_empty_tiles = render_pass_info->process_empty_tiles;
    }
 
-   if (!hw_render->requires_frag_pr) {
+   if (!pvr_render_prs_to_scratch(hw_render, rstate)) {
       memcpy(job->pr_pbe_reg_words,
              job->pbe_reg_words,
              sizeof(job->pbe_reg_words));
@@ -2199,7 +2210,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
    /* Tiles without primitives keep their contents, so the fragment job need
     * not load and store them.
     */
-   const bool skip_ok = !hw_render->requires_frag_pr &&
+   const bool skip_ok = !pvr_render_prs_to_scratch(hw_render, rstate) &&
                         !sub_cmd->multiview_enabled &&
                         !PVR_IS_DEBUG_SET(PROCESS_EMPTY_TILES);
    if ((!sub_cmd->rasterizes || skip_ok) && !sub_cmd->barrier_load &&
@@ -2682,7 +2693,9 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
             pvr_arch_pass_info_get_hw_render(&state->render_pass_info,
                                              gfx_sub_cmd->hw_render_idx);
 
-         if (hw_render && hw_render->requires_frag_pr &&
+         if (hw_render &&
+             pvr_render_prs_to_scratch(hw_render,
+                                       state->render_pass_info.rstate) &&
              !hw_render->multiview_enabled) {
             pvr_clear_layers_keepalive(cmd_buffer,
                                        state->render_pass_info.rstate->layers);
