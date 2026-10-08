@@ -607,6 +607,7 @@ struct split_workgroup_state {
    unsigned old_size[3];
    unsigned new_size[3];
    unsigned shift[3];
+   nir_variable *piece;
 };
 
 static bool split_workgroup_intr(nir_builder *b,
@@ -615,66 +616,52 @@ static bool split_workgroup_intr(nir_builder *b,
 {
    const struct split_workgroup_state *state = cb_data;
 
-   switch (intr->intrinsic) {
-   case nir_intrinsic_load_workgroup_id:
-   case nir_intrinsic_load_num_workgroups:
-   case nir_intrinsic_load_local_invocation_index:
-      break;
-   default:
+   if (intr->intrinsic != nir_intrinsic_load_local_invocation_index)
       return false;
-   }
 
-   /* Read the hardware value after the instruction, so it is not visited. */
+   /* Position in the hardware workgroup, moved to the current piece's place
+    * in the application's workgroup, then flattened with its sizes.
+    */
    b->cursor = nir_after_instr(&intr->instr);
-   nir_def *hw = &intr->def;
-   nir_def *res;
+   nir_def *piece = nir_load_var(b, state->piece);
+   nir_def *rest = &intr->def;
+   nir_def *res = nir_imm_int(b, 0);
+   unsigned stride = 1;
+   unsigned piece_shift = 0;
+   for (unsigned u = 0; u < 3; ++u) {
+      nir_def *local = u == 2 ? rest : nir_umod_imm(b, rest, state->new_size[u]);
+      if (u != 2)
+         rest = nir_udiv_imm(b, rest, state->new_size[u]);
 
-   if (intr->intrinsic == nir_intrinsic_load_local_invocation_index) {
-      /* Position in the hardware workgroup, moved to this piece's place in
-       * the application's workgroup, then flattened with its sizes.
-       */
-      nir_def *hw_id = nir_load_workgroup_id(b);
-      nir_def *rest = hw;
-      res = nir_imm_int(b, 0);
-      unsigned stride = 1;
-      for (unsigned u = 0; u < 3; ++u) {
-         nir_def *local = u == 2 ? rest
-                                 : nir_umod_imm(b, rest, state->new_size[u]);
-         if (u != 2)
-            rest = nir_udiv_imm(b, rest, state->new_size[u]);
-
-         nir_def *piece = nir_iand_imm(b,
-                                       nir_channel(b, hw_id, u),
-                                       BITFIELD_MASK(state->shift[u]));
-         local = nir_iadd(b, local, nir_imul_imm(b, piece, state->new_size[u]));
-         res = nir_iadd(b, res, nir_imul_imm(b, local, stride));
-         stride *= state->old_size[u];
+      if (state->shift[u]) {
+         nir_def *p = nir_iand_imm(b,
+                                   nir_ushr_imm(b, piece, piece_shift),
+                                   BITFIELD_MASK(state->shift[u]));
+         local = nir_iadd(b, local, nir_imul_imm(b, p, state->new_size[u]));
+         piece_shift += state->shift[u];
       }
-   } else {
-      nir_def *comps[3];
-      for (unsigned u = 0; u < 3; ++u)
-         comps[u] = nir_ushr_imm(b, nir_channel(b, hw, u), state->shift[u]);
 
-      res = nir_vec(b, comps, 3);
+      res = nir_iadd(b, res, nir_imul_imm(b, local, stride));
+      stride *= state->old_size[u];
    }
 
-   nir_def_rewrite_uses_after(hw, res);
+   nir_def_rewrite_uses_after(&intr->def, res);
    return true;
 }
 
 /**
- * \brief Runs a workgroup the hardware cannot hold as several smaller ones.
+ * \brief Runs a workgroup the hardware cannot hold as a loop over pieces.
  *
  * Without shared variables or barriers the invocations of a workgroup are
  * independent, so a group over the hardware's limit is halved along an axis
- * until it fits and the dispatch runs that many more groups. The workgroup
- * id, the workgroup count and the local index keep their application values.
+ * until it fits, and each hardware workgroup runs the shader once per piece.
+ * The dispatch keeps the application's workgroup count, so indirect
+ * dispatches need nothing extra.
  *
  * \param[in,out] shader NIR shader.
- * \param[in,out] data Shader data.
  * \return True if the pass made progress.
  */
-static bool pco_nir_split_workgroup(nir_shader *shader, pco_data *data)
+static bool pco_nir_split_workgroup(nir_shader *shader)
 {
    struct split_workgroup_state state = { 0 };
    unsigned invocations = 1;
@@ -705,6 +692,7 @@ static bool pco_nir_split_workgroup(nir_shader *shader, pco_data *data)
       }
    }
 
+   unsigned pieces = 1;
    while (invocations > PCO_MAX_WORKGROUP_INVOCATIONS) {
       /* Halve the longest even axis. */
       int axis = -1;
@@ -721,17 +709,38 @@ static bool pco_nir_split_workgroup(nir_shader *shader, pco_data *data)
       state.new_size[axis] /= 2;
       state.shift[axis]++;
       invocations /= 2;
+      pieces *= 2;
    }
+
+   /* A return must end only the current piece. */
+   NIR_PASS(_, shader, nir_lower_returns);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   state.piece = nir_local_variable_create(impl, glsl_uint_type(), "piece");
+   nir_store_var(&b, state.piece, nir_imm_int(&b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_cf_reinsert(&body, b.cursor);
+      b.cursor = nir_after_cf_list(&loop->body);
+      nir_def *next = nir_iadd_imm(&b, nir_load_var(&b, state.piece), 1);
+      nir_store_var(&b, state.piece, next, 1);
+      nir_break_if(&b, nir_uge_imm(&b, next, pieces));
+   }
+   nir_pop_loop(&b, loop);
+   nir_progress(true, impl, nir_metadata_none);
 
    nir_shader_intrinsics_pass(shader,
                               split_workgroup_intr,
                               nir_metadata_control_flow,
                               &state);
 
-   for (unsigned u = 0; u < 3; ++u) {
+   for (unsigned u = 0; u < 3; ++u)
       shader->info.workgroup_size[u] = state.new_size[u];
-      data->cs.split_shift[u] = state.shift[u];
-   }
 
    return true;
 }
@@ -1421,7 +1430,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (nir->info.stage == MESA_SHADER_COMPUTE)
-      NIR_PASS(_, nir, pco_nir_split_workgroup, data);
+      NIR_PASS(_, nir, pco_nir_split_workgroup);
 
    NIR_PASS(_, nir, nir_lower_subgroups, &(nir_lower_subgroups_options){
          .subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK,

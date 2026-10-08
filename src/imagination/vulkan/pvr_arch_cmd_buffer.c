@@ -7294,28 +7294,12 @@ static void pvr_cmd_dispatch(
          goto end_cmd_dispatch;
    }
 
-   /* A split workgroup runs as several hardware workgroups along an axis. */
-   uint32_t hw_base_group[PVR_WORKGROUP_DIMENSIONS];
-   uint32_t hw_workgroup_size[PVR_WORKGROUP_DIMENSIONS];
-   bool split = false;
-   for (unsigned u = 0; u < PVR_WORKGROUP_DIMENSIONS; ++u) {
-      hw_base_group[u] = base_group[u] << cs_data->cs.split_shift[u];
-      hw_workgroup_size[u] = workgroup_size[u] << cs_data->cs.split_shift[u];
-      split |= !!cs_data->cs.split_shift[u];
-   }
-
-   if (split && indirect_addr.addr != PVR_DEV_ADDR_INVALID.addr) {
-      mesa_logw_once(
-         "pvr: indirect dispatch of a workgroup over %u invocations runs only part of it",
-         512U);
-   }
-
    pvr_compute_update_shared(cmd_buffer, sub_cmd);
    pvr_compute_update_kernel(cmd_buffer,
                              sub_cmd,
                              indirect_addr,
-                             hw_base_group,
-                             hw_workgroup_size);
+                             base_group,
+                             workgroup_size);
 end_cmd_dispatch:
    PVR_TRACE_END_COMPUTE(cmd_buffer);
 }
