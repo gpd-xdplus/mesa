@@ -161,6 +161,21 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    VkExtent3D extent =
       vk_image_extent_to_elements(&image->vk, plane->physical_extent);
 
+   /* The TPU sizes a compressed twiddled level from the power of two of the
+    * block count, not from the padded texel extent; they differ unless the
+    * block is 4x4, and the texel rule under-allocates the levels it reads.
+    */
+   if (vk_format_is_compressed(plane_format) &&
+       (image->vk.mip_levels > 1 ||
+        image->memlayout == PVR_MEMLAYOUT_TWIDDLED)) {
+      extent.width = util_next_power_of_two(
+         DIV_ROUND_UP(image->vk.extent.width,
+                      vk_format_get_blockwidth(plane_format)));
+      extent.height = util_next_power_of_two(
+         DIV_ROUND_UP(image->vk.extent.height,
+                      vk_format_get_blockheight(plane_format)));
+   }
+
    assert(image->vk.mip_levels <= ARRAY_SIZE(plane->mip_levels));
 
    plane->layer_size = 0;
