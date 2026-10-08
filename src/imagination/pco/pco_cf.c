@@ -93,10 +93,31 @@ static inline bool body_has_non_preds(struct list_head *body)
    return last_instr->op == PCO_OP_BR;
 }
 
+static inline unsigned body_instr_count(struct list_head *body)
+{
+   if (list_is_empty(body))
+      return 0;
+
+   unsigned count = 0;
+   pco_block *block = pco_cf_node_as_block(pco_cf_node_head(body));
+   pco_foreach_instr_in_block (instr, block) {
+      ++count;
+   }
+
+   return count;
+}
+
 static inline bool can_pred_exec(pco_if *pif)
 {
    if (PCO_DEBUG(NO_PRED_CF))
       return false;
+
+   /* A predicated body always runs; a branch skips when no instance needs it. */
+   if (!PCO_DEBUG(FLATTEN_LOOP_IFS) &&
+       body_instr_count(&pif->then_body) + body_instr_count(&pif->else_body) >
+          PCO_PRED_CF_MAX_INSTRS) {
+      return false;
+   }
 
    /* Skip if there is any nesting. */
    if (list_length(&pif->then_body) > 1 || list_length(&pif->else_body) > 1)
