@@ -150,6 +150,20 @@ static const struct pvr_tex_format_compressed_table_entry {
    struct pvr_tex_format_compressed_description desc;
    bool present;
 } pvr_tex_format_compressed_table[PVR_TEX_FORMAT_COUNT] = {
+   /*   0 */ FORMAT(ASTC_4X4, ASTC_4x4, U8U8U8U8),
+   /*   1 */ FORMAT(ASTC_5X4, ASTC_5x4, U8U8U8U8),
+   /*   2 */ FORMAT(ASTC_5X5, ASTC_5x5, U8U8U8U8),
+   /*   3 */ FORMAT(ASTC_6X5, ASTC_6x5, U8U8U8U8),
+   /*   4 */ FORMAT(ASTC_6X6, ASTC_6x6, U8U8U8U8),
+   /*   5 */ FORMAT(ASTC_8X5, ASTC_8x5, U8U8U8U8),
+   /*   6 */ FORMAT(ASTC_8X6, ASTC_8x6, U8U8U8U8),
+   /*   7 */ FORMAT(ASTC_8X8, ASTC_8x8, U8U8U8U8),
+   /*   8 */ FORMAT(ASTC_10X5, ASTC_10x5, U8U8U8U8),
+   /*   9 */ FORMAT(ASTC_10X6, ASTC_10x6, U8U8U8U8),
+   /*  10 */ FORMAT(ASTC_10X8, ASTC_10x8, U8U8U8U8),
+   /*  11 */ FORMAT(ASTC_10X10, ASTC_10x10, U8U8U8U8),
+   /*  12 */ FORMAT(ASTC_12X10, ASTC_12x10, U8U8U8U8),
+   /*  13 */ FORMAT(ASTC_12X12, ASTC_12x12, U8U8U8U8),
    /*  68 */ FORMAT(ETC2_RGB, ETC2_RGB8, U8U8U8U8),
    /*  69 */ FORMAT(ETC2A_RGBA, ETC2_RGBA8, U8U8U8U8),
    /*  70 */ FORMAT(ETC2_PUNCHTHROUGHA, ETC2_RGB8A1, U8U8U8U8),
@@ -472,6 +486,36 @@ static inline void pvr_border_color_table_pack_single_compressed(
 
       pvr_eac_r11_solid(blk, color->f[0], is_signed);
       pvr_eac_r11_solid(blk + 8, color->f[1], is_signed);
+      return;
+   }
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_4X4:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_5X4:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_5X5:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_6X5:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_6X6:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_8X5:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_8X6:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_8X8:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_10X5:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_10X6:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_10X8:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_10X10:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_12X10:
+   case ROGUE_TEXSTATE_FORMAT_COMPRESSED_ASTC_12X12: {
+      /* A 2D LDR void-extent block: one constant UNORM16 colour, the same
+       * layout for every footprint.
+       */
+      static const uint8_t void_extent[8] = {
+         0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      };
+
+      memcpy(blk, void_extent, sizeof(void_extent));
+      for (uint32_t c = 0; c < 4; c++) {
+         const uint16_t v = (uint16_t)(CLAMP(color->f[c], 0.0f, 1.0f) * 65535.0f + 0.5f);
+
+         blk[8 + 2 * c] = v & 0xff;
+         blk[9 + 2 * c] = v >> 8;
+      }
       return;
    }
    default:
