@@ -65,6 +65,9 @@ static const struct debug_named_value pco_debug_options[] = {
    { "no_sop_mul",
      PCO_DEBUG_NO_SOP_MUL,
      "Do not multiply colour products in the SOP that packs them." },
+   { "flatten_loop_ifs",
+     PCO_DEBUG_FLATTEN_LOOP_IFS,
+     "Flatten large ifs inside loops into selects." },
    DEBUG_NAMED_VALUE_END,
 };
 
