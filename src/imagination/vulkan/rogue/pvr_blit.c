@@ -2540,6 +2540,29 @@ void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
    pvr_clear_attachments(cmd_buffer, 1, attachment, 1, rect, true);
 }
 
+/**
+ * \brief Gives every layer of a layered render one primitive that writes
+ * nothing.
+ *
+ * After a partial render, the last render only processes, and so only
+ * stores, layers that still have geometry; a layer finished before the
+ * last partial render would never reach its attachment. The primitive uses
+ * the no-aspect clear template: no colour, no depth or stencil write, and a
+ * depth test that always fails.
+ */
+void pvr_clear_layers_keepalive(struct pvr_cmd_buffer *cmd_buffer,
+                                uint32_t layer_count)
+{
+   const VkClearAttachment attachment = { .aspectMask = 0 };
+   const VkClearRect rect = {
+      .rect = { .offset = { 0, 0 }, .extent = { 1, 1 } },
+      .baseArrayLayer = 0,
+      .layerCount = layer_count,
+   };
+
+   pvr_clear_attachments(cmd_buffer, 1, &attachment, 1, &rect, false);
+}
+
 void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                                    uint32_t attachmentCount,
                                    const VkClearAttachment *pAttachments,

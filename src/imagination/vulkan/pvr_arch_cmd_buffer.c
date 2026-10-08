@@ -2669,6 +2669,26 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
    case PVR_SUB_CMD_TYPE_GRAPHICS: {
       struct pvr_sub_cmd_gfx *const gfx_sub_cmd = &sub_cmd->gfx;
 
+      /* Partial renders into the scratch buffer: keep every layer in the
+       * last render, or a layer finished earlier is never stored.
+       */
+      if (gfx_sub_cmd->rasterizes && state->render_pass_info.rstate &&
+          state->render_pass_info.rstate->layers > 1 &&
+          PVR_HAS_FEATURE(&device->pdevice->dev_info, gs_rta_support) &&
+          !(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+            cmd_buffer->usage_flags &
+               VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
+         const struct pvr_renderpass_hwsetup_render *hw_render =
+            pvr_arch_pass_info_get_hw_render(&state->render_pass_info,
+                                             gfx_sub_cmd->hw_render_idx);
+
+         if (hw_render && hw_render->requires_frag_pr &&
+             !hw_render->multiview_enabled) {
+            pvr_clear_layers_keepalive(cmd_buffer,
+                                       state->render_pass_info.rstate->layers);
+         }
+      }
+
       if (gfx_sub_cmd->pre_compute) {
          struct pvr_sub_cmd_compute *pre = &gfx_sub_cmd->pre_compute->compute;
 

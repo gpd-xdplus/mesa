@@ -77,6 +77,9 @@ void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
                                        const VkClearAttachment *attachment,
                                        const VkClearRect *rect);
 
+void pvr_clear_layers_keepalive(struct pvr_cmd_buffer *cmd_buffer,
+                                uint32_t layer_count);
+
 void pvr_clear_depth_stencil_image(struct pvr_cmd_buffer *cmd_buffer,
                                    const struct pvr_image *image,
                                    const VkClearDepthStencilValue *pDepthStencil,
