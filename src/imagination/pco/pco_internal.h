@@ -82,9 +82,12 @@ enum pco_debug {
    PCO_DEBUG_NO_ALU_PAIR = BITFIELD64_BIT(15),
    PCO_DEBUG_NO_BORDER_BLEND = BITFIELD64_BIT(16),
    PCO_DEBUG_NO_SOP_MUL = BITFIELD64_BIT(17),
+   PCO_DEBUG_FLATTEN_LOOP_IFS = BITFIELD64_BIT(18),
 };
 
 extern uint64_t pco_debug;
+
+#define PCO_PRED_CF_MAX_INSTRS 8U
 
 #define PCO_DEBUG(flag) unlikely(pco_debug &(PCO_DEBUG_##flag))
 

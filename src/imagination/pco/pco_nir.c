@@ -22,6 +22,7 @@
 /* TODO: Spill only if needed rather than requiring on a threshold. */
 /** Shared memory spill threshold (0.0f-1.0f). */
 #define PCO_SHMEM_THRESHOLD (0.75f)
+#define PCO_LOOP_IF_FLATTEN_LIMIT 8U
 
 /** SPIR-V to NIR options. */
 static const struct spirv_to_nir_options spirv_options = {
@@ -1137,6 +1138,57 @@ static void lower_mem_access(nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_bit_size, lower_bit_size_cb, NULL);
 }
 
+static unsigned instr_comps(nir_instr *instr)
+{
+   nir_def *def = nir_instr_def(instr);
+   return def ? def->num_components : 1;
+}
+
+/* Scalar work in the branches, plus the selects their phis would become. */
+static unsigned if_flatten_cost(nir_if *nif)
+{
+   unsigned count = 0;
+   nir_foreach_block_in_cf_node (block, &nif->cf_node) {
+      nir_foreach_instr (instr, block)
+         count += instr_comps(instr);
+   }
+
+   nir_foreach_phi (phi, nir_cf_node_cf_tree_next(&nif->cf_node))
+      count += phi->def.num_components;
+
+   return count;
+}
+
+static bool cf_node_in_loop(nir_cf_node *node)
+{
+   for (nir_cf_node *n = node->parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return true;
+   }
+
+   return false;
+}
+
+/* In a loop, a branch the whole task skips is cheaper than a flattened
+ * body every iteration; keep large ifs there as branches.
+ */
+static void pco_nir_keep_loop_ifs(nir_shader *nir)
+{
+   if (PCO_DEBUG(FLATTEN_LOOP_IFS))
+      return;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_if *nif = nir_block_get_following_if(block);
+         if (!nif || !cf_node_in_loop(&nif->cf_node))
+            continue;
+
+         if (if_flatten_cost(nif) > PCO_LOOP_IF_FLATTEN_LIMIT)
+            nif->control = nir_selection_control_dont_flatten;
+      }
+   }
+}
+
 static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    bool progress;
@@ -1167,6 +1219,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       NIR_PASS(progress, nir, nir_opt_dead_cf);
       NIR_PASS(progress, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      pco_nir_keep_loop_ifs(nir);
       nir_opt_peephole_select_options peep_opts = {
          .limit = 64,
          .expensive_alu_ok = true,
