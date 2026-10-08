@@ -317,7 +317,7 @@ static void pvr_physical_device_get_supported_features(
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
       .textureCompressionASTC_LDR =
-         PVR_HAS_FEATURE(dev_info, astc) && PVR_IS_DEBUG_SET(ASTC),
+         PVR_HAS_FEATURE(dev_info, astc) && !PVR_IS_DEBUG_SET(NO_ASTC),
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
