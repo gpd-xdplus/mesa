@@ -238,7 +238,8 @@ static inline bool pvr_format_exposed(const struct pvr_physical_device *pdevice,
    if (util_format_description(format)->layout != UTIL_FORMAT_LAYOUT_ASTC)
       return true;
 
-   return PVR_HAS_FEATURE(&pdevice->dev_info, astc) && PVR_IS_DEBUG_SET(ASTC);
+   return PVR_HAS_FEATURE(&pdevice->dev_info, astc) &&
+          !PVR_IS_DEBUG_SET(NO_ASTC);
 }
 
 static inline const struct pvr_format *
