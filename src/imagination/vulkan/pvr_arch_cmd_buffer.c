@@ -3476,11 +3476,10 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
                          : 0;
       }
 
+      /* Dirty on every bind: the dynamic offsets may have changed. */
       if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
-         if (graphics_desc_state->sets[desc_set] != set) {
-            graphics_desc_state->sets[desc_set] = set;
-            graphics_desc_state->dirty_sets |= BITFIELD_BIT(desc_set);
-         }
+         graphics_desc_state->sets[desc_set] = set;
+         graphics_desc_state->dirty_sets |= BITFIELD_BIT(desc_set);
       }
 
       if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
@@ -9640,14 +9639,16 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       state->dirty.fragment_descriptors = true;
    }
 
-   /* Account for dirty descriptor set. */
-   /* TODO: It could be the case that there are no descriptors for a specific
-    * stage, or that the update descriptors aren't active for a particular
-    * stage. In such cases we could avoid regenerating the descriptor PDS
-    * program.
-    */
-   state->dirty.vertex_descriptors |= state->dirty.gfx_desc_dirty;
-   state->dirty.fragment_descriptors |= state->dirty.gfx_desc_dirty;
+   /* A stage's descriptor data is rebuilt only for the sets it reads. */
+   if (state->dirty.gfx_desc_dirty) {
+      const uint32_t sets = state->gfx_desc_state.dirty_sets;
+
+      if (sets & gfx_pipeline->shader_state.vertex.descriptor_state.desc_set_mask)
+         state->dirty.vertex_descriptors = true;
+      if (sets &
+          gfx_pipeline->shader_state.fragment.descriptor_state.desc_set_mask)
+         state->dirty.fragment_descriptors = true;
+   }
 
    if (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
        BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE) ||
@@ -9702,6 +9703,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 
    vk_dynamic_graphics_state_clear_dirty(dynamic_state);
    state->dirty.gfx_desc_dirty = false;
+   state->gfx_desc_state.dirty_sets = 0;
    state->dirty.draw_base_instance = false;
    state->dirty.draw_variant = false;
    state->dirty.fragment_descriptors = false;

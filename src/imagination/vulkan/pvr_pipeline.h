@@ -55,6 +55,9 @@ struct pvr_stage_allocation_descriptor_state {
     */
    struct pvr_pds_info pds_info;
 
+   /* Descriptor sets the program's data reads. */
+   uint32_t desc_set_mask;
+
    /* Already setup compile time static consts. */
    struct pvr_suballoc_bo *static_consts;
 };
