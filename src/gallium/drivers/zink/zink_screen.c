@@ -195,6 +195,9 @@ zink_set_driver_strings(struct zink_screen *screen)
 {
    char buf[1000];
    const char *driver_name = vk_DriverId_to_str(zink_driverid(screen)) + strlen("VK_DRIVER_ID_");
+   /* Unity decodes ETC on the CPU when GL_RENDERER contains "IMAGINATION". */
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA)
+      driver_name = "pvr";
    int written = snprintf(buf, sizeof(buf), "zink Vulkan %d.%d(%s (%s))",
       VK_VERSION_MAJOR(screen->info.device_version),
       VK_VERSION_MINOR(screen->info.device_version),
