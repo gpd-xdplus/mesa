@@ -110,6 +110,7 @@ struct drm_pvr_obj_array {
 #define DRM_IOCTL_PVR_SUBMIT_JOBS PVR_IOCTL(0x0d, DRM_IOW, submit_jobs)
 /* Local extension, numbered clear of the upstream range. */
 #define DRM_IOCTL_PVR_GET_CONTEXT_RESET_STATUS PVR_IOCTL(0x20, DRM_IOWR, get_context_reset_status)
+#define DRM_IOCTL_PVR_SYNC_BO PVR_IOCTL(0x21, DRM_IOW, sync_bo)
 
 /**
  * DOC: PowerVR IOCTL DEV_QUERY interface
@@ -559,10 +560,12 @@ struct drm_pvr_ioctl_dev_query_args {
 #define DRM_PVR_BO_BYPASS_DEVICE_CACHE _BITULL(0)
 #define DRM_PVR_BO_PM_FW_PROTECT _BITULL(1)
 #define DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS _BITULL(2)
-/* Bits 3..63 are reserved. */
+/* Local extension: CPU-cached mapping, kept consistent with DRM_IOCTL_PVR_SYNC_BO. */
+#define DRM_PVR_BO_CPU_CACHED _BITULL(3)
+/* Bits 4..63 are reserved. */
 
 #define DRM_PVR_BO_FLAGS_MASK (DRM_PVR_BO_BYPASS_DEVICE_CACHE | DRM_PVR_BO_PM_FW_PROTECT | \
-			       DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS)
+			       DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS | DRM_PVR_BO_CPU_CACHED)
 
 /**
  * struct drm_pvr_ioctl_create_bo_args - Arguments for %DRM_IOCTL_PVR_CREATE_BO
@@ -855,6 +858,15 @@ struct drm_pvr_ioctl_get_context_reset_status_args {
 	 * this context since it was created.
 	 */
 	__u32 guilty_resets;
+};
+
+/* Local extension: makes a DRM_PVR_BO_CPU_CACHED buffer consistent. */
+#define DRM_PVR_SYNC_BO_TO_CPU _BITULL(0)
+#define DRM_PVR_SYNC_BO_TO_DEVICE _BITULL(1)
+
+struct drm_pvr_ioctl_sync_bo_args {
+	__u32 handle;
+	__u32 flags;
 };
 
 /**

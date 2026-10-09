@@ -68,6 +68,9 @@ VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
                                       int *const fd_out);
 
 VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr);
+void pvr_drm_winsys_buffer_sync(struct pvr_winsys_bo *bo,
+                                bool to_cpu,
+                                bool to_device);
 VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve);
 
 VkResult pvr_drm_heap_alloc_carveout(struct pvr_winsys_heap *const heap,
