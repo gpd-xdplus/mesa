@@ -41,6 +41,11 @@ void pco_ctx_set_cas_lock_addr(pco_ctx *ctx, uint64_t addr);
  * than the core can hold resident at once.
  */
 #define PCO_GLOBAL_SHMEM_REGIONS 64U
+
+/* Shared stores to global memory wait for their data (idf) only up to the
+ * advertised workgroup size: wider workgroups fault with it.
+ */
+#define PCO_GLOBAL_SHMEM_IDF_MAX_LANES 128U
 void pco_ctx_update_dev_info(pco_ctx *ctx,
                              const struct pvr_device_info *dev_info);
 const struct spirv_to_nir_options *pco_spirv_options(void);

@@ -178,7 +178,8 @@ static bool lower_shared_io_to_global(nir_builder *b,
        * arrival cannot overtake the data it publishes.
        */
       nir_def *value = intr->src[0].ssa;
-      if (value->bit_size != 32) {
+      if (value->bit_size != 32 ||
+          local_size > PCO_GLOBAL_SHMEM_IDF_MAX_LANES) {
          nir_store_global_2x32(b,
                                value,
                                addr,
