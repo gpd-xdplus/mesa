@@ -490,7 +490,7 @@ VkResult pvr_drm_winsys_render_submit(
       to_pvr_drm_winsys_rt_dataset(submit_info->rt_dataset);
 
    struct drm_pvr_sync_op geom_sync_ops[PVR_WINSYS_JOB_MAX_WAITS + 2];
-   struct drm_pvr_sync_op pr_sync_ops[1];
+   struct drm_pvr_sync_op pr_sync_ops[PVR_WINSYS_JOB_MAX_WAITS + 1];
    struct drm_pvr_sync_op frag_sync_ops[PVR_WINSYS_JOB_MAX_WAITS + 1];
    unsigned num_geom_syncs = 0, num_pr_syncs = 0, num_frag_syncs = 0;
    uint32_t geom_to_pr_syncobj;
@@ -565,6 +565,14 @@ VkResult pvr_drm_winsys_render_submit(
                DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
       .value = 0,
    };
+
+   /* Partial renders run fragment work, so they wait for what the fragment
+    * job waits for; the kernel holds the geometry job until these signal.
+    */
+   if (submit_info->has_fragment_job)
+      num_pr_syncs = pvr_drm_add_wait_ops(pr_sync_ops,
+                                          num_pr_syncs,
+                                          &frag_state->waits);
 
    /* Frag job */
 
