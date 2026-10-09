@@ -893,7 +893,7 @@ static bool pvr_physical_device_get_properties(
       .standardSampleLocations = true,
       .optimalBufferCopyOffsetAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
       .optimalBufferCopyRowPitchAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
-      .nonCoherentAtomSize = 1U,
+      .nonCoherentAtomSize = 64U,
 
       /* VK_EXT_pipeline_robustness */
       .defaultRobustnessStorageBuffers =
@@ -1392,6 +1392,16 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    pdevice->memory.memoryTypes[0].heapIndex = 0;
+
+   /* Readback memory: CPU-cached, so not coherent with the GPU. */
+   if (pdevice->ws->features.supports_cpu_cached_bo) {
+      pdevice->memory.memoryTypes[1].propertyFlags =
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+      pdevice->memory.memoryTypes[1].heapIndex = 0;
+      pdevice->memory.memoryTypeCount = 2;
+   }
 
    pdevice->heaps_budget = vk_memory_budget_acquire(pdevice->render_devid);
    if (!pdevice->heaps_budget) {

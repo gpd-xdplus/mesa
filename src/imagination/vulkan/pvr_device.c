@@ -434,6 +434,9 @@ VkResult pvr_AllocateMemory(VkDevice _device,
           !PVR_IS_DEBUG_SET(SLC_MEM))
          ws_flags |= PVR_WINSYS_BO_FLAG_GPU_UNCACHED;
 
+      if (mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+         ws_flags |= PVR_WINSYS_BO_FLAG_CPU_CACHED;
+
       /* Keep reads just past a buffer at the end of the allocation mapped. */
       VkDeviceSize bo_size = pAllocateInfo->allocationSize;
       if (bo_size % device->ws->page_size == 0 ||
@@ -665,10 +668,33 @@ VkResult pvr_UnmapMemory2(VkDevice _device,
    return VK_SUCCESS;
 }
 
+/* Only the HOST_CACHED type is non-coherent; the kernel syncs whole buffers. */
+static void pvr_sync_mapped_ranges(struct pvr_device *device,
+                                   uint32_t count,
+                                   const VkMappedMemoryRange *ranges,
+                                   bool to_cpu)
+{
+   if (!device->ws->ops->buffer_sync)
+      return;
+
+   for (uint32_t i = 0; i < count; i++) {
+      VK_FROM_HANDLE(pvr_device_memory, mem, ranges[i].memory);
+      const VkMemoryType *type =
+         &device->pdevice->memory.memoryTypes[mem->vk.memory_type_index];
+
+      /* Clean before invalidating: the sync covers the whole buffer, and an
+       * invalidate alone would drop unflushed writes to other ranges. */
+      if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+         device->ws->ops->buffer_sync(mem->bo, to_cpu, true);
+   }
+}
+
 VkResult pvr_FlushMappedMemoryRanges(VkDevice _device,
                                      uint32_t memoryRangeCount,
                                      const VkMappedMemoryRange *pMemoryRanges)
 {
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   pvr_sync_mapped_ranges(device, memoryRangeCount, pMemoryRanges, false);
    return VK_SUCCESS;
 }
 
@@ -677,6 +703,8 @@ pvr_InvalidateMappedMemoryRanges(VkDevice _device,
                                  uint32_t memoryRangeCount,
                                  const VkMappedMemoryRange *pMemoryRanges)
 {
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   pvr_sync_mapped_ranges(device, memoryRangeCount, pMemoryRanges, true);
    return VK_SUCCESS;
 }
 

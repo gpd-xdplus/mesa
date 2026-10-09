@@ -177,6 +177,9 @@ static uint64_t pvr_drm_get_alloc_flags(uint32_t ws_flags)
    if (ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS)
       drm_flags |= DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS;
 
+   if (ws_flags & PVR_WINSYS_BO_FLAG_CPU_CACHED)
+      drm_flags |= DRM_PVR_BO_CPU_CACHED;
+
    return drm_flags;
 }
 
@@ -297,6 +300,23 @@ VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    return VK_SUCCESS;
+}
+
+void pvr_drm_winsys_buffer_sync(struct pvr_winsys_bo *bo,
+                                bool to_cpu,
+                                bool to_device)
+{
+   struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
+   struct drm_pvr_ioctl_sync_bo_args args = {
+      .handle = drm_bo->handle,
+      .flags = (to_cpu ? DRM_PVR_SYNC_BO_TO_CPU : 0) |
+               (to_device ? DRM_PVR_SYNC_BO_TO_DEVICE : 0),
+   };
+
+   if (!(drm_bo->flags & DRM_PVR_BO_CPU_CACHED) || !args.flags)
+      return;
+
+   drmIoctl(bo->ws->render_fd, DRM_IOCTL_PVR_SYNC_BO, &args);
 }
 
 VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)

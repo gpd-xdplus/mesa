@@ -574,6 +574,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .buffer_get_fd = pvr_drm_winsys_buffer_get_fd,
    .buffer_map = pvr_drm_winsys_buffer_map,
    .buffer_unmap = pvr_drm_winsys_buffer_unmap,
+   .buffer_sync = pvr_drm_winsys_buffer_sync,
    .heap_alloc = pvr_drm_winsys_heap_alloc,
    .heap_free = pvr_drm_winsys_heap_free,
    .vma_map = pvr_drm_winsys_vma_map,
@@ -904,6 +905,23 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    drm_ws->base.sync_types[0] = &drm_ws->base.syncobj_type;
    drm_ws->base.sync_types[1] = NULL;
    drm_ws->base.features.max_job_waits = PVR_WINSYS_JOB_MAX_WAITS;
+
+   /* Kernels without the cached-buffer extension reject the flag. */
+   {
+      struct drm_pvr_ioctl_create_bo_args probe = {
+         .size = drm_ws->base.page_size,
+         .flags = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS | DRM_PVR_BO_CPU_CACHED,
+      };
+      if (!drmIoctl(render_fd, DRM_IOCTL_PVR_CREATE_BO, &probe)) {
+         struct drm_pvr_ioctl_sync_bo_args sync = {
+            .handle = probe.handle,
+            .flags = DRM_PVR_SYNC_BO_TO_CPU,
+         };
+         drm_ws->base.features.supports_cpu_cached_bo =
+            !drmIoctl(render_fd, DRM_IOCTL_PVR_SYNC_BO, &sync);
+         drmCloseBufferHandle(render_fd, probe.handle);
+      }
+   }
 
    simple_mtx_init(&drm_ws->null_job_mtx, mtx_plain);
    simple_mtx_init(&drm_ws->ctx_mtx, mtx_plain);

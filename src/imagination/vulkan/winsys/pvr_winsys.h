@@ -120,6 +120,11 @@ enum pvr_winsys_bo_type {
  * accessible to the Parameter Manager unit and firmware processor.
  */
 #define PVR_WINSYS_BO_FLAG_PM_FW_PROTECT BITFIELD_BIT(2U)
+/**
+ * \brief Flag passed to #pvr_winsys_ops.buffer_create to map the buffer
+ * CPU-cached; #pvr_winsys_ops.buffer_sync keeps it consistent with the GPU.
+ */
+#define PVR_WINSYS_BO_FLAG_CPU_CACHED BITFIELD_BIT(3U)
 
 struct pvr_winsys_bo {
    struct pvr_winsys *ws;
@@ -396,6 +401,8 @@ struct pvr_winsys_ops {
 
    VkResult (*buffer_map)(struct pvr_winsys_bo *bo, void *addr);
    VkResult (*buffer_unmap)(struct pvr_winsys_bo *bo, bool reserve);
+   /* CPU-cached buffers: to_cpu before host reads, to_device after host writes. */
+   void (*buffer_sync)(struct pvr_winsys_bo *bo, bool to_cpu, bool to_device);
 
    VkResult (*heap_alloc)(struct pvr_winsys_heap *heap,
                           uint64_t size,
@@ -498,6 +505,8 @@ struct pvr_winsys {
       bool supports_threaded_submit : 1;
       /* Most waits one job takes, at least 1. */
       uint32_t max_job_waits;
+      /* PVR_WINSYS_BO_FLAG_CPU_CACHED and buffer_sync work. */
+      bool supports_cpu_cached_bo : 1;
    } features;
 
    const struct pvr_winsys_ops *ops;
