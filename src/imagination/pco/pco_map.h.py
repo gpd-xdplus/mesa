@@ -150,7 +150,8 @@ enum pco_igrp_hdr_variant pco_igrp_hdr_variant(pco_igrp *igrp)
    else
       assert(igrp->hdr.alutype == PCO_ALUTYPE_MAIN);
 
-   if (!igrp->hdr.end && !igrp->hdr.atom && !igrp->hdr.rpt && !igrp->hdr.cc)
+   /* rpt holds the repeat count: 1 is a single issue. */
+   if (!igrp->hdr.end && !igrp->hdr.atom && igrp->hdr.rpt <= 1 && !igrp->hdr.cc)
       return PCO_IGRP_HDR_MAIN_BRIEF;
 
    return PCO_IGRP_HDR_MAIN;
