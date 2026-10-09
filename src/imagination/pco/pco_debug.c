@@ -68,6 +68,9 @@ static const struct debug_named_value pco_debug_options[] = {
    { "flatten_loop_ifs",
      PCO_DEBUG_FLATTEN_LOOP_IFS,
      "Flatten large ifs inside loops into selects." },
+   { "no_sop_f16",
+     PCO_DEBUG_NO_SOP_F16,
+     "Blend F16 on-chip targets in F32, not with the F16 form of SOP." },
    DEBUG_NAMED_VALUE_END,
 };
 
