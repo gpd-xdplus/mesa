@@ -402,7 +402,9 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 
          /**/
 
-         *pdest = ctx->spill_data;
+         pco_ref spilled = ctx->spill_data;
+         pco_ref_xfer_mods(&spilled, pdest, false);
+         *pdest = spilled;
 
          pco_instr *next_instr = pco_next_instr(instr);
          if (next_instr && next_instr->op == PCO_OP_WDF)
@@ -453,7 +455,9 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
             load_done = true;
          }
 
-         *pdest = ctx->spill_data;
+         pco_ref reload = ctx->spill_data;
+         pco_ref_xfer_mods(&reload, pdest, false);
+         *pdest = reload;
       }
    }
 }
