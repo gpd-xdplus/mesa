@@ -3983,6 +3983,15 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
          assert(i == ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED || i == ZINK_HEAP_DEVICE_LOCAL_LAZY ||
                 i == ZINK_HEAP_DEVICE_LOCAL_VISIBLE);
          if (i == ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED) {
+            /* Prefer cached non-coherent memory: maps flush and invalidate it. */
+            const VkMemoryPropertyFlags cached =
+               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            for (unsigned j = 0; j < screen->info.mem_props.memoryTypeCount; j++) {
+               if ((screen->info.mem_props.memoryTypes[j].propertyFlags & cached) == cached)
+                  screen->heap_map[i][screen->heap_count[i]++] = j;
+            }
+            if (screen->heap_count[i])
+               continue;
             memcpy(screen->heap_map[i], screen->heap_map[ZINK_HEAP_HOST_VISIBLE_COHERENT], screen->heap_count[ZINK_HEAP_HOST_VISIBLE_COHERENT]);
             screen->heap_count[i] = screen->heap_count[ZINK_HEAP_HOST_VISIBLE_COHERENT];
          } else {

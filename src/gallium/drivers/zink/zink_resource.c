@@ -3447,6 +3447,12 @@ zink_image_map(struct pipe_context *pctx,
       }
 
       ptr = map_resource(screen, staging_res);
+      /* Non-coherent staging memory: drop stale CPU lines before reading. */
+      if (ptr && (usage & PIPE_MAP_READ) && !staging_res->obj->coherent) {
+         VkMappedMemoryRange range = zink_resource_init_mem_range(screen, staging_res->obj, staging_res->obj->offset, staging_res->obj->size);
+         if (VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS)
+            mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
+      }
    } else {
       assert(res->linear);
       ptr = map_resource(screen, res);
@@ -3481,7 +3487,11 @@ zink_image_map(struct pipe_context *pctx,
       if (!res->obj->coherent) {
          VkDeviceSize size = (VkDeviceSize)box->width * box->height * desc->block.bits / 8;
          VkMappedMemoryRange range = zink_resource_init_mem_range(screen, res->obj, res->obj->offset + offset, size);
-         if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
+         /* A read must see the GPU's writes: invalidate, not flush. */
+         if (usage & PIPE_MAP_READ) {
+            if (VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS)
+               mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
+         } else if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
             mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
          }
       }
