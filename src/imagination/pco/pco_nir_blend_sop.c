@@ -18,6 +18,9 @@
  * Without blending, the same instruction packs the colour (two SOPs against
  * a four-slot pck for RGBA8), as the DDK does.
  *
+ * Targets kept as F16 on chip (RGBA16F, sRGB, RGB10A2) blend with the F16
+ * form: one SOP per dword, j and k written as its two halves.
+ *
  * Render targets this pass handles have their format cleared in the blend
  * options handed to nir_lower_blend afterwards, which then leaves them alone.
  */
@@ -43,6 +46,15 @@ static const unsigned sop_sel_f32[6] = { 0x12U, 0x02U, 0x13U, 0x14U, 0x07U, 0x08
 #define SOP_OP_MIN 2U
 #define SOP_OP_MAX 3U
 #define SOP_FMT_U8 3U
+#define SOP_FMT_F16 0U
+/* F16 form: the output half selects that take j and k. */
+#define SOP_OUT_JK 2U
+
+/* F16 half selects (e0, e1) of each slot S0..S5. */
+static const unsigned sop_sel_f16[6][2] = {
+   { 0x00U, 0x01U }, { 0x0aU, 0x0bU }, { 0x03U, 0x04U },
+   { 0x05U, 0x06U }, { 0x0cU, 0x0dU }, { 0x10U, 0x11U },
+};
 
 /* Operand positions: j = (a * e) jop (b * f), k = (c * g) kop (d * h). */
 enum sop_pos { POS_A, POS_E, POS_B, POS_F, POS_C, POS_G, POS_D, POS_H };
@@ -66,10 +78,15 @@ struct blend_ctx {
    const nir_lower_blend_rt *rt;
    bool has_alpha;
    bool reads_dst;
+   /* F16 on-chip target; unorm: its values are clamped to [0, 1]. */
+   bool f16, unorm;
+   /* F16: the destination's two dwords, and the one in S0. */
+   nir_def *dst_dw[2];
+   unsigned cur_dw;
 };
 
 /* Distinct keys standing for the colour and constant channels in a dry run. */
-static nir_def dry_values[8];
+static nir_def dry_values[10];
 
 static nir_def *load_const_comp(struct blend_ctx *ctx, unsigned comp)
 {
@@ -103,6 +120,35 @@ static unsigned slot_value(struct sop_instr *in, nir_def *val, bool is_const)
       if (!in->slot[s]) {
          in->slot[s] = val;
          return sop_sel_f32[s];
+      }
+   }
+
+   return ~0U;
+}
+
+/* Select of a destination channel: a U8 lane of S0, or an F16 half of S0 or
+ * of a slot holding the destination's other dword.
+ */
+static unsigned dst_sel(struct blend_ctx *ctx, struct sop_instr *in, unsigned chan)
+{
+   if (!ctx->f16)
+      return SOP_SEL_S0_U8(chan);
+
+   const unsigned dw = chan / 2, half = chan & 1;
+   if (dw == ctx->cur_dw)
+      return sop_sel_f16[0][half];
+
+   nir_def *val = ctx->b ? ctx->dst_dw[dw] : &dry_values[8 + dw];
+   for (unsigned s = 1; s < 6; ++s)
+      if (in->slot[s] == val)
+         return sop_sel_f16[s][half];
+
+   static const unsigned pref[] = { 1, 4, 5, 2, 3 };
+   for (unsigned u = 0; u < ARRAY_SIZE(pref); ++u) {
+      unsigned s = pref[u];
+      if (!in->slot[s]) {
+         in->slot[s] = val;
+         return sop_sel_f16[s][half];
       }
    }
 
@@ -153,11 +199,13 @@ static bool set_factor(struct blend_ctx *ctx,
       break;
 
    case PIPE_BLENDFACTOR_DST_COLOR:
-      sel = SOP_SEL_S0_U8(chan);
+      sel = dst_sel(ctx, in, chan);
+      clamp = ctx->f16;
       break;
 
    case PIPE_BLENDFACTOR_DST_ALPHA:
-      sel = SOP_SEL_S0_U8(3);
+      sel = dst_sel(ctx, in, 3);
+      clamp = ctx->f16;
       break;
 
    case PIPE_BLENDFACTOR_CONST_COLOR:
@@ -176,6 +224,10 @@ static bool set_factor(struct blend_ctx *ctx,
 
    if (sel == ~0U)
       return false;
+
+   /* Float targets take their factors unclamped. */
+   if (ctx->f16 && !ctx->unorm)
+      clamp = false;
 
    in->sel[pos] = sel;
    if (invert)
@@ -228,8 +280,20 @@ static bool set_channel(struct blend_ctx *ctx,
       return false;
 
    in->sel[src_pos] = sel;
-   in->clamp |= BITFIELD_BIT(hi ? 2 : 0);
-   in->sel[dst_pos] = ctx->reads_dst ? SOP_SEL_S0_U8(chan) : SOP_SEL_ZERO;
+   if (!ctx->f16 || ctx->unorm)
+      in->clamp |= BITFIELD_BIT(hi ? 2 : 0);
+
+   in->sel[dst_pos] = SOP_SEL_ZERO;
+   if (ctx->reads_dst) {
+      unsigned dsel = dst_sel(ctx, in, chan);
+      if (dsel == ~0U)
+         return false;
+
+      in->sel[dst_pos] = dsel;
+      /* The tile can hold what a UNORM target cannot. */
+      if (ctx->unorm)
+         in->clamp |= BITFIELD_BIT(hi ? 3 : 1);
+   }
 
    unsigned op = SOP_OP_ADD;
    enum pipe_blendfactor sf = ch->src_factor, df = ch->dst_factor;
@@ -315,8 +379,13 @@ static bool factor_supported(enum pipe_blendfactor factor)
 /* Whether a render target's blend can go through SOP, and its lane count. */
 static unsigned rt_sop_lanes(const nir_lower_blend_options *opts,
                              unsigned rt,
-                             bool *has_alpha)
+                             bool *has_alpha,
+                             bool *f16,
+                             bool *unorm)
 {
+   *f16 = false;
+   *unorm = true;
+
    const nir_lower_blend_rt *r = &opts->rt[rt];
 
    if (opts->logicop_enable || r->advanced_blend || !r->colormask)
@@ -350,6 +419,18 @@ static unsigned rt_sop_lanes(const nir_lower_blend_options *opts,
       *has_alpha = true;
       lanes = 4;
       break;
+   /* F16 on chip; only blends gain over pck. */
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+      *unorm = false;
+      FALLTHROUGH;
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+      if (PCO_DEBUG(NO_SOP_F16) || !rt_reads_dst(r, 4))
+         return 0;
+      *has_alpha = true;
+      *f16 = true;
+      return 4;
    default:
       return 0;
    }
@@ -363,7 +444,26 @@ static unsigned rt_sop_lanes(const nir_lower_blend_options *opts,
    return lanes;
 }
 
-static nir_def *emit_sop(nir_builder *b, nir_def *s0, struct sop_instr *in)
+/* F16 form: keeps a masked channel's destination half (dst * ONE). */
+static bool set_copy(struct blend_ctx *ctx,
+                     struct sop_instr *in,
+                     unsigned chan,
+                     bool hi)
+{
+   unsigned sel = dst_sel(ctx, in, chan);
+   if (sel == ~0U)
+      return false;
+
+   in->sel[hi ? POS_C : POS_A] = sel;
+   in->sel[hi ? POS_G : POS_E] = SOP_SEL_ZERO;
+   in->oneminus |= BITFIELD_BIT(hi ? 2 : 0);
+   in->sel[hi ? POS_D : POS_B] = SOP_SEL_ZERO;
+   in->sel[hi ? POS_H : POS_F] = SOP_SEL_ZERO;
+   return true;
+}
+
+static nir_def *
+emit_sop(nir_builder *b, nir_def *s0, struct sop_instr *in, unsigned fmt)
 {
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *srcs[6] = { s0 };
@@ -380,7 +480,7 @@ static nir_def *emit_sop(nir_builder *b, nir_def *s0, struct sop_instr *in)
                    in->sel[POS_H] << 15;
    unsigned mods = in->oneminus | (in->clamp & 0x3f) << 4 | in->neg << 10 |
                    (in->clamp >> 6) << 14;
-   unsigned cfg = in->jop | in->kop << 3 | SOP_FMT_U8 << 6 | in->jlane << 8 |
+   unsigned cfg = in->jop | in->kop << 3 | fmt << 6 | in->jlane << 8 |
                   in->klane << 10 | used << 12;
 
    return nir_sop_pco(b,
@@ -401,6 +501,33 @@ static nir_def *build_blend(struct blend_ctx *ctx, nir_def *dst, unsigned lanes)
 {
    unsigned mask = ctx->rt->colormask & BITFIELD_MASK(lanes);
    nir_def *acc = dst;
+
+   if (ctx->f16) {
+      nir_def *out[2];
+      for (unsigned dw = 0; dw < 2; ++dw) {
+         out[dw] = ctx->b ? ctx->dst_dw[dw] : NULL;
+         if (!(mask & (0x3U << (2 * dw))))
+            continue;
+
+         struct sop_instr in = { 0 };
+         in.jlane = SOP_OUT_JK;
+         in.klane = SOP_OUT_JK;
+         ctx->cur_dw = dw;
+         for (unsigned h = 0; h < 2; ++h) {
+            unsigned chan = 2 * dw + h;
+            bool ok = mask & BITFIELD_BIT(chan)
+                         ? set_channel(ctx, &in, chan, h)
+                         : set_copy(ctx, &in, chan, h);
+            if (!ok)
+               return NULL;
+         }
+
+         if (ctx->b)
+            out[dw] = emit_sop(ctx->b, ctx->dst_dw[dw], &in, SOP_FMT_F16);
+      }
+
+      return ctx->b ? nir_vec2(ctx->b, out[0], out[1]) : &dry_values[0];
+   }
 
    for (unsigned pair = 0; pair < lanes; pair += 2) {
       unsigned want[2];
@@ -424,7 +551,7 @@ static nir_def *build_blend(struct blend_ctx *ctx, nir_def *dst, unsigned lanes)
          return NULL;
 
       if (ctx->b)
-         acc = emit_sop(ctx->b, acc, &in);
+         acc = emit_sop(ctx->b, acc, &in, SOP_FMT_U8);
    }
 
    return ctx->b ? acc : &dry_values[0];
@@ -436,12 +563,16 @@ static nir_def *build_blend(struct blend_ctx *ctx, nir_def *dst, unsigned lanes)
 static bool rt_fits(const nir_lower_blend_rt *rt,
                     unsigned lanes,
                     bool has_alpha,
+                    bool f16,
+                    bool unorm,
                     unsigned num_comps)
 {
    struct blend_ctx ctx = {
       .rt = rt,
       .has_alpha = has_alpha,
       .reads_dst = rt_reads_dst(rt, lanes),
+      .f16 = f16,
+      .unorm = unorm,
    };
    for (unsigned c = 0; c < MIN2(num_comps, 4); ++c)
       ctx.src[c] = &dry_values[c];
@@ -479,8 +610,8 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
       return false;
 
    nir_def *src = store->src[0].ssa;
-   bool has_alpha = false;
-   unsigned lanes = rt_sop_lanes(state->opts, rt, &has_alpha);
+   bool has_alpha = false, f16 = false, unorm = true;
+   unsigned lanes = rt_sop_lanes(state->opts, rt, &has_alpha, &f16, &unorm);
 
    b->cursor = nir_before_instr(&store->instr);
 
@@ -489,6 +620,8 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
       .rt = &state->opts->rt[rt],
       .has_alpha = has_alpha,
       .reads_dst = rt_reads_dst(&state->opts->rt[rt], lanes),
+      .f16 = f16,
+      .unorm = unorm,
    };
    for (unsigned c = 0; c < src->num_components && c < 4; ++c)
       ctx.src[c] = nir_channel(b, src, c);
@@ -496,7 +629,7 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
    /* Without blending, a channel that is a product of two values is
     * multiplied by the SOP that packs it: at most four slots for two lanes.
     */
-   if (!PCO_DEBUG(NO_SOP_MUL) && blend_replace(&ctx.rt->rgb) &&
+   if (!PCO_DEBUG(NO_SOP_MUL) && !f16 && blend_replace(&ctx.rt->rgb) &&
        blend_replace(&ctx.rt->alpha)) {
       for (unsigned c = 0; c < src->num_components && c < 4; ++c) {
          nir_scalar s = nir_scalar_resolved(src, c);
@@ -516,14 +649,17 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
    nir_def *dst = nir_imm_int(b, 0);
    if (ctx.reads_dst) {
       sem.fb_fetch_output = true;
-      dst = nir_load_output(b,
-                            1,
-                            32,
-                            nir_imm_int(b, 0),
-                            .base = nir_intrinsic_base(store),
-                            .component = 0,
-                            .dest_type = nir_type_invalid | 32,
-                            .io_semantics = sem);
+      for (unsigned dw = 0; dw < (f16 ? 2 : 1); ++dw) {
+         dst = nir_load_output(b,
+                               1,
+                               32,
+                               nir_imm_int(b, 0),
+                               .base = nir_intrinsic_base(store),
+                               .component = dw,
+                               .dest_type = nir_type_invalid | 32,
+                               .io_semantics = sem);
+         ctx.dst_dw[dw] = dst;
+      }
 
       b->shader->info.outputs_read |= BITFIELD64_BIT(sem.location);
       b->shader->info.fs.uses_fbfetch_output = true;
@@ -538,7 +674,7 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
                     packed,
                     nir_imm_int(b, 0),
                     .base = nir_intrinsic_base(store),
-                    .write_mask = 1,
+                    .write_mask = BITFIELD_MASK(packed->num_components),
                     .src_type = nir_type_invalid | 32,
                     .component = 0,
                     .io_semantics = sem,
@@ -548,7 +684,7 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
                                                         nir_var_shader_out,
                                                         sem.location);
    if (var)
-      var->type = glsl_uvec_type(1);
+      var->type = glsl_uvec_type(packed->num_components);
 
    nir_instr_remove(&store->instr);
    return true;
@@ -574,9 +710,9 @@ bool pco_nir_lower_blend_sop(nir_shader *shader,
 
    struct pass_state state = { .fs = fs, .opts = opts };
    for (unsigned rt = 0; rt < ARRAY_SIZE(opts->rt); ++rt) {
-      bool has_alpha = false;
-      unsigned lanes = rt_sop_lanes(opts, rt, &has_alpha);
-      if (lanes && rt_fits(&opts->rt[rt], lanes, has_alpha, 4))
+      bool has_alpha = false, f16 = false, unorm = true;
+      unsigned lanes = rt_sop_lanes(opts, rt, &has_alpha, &f16, &unorm);
+      if (lanes && rt_fits(&opts->rt[rt], lanes, has_alpha, f16, unorm, 4))
          state.handled |= BITFIELD_BIT(rt);
    }
 
@@ -604,13 +740,19 @@ bool pco_nir_lower_blend_sop(nir_shader *shader,
                continue;
             }
             nir_def *src = intr->src[0].ssa;
-            bool has_alpha = false;
-            unsigned lanes = rt_sop_lanes(opts, rt, &has_alpha);
+            bool has_alpha = false, f16 = false, unorm = true;
+            unsigned lanes =
+               rt_sop_lanes(opts, rt, &has_alpha, &f16, &unorm);
             if (src->bit_size != 32 || nir_intrinsic_component(intr) ||
                 nir_intrinsic_write_mask(intr) !=
                    BITFIELD_MASK(src->num_components) ||
                 src->num_components < (has_alpha ? 4 : lanes) ||
-                !rt_fits(&opts->rt[rt], lanes, has_alpha, src->num_components))
+                !rt_fits(&opts->rt[rt],
+                         lanes,
+                         has_alpha,
+                         f16,
+                         unorm,
+                         src->num_components))
                check.handled &= ~BITFIELD_BIT(rt);
          }
       }
