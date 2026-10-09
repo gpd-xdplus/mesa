@@ -841,6 +841,22 @@ pvr_graphics_pipeline_destroy(struct pvr_device *const device,
 
 static void pvr_pco_data_copy(pco_data *dst, const pco_data *src);
 
+/* Descriptor sets a stage's descriptor data reads. */
+static uint32_t pvr_pco_data_desc_set_mask(const pco_data *data)
+{
+   uint32_t mask = 0;
+
+   for (unsigned s = 0; s < ARRAY_SIZE(data->common.desc_sets); s++) {
+      if (data->common.desc_sets[s].used)
+         mask |= BITFIELD_BIT(s);
+   }
+
+   for (unsigned u = 0; u < data->common.promoted_ubos.count; u++)
+      mask |= BITFIELD_BIT(data->common.promoted_ubos.ubos[u].desc_set);
+
+   return mask;
+}
+
 static void pvr_vertex_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
                                   const pco_data *shader_data)
 {
@@ -848,6 +864,8 @@ static void pvr_vertex_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
       &gfx_pipeline->shader_state.vertex;
 
    pvr_pco_data_copy(&gfx_pipeline->vs_data, shader_data);
+   vertex_state->descriptor_state.desc_set_mask =
+      pvr_pco_data_desc_set_mask(shader_data);
 
    /* This ends up unused since we'll use the temp_usage for the PDS program we
     * end up selecting, and the descriptor PDS program doesn't use any temps.
@@ -863,6 +881,8 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
       &gfx_pipeline->shader_state.fragment;
 
    pvr_pco_data_copy(&gfx_pipeline->fs_data, shader_data);
+   fragment_state->descriptor_state.desc_set_mask =
+      pvr_pco_data_desc_set_mask(shader_data);
 
    if (shader_data->fs.uses.depth_feedback)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
