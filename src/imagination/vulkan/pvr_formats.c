@@ -30,6 +30,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "hwdef/rogue_hw_utils.h"
 
+#include "util/format/u_format.h"
 #include "pvr_common.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
@@ -131,6 +132,20 @@ static inline uint32_t pvr_pack_a2x10y10z10_uint(
 #define f32_to_snorm16(val) _mesa_float_to_snorm(val, 16)
 #define f32_to_f16(val) _mesa_float_to_half(val)
 
+/* An 8-bit tile value the PBE stores as round(v * (2^bits - 1)): it keeps the
+ * top bits, so the rounded value is bit-replicated into the byte.
+ */
+static uint8_t pvr_unorm8_for_narrow_channel(float v, unsigned bits)
+{
+   const uint32_t q = _mesa_float_to_unorm(v, bits);
+   uint32_t out = 0;
+
+   for (int shift = 8 - (int)bits; shift > -(int)bits; shift -= bits)
+      out |= shift >= 0 ? q << shift : q >> -shift;
+
+   return out & 0xff;
+}
+
 /**
  * \brief Packs clear color input values into the appropriate accum format.
  *
@@ -170,9 +185,22 @@ void pvr_get_hw_clear_color(
     */
 
    switch (pbe_accum_format) {
-   case PVR_PBE_ACCUM_FORMAT_U8:
+   case PVR_PBE_ACCUM_FORMAT_U8: {
+      /* 565, 5551 and 4444 targets keep an 8-bit tile. */
+      const enum pipe_format pformat = vk_format_to_pipe_format(vk_format);
       APPLY_FUNC_4V(packed_val.u8, f32_to_unorm8, value.float32);
+      for (unsigned c = 0; c < 4; c++) {
+         const unsigned bits =
+            util_format_get_component_bits(pformat,
+                                           UTIL_FORMAT_COLORSPACE_RGB,
+                                           c);
+         if (bits && bits < 8) {
+            packed_val.u8[c] =
+               pvr_unorm8_for_narrow_channel(value.float32[c], bits);
+         }
+      }
       break;
+   }
    case PVR_PBE_ACCUM_FORMAT_S8:
       APPLY_FUNC_4V(packed_val.i8, f32_to_snorm8, value.float32);
       break;
