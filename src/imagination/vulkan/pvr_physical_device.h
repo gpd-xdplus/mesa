@@ -117,4 +117,19 @@ void pvr_physical_device_destroy(struct vk_physical_device *vk_pdevice);
 void pvr_physical_device_free_pipeline_cache(
    struct pvr_physical_device *const pdevice);
 
+/* Lazily allocated types only back transient attachment images. */
+static inline uint32_t
+pvr_memory_type_bits(const struct pvr_physical_device *pdevice, bool transient)
+{
+   uint32_t bits = 0;
+
+   for (uint32_t i = 0; i < pdevice->memory.memoryTypeCount; i++) {
+      if (transient || !(pdevice->memory.memoryTypes[i].propertyFlags &
+                         VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))
+         bits |= BITFIELD_BIT(i);
+   }
+
+   return bits;
+}
+
 #endif /* PVR_PHYSICAL_DEVICE_H */
