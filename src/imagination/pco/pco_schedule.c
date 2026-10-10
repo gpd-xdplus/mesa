@@ -123,6 +123,7 @@ static bool instr_is_barrier(const pco_instr *instr)
 }
 
 #define PCO_SCHED_MAX_OUTSTANDING 8
+#define PCO_SCHED_MAX_SINK_DWORDS 16
 
 static bool instr_defines_vreg(const pco_instr *instr, unsigned index)
 {
@@ -296,7 +297,17 @@ static pco_cursor wait_cursor(pco_instr *instr, pco_ref drc)
    if (!vreg_dests || !has_value || instr_is_barrier(instr))
       return pco_cursor_after_instr(instr);
 
+   /* The result and every component extracted from it. */
+   unsigned keys[64];
+   unsigned num_keys = 0;
+
+   pco_foreach_instr_dest (pdest, instr) {
+      if (ref_is_value(*pdest) && num_keys < ARRAY_SIZE(keys))
+         keys[num_keys++] = ref_key(*pdest);
+   }
+
    pco_instr *last = instr;
+   unsigned crossed = 0;
    list_for_each_entry_from (pco_instr, it, instr, &block->instrs, link) {
       if (it == instr)
          continue;
@@ -308,10 +319,30 @@ static pco_cursor wait_cursor(pco_instr *instr, pco_ref drc)
       if (it->op == PCO_OP_WDF || it->op == PCO_OP_IDF || instr_is_barrier(it))
          return pco_cursor_after_instr(last);
 
-      pco_foreach_instr_dest (pdest, instr) {
-         if (ref_is_value(*pdest) && instr_touches_vreg(it, ref_key(*pdest)))
+      /* An unwaited result cannot spill: only so many may be live at once. */
+      if (instr_uses_drc(it)) {
+         pco_foreach_instr_dest (pdest, it) {
+            if (ref_is_value(*pdest))
+               crossed += pco_ref_get_chans(*pdest);
+         }
+         if (crossed > PCO_SCHED_MAX_SINK_DWORDS)
             return pco_cursor_after_instr(last);
       }
+
+      bool touches = false;
+      for (unsigned k = 0; k < num_keys && !touches; k++)
+         touches = instr_touches_vreg(it, keys[k]);
+
+      /* Extracting a component reads nothing yet: its result is the use. */
+      if (touches && it->op == PCO_OP_COMP && it->num_dests == 1 &&
+          ref_is_value(it->dest[0]) && num_keys < ARRAY_SIZE(keys)) {
+         keys[num_keys++] = ref_key(it->dest[0]);
+         last = it;
+         continue;
+      }
+
+      if (touches)
+         return pco_cursor_after_instr(last);
 
       last = it;
    }
