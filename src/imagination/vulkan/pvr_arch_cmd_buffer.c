@@ -1350,18 +1350,26 @@ static void pvr_setup_pbe_state(
                            pbe_reg_words);
 }
 
+static inline VkResult pvr_render_targets_datasets_create(
+   struct pvr_device *device,
+   struct pvr_render_state *rstate,
+   const struct pvr_renderpass_hwsetup_render *hw_render,
+   struct pvr_render_target *render_target,
+   uint32_t samples,
+   bool share);
+
 static struct pvr_render_target *
-pvr_get_render_target(const struct pvr_renderpass_hwsetup_render *hw_render,
-                      const struct pvr_render_state *rstate)
+pvr_get_render_target_for_samples(const struct pvr_render_state *rstate,
+                                  uint32_t sample_count)
 {
    uint32_t rt_idx = 0;
 
-   switch (hw_render->sample_count) {
+   switch (sample_count) {
    case 1:
    case 2:
    case 4:
    case 8:
-      rt_idx = util_logbase2(hw_render->sample_count);
+      rt_idx = util_logbase2(sample_count);
       break;
 
    default:
@@ -1370,6 +1378,13 @@ pvr_get_render_target(const struct pvr_renderpass_hwsetup_render *hw_render,
    }
 
    return &rstate->render_targets[rt_idx];
+}
+
+static struct pvr_render_target *
+pvr_get_render_target(const struct pvr_renderpass_hwsetup_render *hw_render,
+                      const struct pvr_render_state *rstate)
+{
+   return pvr_get_render_target_for_samples(rstate, hw_render->sample_count);
 }
 
 static uint32_t pvr_get_pixel_output_width(
@@ -2164,10 +2179,9 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
        * sample count from the attachment's image.
        */
       job->samples = image->vk.samples;
-   } else if (hw_render->output_regs_count) {
-      /* If the HW render pass has output registers, we have color attachments
-       * to write to, so determine the sample count from the count specified for
-       * every color attachment in this render.
+   } else if (hw_render->eot_surface_count || hw_render->color_init_count) {
+      /* Color attachments are loaded or stored: their sample count. An output
+       * register exists even without any, so it cannot be the test.
        */
       job->samples = hw_render->sample_count;
    } else if (!dynamic_state->rs.rasterizer_discard_enable) {
@@ -2186,6 +2200,24 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       /* No appropriate framebuffer attachment is available. */
       mesa_logw("Defaulting render job sample count to 1.");
       job->samples = VK_SAMPLE_COUNT_1_BIT;
+   }
+
+   /* With no attachments the pipeline sets the sample count, which the pass
+    * could not know: the datasets for it are made here. */
+   if (job->samples != hw_render->sample_count) {
+      render_target =
+         pvr_get_render_target_for_samples(rstate, job->samples);
+      result = pvr_render_targets_datasets_create(cmd_buffer->device,
+                                                  rstate,
+                                                  hw_render,
+                                                  render_target,
+                                                  job->samples,
+                                                  false);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, result);
+         return result;
+      }
+      job->view_state.rt_datasets = &render_target->rt_dataset[0];
    }
 
    if (sub_cmd->max_tiles_in_flight ==
@@ -3688,12 +3720,12 @@ static inline VkResult pvr_render_targets_datasets_create(
    struct pvr_render_state *rstate,
    const struct pvr_renderpass_hwsetup_render *hw_render,
    struct pvr_render_target *render_target,
+   uint32_t samples,
    bool share)
 {
    const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;
    const uint32_t layers =
       PVR_HAS_FEATURE(dev_info, gs_rta_support) ? rstate->layers : 1;
-   const uint32_t samples = hw_render->sample_count;
    uint32_t acquired = 0;
 
    pthread_mutex_lock(&render_target->mutex);
@@ -3784,6 +3816,7 @@ static VkResult pvr_render_targets_dataset_init(
                                              rstate,
                                              hw_render,
                                              render_target,
+                                             hw_render->sample_count,
                                              share);
 }
 
