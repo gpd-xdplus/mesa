@@ -1243,13 +1243,16 @@ util_make_tess_ctrl_passthrough_shader(struct pipe_context *pipe,
 }
 
 void *
-util_make_fs_stencil_blit(struct pipe_context *pipe, bool msaa_src, bool has_txq)
+util_make_fs_stencil_blit(struct pipe_context *pipe, bool msaa_src,
+                          bool array_src, bool has_txq)
 {
    char text[1000];
    struct tgsi_token tokens[1000];
    struct pipe_shader_state state = { 0 };
-   enum tgsi_texture_type tgsi_tex = msaa_src ? TGSI_TEXTURE_2D_MSAA :
-                                                TGSI_TEXTURE_2D;
+   /* The layer rides in the z coordinate, the sample in w. */
+   enum tgsi_texture_type tgsi_tex =
+      array_src ? (msaa_src ? TGSI_TEXTURE_2D_ARRAY_MSAA : TGSI_TEXTURE_2D_ARRAY)
+                : (msaa_src ? TGSI_TEXTURE_2D_MSAA : TGSI_TEXTURE_2D);
 
    if (has_txq) {
       static const char shader_templ[] =
