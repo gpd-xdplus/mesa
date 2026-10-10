@@ -668,7 +668,7 @@ VkResult pvr_UnmapMemory2(VkDevice _device,
    return VK_SUCCESS;
 }
 
-/* Only the HOST_CACHED type is non-coherent; the kernel syncs whole buffers. */
+/* Only the HOST_CACHED type is non-coherent. */
 static void pvr_sync_mapped_ranges(struct pvr_device *device,
                                    uint32_t count,
                                    const VkMappedMemoryRange *ranges,
@@ -681,11 +681,14 @@ static void pvr_sync_mapped_ranges(struct pvr_device *device,
       VK_FROM_HANDLE(pvr_device_memory, mem, ranges[i].memory);
       const VkMemoryType *type =
          &device->pdevice->memory.memoryTypes[mem->vk.memory_type_index];
+      const uint64_t size =
+         ranges[i].size == VK_WHOLE_SIZE ? 0 : ranges[i].size;
 
-      /* Clean before invalidating: the sync covers the whole buffer, and an
-       * invalidate alone would drop unflushed writes to other ranges. */
+      /* Clean before invalidating, so an unflushed write inside the range is
+       * not lost; other ranges of the buffer are left alone. */
       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
-         device->ws->ops->buffer_sync(mem->bo, to_cpu, true);
+         device->ws->ops->buffer_sync(mem->bo, ranges[i].offset, size,
+                                      to_cpu, true);
    }
 }
 
