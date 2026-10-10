@@ -909,13 +909,16 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    /* Kernels without the cached-buffer extension reject the flag. */
    {
       struct drm_pvr_ioctl_create_bo_args probe = {
-         .size = drm_ws->base.page_size,
+         .size = 2 * drm_ws->base.page_size,
          .flags = DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS | DRM_PVR_BO_CPU_CACHED,
       };
       if (!drmIoctl(render_fd, DRM_IOCTL_PVR_CREATE_BO, &probe)) {
+         /* A kernel with the whole-object ioctl would ignore the range. */
          struct drm_pvr_ioctl_sync_bo_args sync = {
             .handle = probe.handle,
             .flags = DRM_PVR_SYNC_BO_TO_CPU,
+            .offset = drm_ws->base.page_size,
+            .size = 1,
          };
          drm_ws->base.features.supports_cpu_cached_bo =
             !drmIoctl(render_fd, DRM_IOCTL_PVR_SYNC_BO, &sync);
