@@ -200,6 +200,10 @@ struct pvr_graphics_pipeline {
       /* The application supplied the geometry shader. */
       bool api;
 
+      /* The passthrough takes plain primitives; a draw with an adjacency
+       * topology drops the adjacent vertices first. */
+      bool plain_prim;
+
       /* Writes the rasterization indices; only for dynamic topologies. */
       struct pvr_compute_pipeline main;
       struct pvr_compute_pipeline pre_gs;
@@ -226,6 +230,26 @@ struct pvr_graphics_pipeline {
    const char *vs_nir_str;
    const char *fs_nir_str;
 };
+
+/* The primitive with strips decomposed and adjacency dropped. */
+static inline enum mesa_prim pvr_plain_prim(enum mesa_prim prim)
+{
+   switch (prim) {
+   case MESA_PRIM_LINES_ADJACENCY:
+   case MESA_PRIM_LINE_STRIP_ADJACENCY:
+      return MESA_PRIM_LINES;
+   case MESA_PRIM_TRIANGLES_ADJACENCY:
+   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
+   case MESA_PRIM_TRIANGLE_STRIP:
+   case MESA_PRIM_TRIANGLE_FAN:
+      return MESA_PRIM_TRIANGLES;
+   case MESA_PRIM_LINE_STRIP:
+   case MESA_PRIM_LINE_LOOP:
+      return MESA_PRIM_LINES;
+   default:
+      return prim;
+   }
+}
 
 struct pvr_private_compute_pipeline {
    /* Used by pvr_compute_update_kernel_private(). */

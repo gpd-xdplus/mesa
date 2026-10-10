@@ -3164,6 +3164,7 @@ struct pvr_pcache_derived {
    bool tess_enabled;
    bool gs_enabled;
    bool gs_api;
+   bool gs_plain_prim;
    bool gs_prefix_sum;
    uint8_t gs_topology[64];
 };
@@ -3202,6 +3203,7 @@ static void pvr_pcache_derived_save(struct pvr_pcache_derived *d,
    d->tess_enabled = gfx->tess.enabled;
    d->gs_enabled = gfx->gs.enabled;
    d->gs_api = gfx->gs.api;
+   d->gs_plain_prim = gfx->gs.plain_prim;
    d->gs_prefix_sum = gfx->gs.prefix_sum;
    memcpy(d->gs_topology, gfx->gs.topology, sizeof(d->gs_topology));
 }
@@ -3224,6 +3226,7 @@ static void pvr_pcache_derived_restore(struct pvr_graphics_pipeline *gfx,
    gfx->tess.enabled = d->tess_enabled;
    gfx->gs.enabled = d->gs_enabled;
    gfx->gs.api = d->gs_api;
+   gfx->gs.plain_prim = d->gs_plain_prim;
    gfx->gs.prefix_sum = d->gs_prefix_sum;
    memcpy(gfx->gs.topology, d->gs_topology, sizeof(d->gs_topology));
 }
@@ -4617,6 +4620,13 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
          gfx_pipeline->gs.enabled = true;
          xfb_src.prim = u_decomposed_prim(
             vk_topology_to_mesa(state->ia->primitive_topology));
+
+         /* A dynamic topology may be any of its class, so the pipeline's is a
+          * placeholder: build for the plain primitive, draws strip adjacency. */
+         if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY)) {
+            xfb_src.prim = pvr_plain_prim(xfb_src.prim);
+            gfx_pipeline->gs.plain_prim = true;
+         }
 
          pvr_tess_lower_vs(gfx_pipeline,
                            nir_shaders[stage],

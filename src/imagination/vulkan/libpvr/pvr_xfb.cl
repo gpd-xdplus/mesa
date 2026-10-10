@@ -147,10 +147,24 @@ cs_gs_unroll_restart(global uint32_t *out_draw,
                      uint32_t index_size_B,
                      uint32_t restart_index,
                      uint32_t flatshade_first,
-                     uint32_t mode)
+                     uint32_t mode,
+                     uint32_t out_mode)
 {
    uint32_t count = in_draw[0];
-   uint32_t per_prim = mesa_vertices_per_prim(mode);
+   uint32_t per_prim = mesa_vertices_per_prim(out_mode);
+
+   /* Dropping adjacency: the real vertices are 0, 2, 4 of six for triangles
+    * and 1, 2 of four for lines. */
+   uint32_t v_step = 1, v_first = 0;
+   if (mode == MESA_PRIM_TRIANGLES_ADJACENCY ||
+       mode == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) {
+      v_step = 2;
+   } else if (mode == MESA_PRIM_LINES_ADJACENCY ||
+              mode == MESA_PRIM_LINE_STRIP_ADJACENCY) {
+      v_first = 1;
+   }
+   if (mesa_vertices_per_prim(mode) == per_prim)
+      v_step = 1, v_first = 0;
 
    /* Restarts only shrink the list, so size it as if there were none. */
    uint32_t offs = poly_heap_alloc_offs(
@@ -160,8 +174,9 @@ cs_gs_unroll_restart(global uint32_t *out_draw,
 
    out_draw[1] = in_draw[1];
    out_draw[2] = offs / 4;
-   out_draw[3] = in_draw[3];
-   out_draw[4] = in_draw[4];
+   /* A plain draw command is four words: its first vertex is in_draw[2]. */
+   out_draw[3] = index_size_B ? in_draw[3] : 0;
+   out_draw[4] = index_size_B ? in_draw[4] : in_draw[3];
 
    /* Out of heap: an empty draw; the driver grows the heap. */
    if (poly_heap_alloc_failed(heap, offs)) {
@@ -182,17 +197,20 @@ cs_gs_unroll_restart(global uint32_t *out_draw,
 
    while (start < count) {
       uint32_t end = start;
+      /* No index buffer: the vertex id is the index, and nothing restarts. */
       while (end < count &&
-             poly_load_index(in, in_range_el, end, index_size_B) != restart_index)
+             (!index_size_B ||
+              poly_load_index(in, in_range_el, end, index_size_B) != restart_index))
          end++;
 
       uint32_t prims = u_decomposed_prims_for_vertices(mode, end - start);
       for (uint32_t i = 0; i < prims; ++i) {
          for (uint32_t v = 0; v < per_prim; ++v) {
-            uint32_t id =
-               poly_vertex_id_for_topology(mode, flatshade_first, i, v, prims);
+            uint32_t id = poly_vertex_id_for_topology(mode, flatshade_first, i,
+                                                      v_first + v * v_step, prims);
             out[(out_prims + i) * per_prim + v] =
-               poly_load_index(in, in_range_el, start + id, index_size_B);
+               index_size_B ? poly_load_index(in, in_range_el, start + id, index_size_B)
+                            : in_draw[2] + start + id;
          }
       }
 
