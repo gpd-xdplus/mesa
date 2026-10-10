@@ -246,7 +246,8 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
-      .EXT_non_seamless_cube_map = true,
+      /* The TPU on GX6250 ignores cemedge_dontfilter: cubes are always seamless. */
+      .EXT_non_seamless_cube_map = false,
       .EXT_physical_device_drm = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_primitives_generated_query = xfb,
@@ -538,7 +539,7 @@ static void pvr_physical_device_get_supported_features(
       .memoryUnmapReserve = true,
 
       /* VK_EXT_non_seamless_cube_map */
-      .nonSeamlessCubeMap = true,
+      .nonSeamlessCubeMap = false,
 
       /* Vulkan 1.3 / VK_EXT_private_data */
       .privateData = true,
