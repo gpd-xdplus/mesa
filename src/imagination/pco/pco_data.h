@@ -293,6 +293,8 @@ typedef struct _pco_common_data {
    bool robust_image_access;
    bool robust_vertex_input;
    bool null_descriptor;
+   /* Null uniform buffer descriptors address readable zeros. */
+   bool null_ubo_zero_page;
    bool image_2d_view_of_3d;
    bool image_sliced_view_of_3d;
    bool sampler_2d_view_of_3d; /** Sampled 2D views of 3D images. */

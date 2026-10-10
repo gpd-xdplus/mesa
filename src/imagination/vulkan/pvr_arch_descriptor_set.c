@@ -36,6 +36,18 @@ desc_put(const struct pvr_descriptor_set *set,
    memcpy((uint8_t *)set->mapping + offset, host, size);
 }
 
+static struct pvr_buffer_descriptor
+pvr_null_ubo_descriptor(const struct pvr_descriptor_set *set)
+{
+   const struct pvr_device *device =
+      container_of(set->base.device, const struct pvr_device, vk);
+
+   return (struct pvr_buffer_descriptor){
+      .addr = device->null_state.zero_bo->vma->dev_addr.addr,
+      .size = 0,
+   };
+}
+
 static void
 write_buffer(const struct pvr_descriptor_set *set,
              const VkDescriptorBufferInfo *buffer_info,
@@ -45,7 +57,17 @@ write_buffer(const struct pvr_descriptor_set *set,
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
-      desc_put(set, desc_offset, NULL, sizeof(struct pvr_buffer_descriptor));
+      if (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+         /* Uniform loads read zeros from the zero page without a null test;
+          * it covers the uniform buffer range limit. The size stays 0.
+          */
+         const struct pvr_buffer_descriptor null_desc =
+            pvr_null_ubo_descriptor(set);
+
+         desc_put(set, desc_offset, &null_desc, sizeof(null_desc));
+      } else {
+         desc_put(set, desc_offset, NULL, sizeof(struct pvr_buffer_descriptor));
+      }
       return;
    }
 
@@ -77,7 +99,10 @@ write_dynamic_buffer(struct pvr_descriptor_set *set,
       &set->dynamic_buffers[desc_offset];
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
-      memset(desc_mapping, 0, sizeof(*desc_mapping));
+      if (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+         *desc_mapping = pvr_null_ubo_descriptor(set);
+      else
+         memset(desc_mapping, 0, sizeof(*desc_mapping));
       return;
    }
 
