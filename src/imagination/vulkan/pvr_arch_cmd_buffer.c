@@ -11304,22 +11304,31 @@ static VkResult pvr_gs_setup_unroll(struct pvr_cmd_buffer *cmd_buffer,
 
    *unroll = (struct pvr_gs_unroll){
       .in_draw = draw->indirect,
-      .index_buffer = ib->dev_addr.addr + offset,
-      .index_size_B = vk_index_type_to_bytes(type),
-      .restart_index = vk_index_to_restart(type),
    };
 
-   if (ib->vk.size > offset) {
-      unroll->index_range_el =
-         MIN2((ib->vk.size - offset) / unroll->index_size_B, UINT32_MAX);
+   /* A non-indexed draw unrolls over the vertex ids themselves. With restart
+    * off every index is a vertex, so no index may match the restart value. */
+   if (draw->indexed) {
+      unroll->index_buffer = ib->dev_addr.addr + offset;
+      unroll->index_size_B = vk_index_type_to_bytes(type);
+      unroll->restart_index =
+         cmd_buffer->vk.dynamic_graphics_state.ia.primitive_restart_enable
+            ? vk_index_to_restart(type)
+            : UINT32_MAX;
+
+      if (ib->vk.size > offset) {
+         unroll->index_range_el =
+            MIN2((ib->vk.size - offset) / unroll->index_size_B, UINT32_MAX);
+      }
    }
 
    if (!draw->indirect.addr) {
+      /* The kernel reads the indexed or the plain command by index_size_B. */
       const VkDrawIndexedIndirectCommand cmd = {
          .indexCount = draw->count,
          .instanceCount = draw->instance_count,
          .firstIndex = draw->first,
-         .vertexOffset = draw->vertex_offset,
+         .vertexOffset = draw->indexed ? draw->vertex_offset : draw->first_instance,
          .firstInstance = draw->first_instance,
       };
 
@@ -11362,7 +11371,9 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_gs_unroll unroll = { 0 };
    struct pvr_tess_draw unrolled;
    const enum mesa_prim api_prim = prim;
-   if (draw->indexed && dyn->ia.primitive_restart_enable) {
+   const bool strip_adjacency =
+      pipeline->gs.plain_prim && pvr_plain_prim(prim) != u_decomposed_prim(prim);
+   if ((draw->indexed && dyn->ia.primitive_restart_enable) || strip_adjacency) {
       result = pvr_gs_setup_unroll(cmd_buffer, draw, &unroll);
       if (result != VK_SUCCESS)
          return;
@@ -11374,7 +11385,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       };
       draw = &unrolled;
       indirect = true;
-      prim = u_decomposed_prim(prim);
+      prim = strip_adjacency ? pvr_plain_prim(prim) : u_decomposed_prim(prim);
    }
 
    struct pvr_sw_vs_input vs_in;
@@ -11517,6 +11528,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
          .flatshade_first = dyn->rs.provoking_vertex !=
                             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
          .mode = api_prim,
+         .out_mode = prim,
       };
 
       pvr_tess_dispatch_kernel(cmd_buffer,
