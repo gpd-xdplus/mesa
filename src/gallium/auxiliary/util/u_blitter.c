@@ -116,7 +116,7 @@ struct blitter_context_priv
    void *fs_pack_color_zs[TGSI_TEXTURE_COUNT][10];
 
    /* FS which is meant for replicating indevidual stencil-buffer bits */
-   void *fs_stencil_blit_fallback[2];
+   void *fs_stencil_blit_fallback[2][2];
 
    /* Blend state. */
    void *blend[PIPE_MASK_RGBA+1][2]; /**< blend state with writemask */
@@ -533,8 +533,9 @@ void util_blitter_destroy(struct blitter_context *blitter)
    }
 
    for (i = 0; i < ARRAY_SIZE(ctx->fs_stencil_blit_fallback); ++i)
-      if (ctx->fs_stencil_blit_fallback[i])
-         ctx->delete_fs_state(pipe, ctx->fs_stencil_blit_fallback[i]);
+      for (unsigned j = 0; j < ARRAY_SIZE(ctx->fs_stencil_blit_fallback[i]); ++j)
+         if (ctx->fs_stencil_blit_fallback[i][j])
+            ctx->delete_fs_state(pipe, ctx->fs_stencil_blit_fallback[i][j]);
 
    if (ctx->sampler_state_rect_linear)
       pipe->delete_sampler_state(pipe, ctx->sampler_state_rect_linear);
@@ -2847,14 +2848,16 @@ void util_blitter_custom_shader(struct blitter_context *blitter,
 }
 
 static void *
-get_stencil_blit_fallback_fs(struct blitter_context_priv *ctx, bool msaa_src)
+get_stencil_blit_fallback_fs(struct blitter_context_priv *ctx, bool msaa_src,
+                             bool array_src)
 {
-   if (!ctx->fs_stencil_blit_fallback[msaa_src]) {
-      ctx->fs_stencil_blit_fallback[msaa_src] =
-         util_make_fs_stencil_blit(ctx->base.pipe, msaa_src, ctx->has_txf_txq);
+   if (!ctx->fs_stencil_blit_fallback[msaa_src][array_src]) {
+      ctx->fs_stencil_blit_fallback[msaa_src][array_src] =
+         util_make_fs_stencil_blit(ctx->base.pipe, msaa_src, array_src,
+                                   ctx->has_txf_txq);
    }
 
-   return ctx->fs_stencil_blit_fallback[msaa_src];
+   return ctx->fs_stencil_blit_fallback[msaa_src][array_src];
 }
 
 static void *
@@ -2920,8 +2923,11 @@ util_blitter_stencil_fallback(struct blitter_context *blitter,
 
    /* bind states */
    pipe->bind_blend_state(pipe, ctx->blend[PIPE_MASK_RGBA][0]);
+   /* A 2D sampler over an array view reads layer 0 whatever the coordinate. */
+   const bool array_src = src_templ.target == PIPE_TEXTURE_1D_ARRAY ||
+                          src_templ.target == PIPE_TEXTURE_2D_ARRAY;
    pipe->bind_fs_state(pipe,
-      get_stencil_blit_fallback_fs(ctx, src->nr_samples > 1));
+      get_stencil_blit_fallback_fs(ctx, src->nr_samples > 1, array_src));
 
    /* set a framebuffer state */
    struct pipe_framebuffer_state fb_state = { 0 };
