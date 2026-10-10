@@ -2060,10 +2060,16 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    pco_nir_promote_ubos(nir, &data->common);
 
    if (data->common.null_descriptor) {
+      pco_nir_lower_null_descriptor_options options =
+         pco_nir_lower_null_descriptor_all;
+
+      if (data->common.null_ubo_zero_page)
+         options &= ~pco_nir_lower_null_descriptor_ubo;
+
       NIR_PASS(_,
                nir,
                pco_nir_lower_null_descriptors,
-               pco_nir_lower_null_descriptor_all,
+               options,
                &data->common);
    }
 
