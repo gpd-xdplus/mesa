@@ -2479,6 +2479,7 @@ static void pvr_early_init_shader_data(pco_data *data,
       rs.vertex_inputs != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
 
    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
+   data->common.null_ubo_zero_page = true;
 
    data->common.image_2d_view_of_3d =
       device->vk.enabled_features.image2DViewOf3D;
