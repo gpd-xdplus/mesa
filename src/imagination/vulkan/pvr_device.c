@@ -523,7 +523,7 @@ pvr_GetMemoryFdPropertiesKHR(VkDevice _device,
        * https://www.kernel.org/doc/html/latest/driver-api/dma-buf.html#c.dma_buf_ops
        */
       pMemoryFdProperties->memoryTypeBits =
-         (1 << device->pdevice->memory.memoryTypeCount) - 1;
+         pvr_memory_type_bits(device->pdevice, false);
       return VK_SUCCESS;
    default:
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
@@ -721,7 +721,10 @@ void pvr_GetDeviceMemoryCommitment(VkDevice device,
                                    VkDeviceMemory memory,
                                    VkDeviceSize *pCommittedMemoryInBytes)
 {
-   *pCommittedMemoryInBytes = 0;
+   VK_FROM_HANDLE(pvr_device_memory, mem, memory);
+
+   /* Lazily allocated memory is committed in full when allocated. */
+   *pCommittedMemoryInBytes = mem->vk.size;
 }
 
 VkResult pvr_bind_memory(struct pvr_device *device,
@@ -1297,7 +1300,7 @@ void pvr_GetBufferMemoryRequirements2(
     * All types are currently supported for buffers.
     */
    pMemoryRequirements->memoryRequirements.memoryTypeBits =
-      (1ul << device->pdevice->memory.memoryTypeCount) - 1;
+      pvr_memory_type_bits(device->pdevice, false);
 
    pMemoryRequirements->memoryRequirements.alignment = buffer->alignment;
 
@@ -1396,8 +1399,9 @@ void pvr_GetImageMemoryRequirements2(VkDevice _device,
     *
     * All types are currently supported for images.
     */
-   const uint32_t memory_types =
-      (1ul << device->pdevice->memory.memoryTypeCount) - 1;
+   const uint32_t memory_types = pvr_memory_type_bits(
+      device->pdevice,
+      image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
 
    /* TODO: The returned size is aligned here in case of arrays/CEM (as is done
     * in GetImageMemoryRequirements()), but this should be known at image

@@ -1403,6 +1403,13 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       pdevice->memory.memoryTypeCount = 2;
    }
 
+   /* Transient attachments: backed on allocation like any other memory. */
+   const uint32_t lazy = pdevice->memory.memoryTypeCount++;
+   pdevice->memory.memoryTypes[lazy].propertyFlags =
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+      VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+   pdevice->memory.memoryTypes[lazy].heapIndex = 0;
+
    pdevice->heaps_budget = vk_memory_budget_acquire(pdevice->render_devid);
    if (!pdevice->heaps_budget) {
       result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
