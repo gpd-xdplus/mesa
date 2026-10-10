@@ -303,6 +303,8 @@ VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
 }
 
 void pvr_drm_winsys_buffer_sync(struct pvr_winsys_bo *bo,
+                                uint64_t offset,
+                                uint64_t size,
                                 bool to_cpu,
                                 bool to_device)
 {
@@ -311,6 +313,8 @@ void pvr_drm_winsys_buffer_sync(struct pvr_winsys_bo *bo,
       .handle = drm_bo->handle,
       .flags = (to_cpu ? DRM_PVR_SYNC_BO_TO_CPU : 0) |
                (to_device ? DRM_PVR_SYNC_BO_TO_DEVICE : 0),
+      .offset = offset,
+      .size = size,
    };
 
    if (!(drm_bo->flags & DRM_PVR_BO_CPU_CACHED) || !args.flags)

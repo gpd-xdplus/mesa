@@ -401,8 +401,13 @@ struct pvr_winsys_ops {
 
    VkResult (*buffer_map)(struct pvr_winsys_bo *bo, void *addr);
    VkResult (*buffer_unmap)(struct pvr_winsys_bo *bo, bool reserve);
-   /* CPU-cached buffers: to_cpu before host reads, to_device after host writes. */
-   void (*buffer_sync)(struct pvr_winsys_bo *bo, bool to_cpu, bool to_device);
+   /* CPU-cached buffers: to_cpu before host reads, to_device after host writes.
+    * Only [offset, offset + size) is touched; size 0 reaches the end. */
+   void (*buffer_sync)(struct pvr_winsys_bo *bo,
+                       uint64_t offset,
+                       uint64_t size,
+                       bool to_cpu,
+                       bool to_device);
 
    VkResult (*heap_alloc)(struct pvr_winsys_heap *heap,
                           uint64_t size,

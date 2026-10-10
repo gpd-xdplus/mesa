@@ -867,6 +867,9 @@ struct drm_pvr_ioctl_get_context_reset_status_args {
 struct drm_pvr_ioctl_sync_bo_args {
 	__u32 handle;
 	__u32 flags;
+	/* The range; size 0 reaches the end of the object. */
+	__u64 offset;
+	__u64 size;
 };
 
 /**
