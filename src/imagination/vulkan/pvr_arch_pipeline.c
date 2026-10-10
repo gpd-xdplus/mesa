@@ -899,6 +899,49 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
    fragment_state->stage_state.pds_temps_count = ~0;
 }
 
+static int pvr_vertex_dma_cmp(const void *a, const void *b)
+{
+   const struct pvr_pds_vertex_dma *da = a, *db = b;
+
+   if (da->binding_index != db->binding_index)
+      return da->binding_index < db->binding_index ? -1 : 1;
+   if (da->offset != db->offset)
+      return da->offset < db->offset ? -1 : 1;
+   return 0;
+}
+
+/* Attributes that follow each other both in the binding and in the vtxin
+ * registers, with no packing in between, go out as one DMA.
+ */
+static void pvr_merge_vertex_dmas(struct pvr_pds_vertex_dma *const dmas,
+                                  uint32_t *const dma_count)
+{
+   uint32_t n = 0;
+
+   qsort(dmas, *dma_count, sizeof(*dmas), pvr_vertex_dma_cmp);
+
+   for (uint32_t i = 0; i < *dma_count; i++) {
+      struct pvr_pds_vertex_dma *cur = n ? &dmas[n - 1] : NULL;
+      const struct pvr_pds_vertex_dma *next = &dmas[i];
+
+      if (cur && cur->binding_index == next->binding_index &&
+          cur->flags == next->flags && cur->divisor == next->divisor &&
+          cur->attrib_size_in_bytes == cur->size_in_dwords * 4 &&
+          next->attrib_size_in_bytes == next->size_in_dwords * 4 &&
+          next->offset == cur->offset + cur->attrib_size_in_bytes &&
+          next->destination == cur->destination + cur->size_in_dwords &&
+          cur->attrib_size_in_bytes + next->attrib_size_in_bytes <= UINT8_MAX) {
+         cur->size_in_dwords += next->size_in_dwords;
+         cur->attrib_size_in_bytes += next->attrib_size_in_bytes;
+         continue;
+      }
+
+      dmas[n++] = *next;
+   }
+
+   *dma_count = n;
+}
+
 static void pvr_graphics_pipeline_setup_vertex_dma(
    struct pvr_graphics_pipeline *gfx_pipeline,
    const VkPipelineVertexInputStateCreateInfo *const vertex_input_state,
@@ -1018,6 +1061,13 @@ static void pvr_graphics_pipeline_setup_vertex_dma(
 
       ++*dma_count;
    }
+
+   /* Robust fetches substitute per-attribute values, so they stay separate. */
+   if (container_of(gfx_pipeline->base.base.device, struct pvr_device, vk)
+          ->vk.enabled_features.robustBufferAccess)
+      return;
+
+   pvr_merge_vertex_dmas(dma_descriptions, dma_count);
 }
 
 static void pvr_graphics_pipeline_setup_fragment_coeff_program(
