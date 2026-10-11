@@ -2528,6 +2528,37 @@ group_map(O_CSEL,
       ('w[0]', ('2_mov', DEST(0)), 'w0'),
    ]
 )
+group_map(O_TCSEL,
+   hdr=(I_IGRP_HDR_MAIN, [
+      ('oporg', 'p0_p1_p2'),
+      ('olchk', OM_OLCHK),
+      ('w1p', False),
+      ('w0p', True),
+      ('cc', OM_EXEC_CND),
+      ('end', OM_END),
+      ('atom', OM_ATOM),
+      ('rpt', OM_RPT)
+   ]),
+   enc_ops=[
+      ('0', O_MBYP, ['ft0'], [SRC(0)]),
+      ('1', O_MBYP, ['ft1'], [SRC(2)]),
+      ('2_tst', O_TST, ['ftt', '_'], ['is1', '_'], [(OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN), (OM_PHASE2END, True)]),
+      ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', SRC(1), 'is4', '_', '_'])
+   ],
+   srcs=[
+      ('s[0]', ('0', SRC(0)), 's0'),
+      ('s[1]', ('2_mov', SRC(1)), 'fte'),
+      ('s[3]', ('1', SRC(0)), 's3'),
+   ],
+   iss=[
+      ('is[0]', 's1'),
+      ('is[1]', 'ft0'),
+      ('is[4]', 'ft1'),
+   ],
+   dests=[
+      ('w[0]', ('2_mov', DEST(0)), 'w0'),
+   ]
+)
 
 # src0 is NaN ? src1 : src2
 group_map(O_NANSEL,
@@ -3315,6 +3346,60 @@ for (_a, _b), _pair in ALU_PAIRS.items():
       dests=[
          ('w[0]', ('0', DEST(0)), 'ft0'),
          ('w[1]', ('1', DEST(0)), 'ft1'),
+      ]
+   )
+
+for (_base, _a, _b), _op in SEL_FUSED.items():
+   _na = _a.num_srcs
+   _nb = _b.num_srcs
+   _slot = {'s0': 's0', 's1': 's1', 's2': 's2', 's3': 's3', 's4': 's4', 's5': 's5'}
+   # The pass-through source takes the first slot neither phase uses.
+   _free = f's{_na}' if _na < 3 else f's{3 + _nb}'
+   if _base is O_MAX or _base is O_MIN:
+      _tst = ('2_tst', O_TST, ['ftt', '_'], ['is1', 'is2'], [(OM_TST_OP_MAIN, 'greater' if _base is O_MAX else 'less'), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN), (OM_PHASE2END, True)])
+      _mov = ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'ft0', 'is4', '_', '_'])
+      _srcs = []
+      _iss = [('is[1]', 'ft0'), ('is[2]', 'ft1'), ('is[4]', 'ft1')]
+   elif _base is O_CSEL:
+      _tst = ('2_tst', O_TST, ['ftt', '_'], [SRC(_na + _nb), '_'], [(OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN), (OM_PHASE2END, True)])
+      _mov = ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'ft0', 'is4', '_', '_'])
+      _srcs = [(f'{_free[0]}[{_free[1]}]', ('2_tst', SRC(0)), 'is1')]
+      _iss = [('is[0]', _free), ('is[1]', 'fte'), ('is[4]', 'ft1')]
+   elif _base is O_TCSEL:
+      _tst = ('2_tst', O_TST, ['ftt', '_'], ['is1', '_'], [(OM_TST_OP_MAIN, OM_TST_OP_MAIN), (OM_TST_TYPE_MAIN, OM_TST_TYPE_MAIN), (OM_PHASE2END, True)])
+      _mov = ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', SRC(_na + _nb), 'is4', '_', '_'])
+      _srcs = [(f'{_free[0]}[{_free[1]}]', ('2_mov', SRC(1)), 'fte')]
+      _iss = [('is[0]', _free), ('is[1]', 'ft0'), ('is[4]', 'ft1')]
+   else:
+      _tst = ('2_tst', O_TST, ['ftt', '_'], [SRC(_na + _nb), '_'], [(OM_TST_OP_MAIN, 'zero'), (OM_TST_TYPE_MAIN, 'u32'), (OM_PHASE2END, True)])
+      _mov = ('2_mov', O_MOVC, [DEST(0), '_'], ['ftt', 'ft1', 'is4', '_', '_'])
+      _srcs = [(f'{_free[0]}[{_free[1]}]', ('2_tst', SRC(0)), 'is1')]
+      _iss = [('is[0]', _free), ('is[1]', 'fte'), ('is[4]', 'ft0')]
+
+   group_map(_op,
+      hdr=(I_IGRP_HDR_MAIN, [
+         ('oporg', 'p0_p1_p2'),
+         ('olchk', OM_OLCHK),
+         ('w1p', False),
+         ('w0p', True),
+         ('cc', OM_EXEC_CND),
+         ('end', OM_END),
+         ('atom', OM_ATOM),
+         ('rpt', OM_RPT)
+      ]),
+      enc_ops=[
+         ('0', _a, ['ft0'], [SRC(i) for i in range(_na)],
+          [(OM_SAT, OM_SAT)] if OM_SAT in _a.op_mods else []),
+         ('1', _b, ['ft1'], [SRC(_na + i) for i in range(_nb)],
+          [(OM_SAT, OM_SAT)] if OM_SAT in _b.op_mods else []),
+         _tst,
+         _mov
+      ],
+      srcs=[(f's[{i}]', ('0', SRC(i)), f's{i}') for i in range(_na)] +
+           [(f's[{3 + i}]', ('1', SRC(i)), f's{3 + i}') for i in range(_nb)] + _srcs,
+      iss=_iss,
+      dests=[
+         ('w[0]', ('2_mov', DEST(0)), 'w0'),
       ]
    )
 

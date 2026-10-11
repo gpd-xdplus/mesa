@@ -1830,6 +1830,8 @@ bool pco_index(pco_shader *shader, bool skip_ssa);
 bool pco_opt_comp_only_vecs(pco_shader *shader);
 bool pco_opt_merge_itrs(pco_shader *shader);
 bool pco_opt_pair_alu(pco_shader *shader);
+bool pco_opt_fold_sat(pco_shader *shader);
+bool pco_opt_fuse_sel(pco_shader *shader);
 bool pco_nir_compute_instance_check(nir_shader *shader);
 bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer);
 bool pco_nir_link_multiview(nir_shader *producer,
@@ -1914,6 +1916,7 @@ bool pco_opt_cse_moves(pco_shader *shader);
 bool pco_opt_vreg_copies(pco_shader *shader);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
+bool pco_schedule_pairs(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);
 
 typedef enum {

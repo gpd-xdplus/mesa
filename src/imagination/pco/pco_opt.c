@@ -13,6 +13,8 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "util/bitscan.h"
+#include <stdio.h>
+#include <string.h>
 #include "util/bitset.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
@@ -62,6 +64,18 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
             continue;
 
          pco_foreach_instr_in_func_from (instr, mod) {
+            /* A csel takes the mod on its tested source as a tcsel, whose
+             * true value is then unmodified.
+             */
+            if (instr->op == PCO_OP_CSEL && mod->op != PCO_OP_FFLR &&
+                pco_ref_is_ssa(instr->src[0]) &&
+                instr->src[0].val == mod->dest[0].val &&
+                !pco_ref_has_mods_set(instr->src[1])) {
+               instr->op = PCO_OP_TCSEL;
+               progress = true;
+               continue;
+            }
+
             if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL)
                continue;
 
@@ -1285,6 +1299,299 @@ bool pco_opt_vreg_copies(pco_shader *shader)
    return progress;
 }
 
+/**
+ * \brief Folds a saturate into the arithmetic that feeds it.
+ *
+ * fsat lowers to a saturating add of zero; when its only input is the single
+ * use of an add, multiply or multiply-add, that instruction saturates
+ * instead. A NaN saturates to zero either way.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if any saturate was folded.
+ */
+bool pco_opt_fold_sat(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      unsigned *uses = rzalloc_array_size(NULL, sizeof(*uses), func->next_ssa);
+      pco_instr **defs =
+         rzalloc_array_size(NULL, sizeof(*defs), func->next_ssa);
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            ++uses[psrc->val];
+         }
+
+         if (instr->num_dests == 1 && pco_ref_is_ssa(instr->dest[0]))
+            defs[instr->dest[0].val] = instr;
+      }
+
+      pco_foreach_instr_in_func_safe (sat, func) {
+         if (sat->op != PCO_OP_FADD || !pco_instr_get_sat(sat))
+            continue;
+
+         pco_ref src = sat->src[0];
+         if (!pco_ref_is_ssa(src) || pco_ref_has_mods_set(src) ||
+             !pco_ref_is_reg(sat->src[1]) ||
+             pco_ref_get_reg_class(sat->src[1]) != PCO_REG_CLASS_CONST ||
+             pco_ref_get_reg_index(sat->src[1]) != 0 || uses[src.val] != 1) {
+            continue;
+         }
+
+         pco_instr *def = defs[src.val];
+         if (!def || pco_ref_get_chans(def->dest[0]) != 1)
+            continue;
+
+         switch (def->op) {
+         case PCO_OP_FADD:
+         case PCO_OP_FMUL:
+         case PCO_OP_FMAD:
+            break;
+         default:
+            continue;
+         }
+
+         if (pco_instr_get_sat(def) ||
+             pco_instr_get_exec_cnd(def) != pco_instr_get_exec_cnd(sat) ||
+             pco_instr_get_rpt(def) != 1 || pco_instr_get_rpt(sat) != 1)
+            continue;
+
+         pco_instr_set_sat(def, true);
+         pco_ref new_dest = sat->dest[0];
+         pco_ref_xfer_mods(&new_dest, &def->dest[0], false);
+         def->dest[0] = new_dest;
+         defs[src.val] = NULL;
+         pco_instr_delete(sat);
+         progress = true;
+      }
+
+      ralloc_free(defs);
+      ralloc_free(uses);
+   }
+
+   return progress;
+}
+
+/* The fused select op "<base>.<p0 op>.<p1 op>", or PCO_OP_NONE. */
+static enum pco_op sel_fused_op(enum pco_op base, enum pco_op p0, enum pco_op p1)
+{
+   char name[64];
+   snprintf(name,
+            sizeof(name),
+            "%s.%s.%s",
+            pco_op_info[base].str,
+            pco_op_info[p0].str,
+            pco_op_info[p1].str);
+
+   for (enum pco_op op = PCO_OP_NONE + 1; op < _PCO_OP_COUNT; ++op) {
+      if (pco_op_info[op].str && !strcmp(pco_op_info[op].str, name))
+         return op;
+   }
+
+   return PCO_OP_NONE;
+}
+
+/* The arithmetic defining src, if it can run as a phase of the select. */
+static pco_instr *sel_fuse_producer(pco_instr *sel,
+                                    pco_ref src,
+                                    pco_instr **defs,
+                                    unsigned *uses)
+{
+   if (!pco_ref_is_ssa(src) || uses[src.val] != 1)
+      return NULL;
+
+   /* A negated candidate negates the product's first (and last) operand. */
+   bool neg = src.neg;
+   src.neg = false;
+   if (pco_ref_has_mods_set(src))
+      return NULL;
+
+   pco_instr *def = defs[src.val];
+   if (!def || def->parent_block != sel->parent_block ||
+       pco_ref_get_chans(def->dest[0]) != 1)
+      return NULL;
+
+   switch (def->op) {
+   case PCO_OP_FADD:
+      if (neg)
+         return NULL;
+      break;
+
+   case PCO_OP_FMUL:
+      break;
+
+   case PCO_OP_FMAD:
+      if (pco_instr_get_lp(def))
+         return NULL;
+      break;
+
+   default:
+      return NULL;
+   }
+
+   if (neg && (pco_instr_get_sat(def) || def->src[0].flr ||
+               def->src[def->num_srcs - 1].flr))
+      return NULL;
+
+   if (pco_instr_get_exec_cnd(def) != pco_instr_get_exec_cnd(sel) ||
+       pco_instr_get_rpt(def) != 1 || pco_instr_get_olchk(def) ||
+       pco_instr_get_atom(def) || pco_instr_get_end(def))
+      return NULL;
+
+   /* The op moves down to the select: its operands must still hold there. */
+   pco_foreach_instr_src (psrc, def) {
+      if (pco_ref_is_vreg(*psrc) || pco_ref_is_idx_reg(*psrc) ||
+          pco_ref_is_drc(*psrc) || pco_ref_get_chans(*psrc) != 1)
+         return NULL;
+
+      if (pco_ref_is_reg(*psrc) &&
+          pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_INDEX)
+         return NULL;
+   }
+
+   if (neg) {
+      def->src[0].neg = !def->src[0].neg;
+      if (def->op == PCO_OP_FMAD)
+         def->src[2].neg = !def->src[2].neg;
+   }
+
+   return def;
+}
+
+/**
+ * \brief Runs the arithmetic feeding a select in the select's own group.
+ *
+ * A min, max or select group copies its two candidates into phases 0 and 1
+ * and picks one in phase 2; either phase can be an add, multiply or
+ * multiply-add instead, so a single-use producer of a candidate is folded in.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if any producer was fused.
+ */
+bool pco_opt_fuse_sel(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      unsigned *uses = rzalloc_array_size(NULL, sizeof(*uses), func->next_ssa);
+      pco_instr **defs =
+         rzalloc_array_size(NULL, sizeof(*defs), func->next_ssa);
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            ++uses[psrc->val];
+         }
+
+         if (instr->num_dests == 1 && pco_ref_is_ssa(instr->dest[0]))
+            defs[instr->dest[0].val] = instr;
+      }
+
+      pco_foreach_instr_in_func_safe (sel, func) {
+         /* Source indices: phase 0 candidate, phase 1 candidate, pass-through. */
+         int p0 = -1, p1 = -1, extra = -1;
+         switch (sel->op) {
+         case PCO_OP_MIN:
+         case PCO_OP_MAX:
+            p0 = 0;
+            p1 = 1;
+            break;
+
+         case PCO_OP_CSEL:
+         case PCO_OP_BCSEL:
+            p0 = 1;
+            p1 = 2;
+            extra = 0;
+            break;
+
+         case PCO_OP_TCSEL:
+            p0 = 0;
+            p1 = 2;
+            extra = 1;
+            break;
+
+         default:
+            continue;
+         }
+
+         if (pco_instr_get_rpt(sel) != 1)
+            continue;
+
+         pco_instr *def0 = sel_fuse_producer(sel, sel->src[p0], defs, uses);
+         pco_instr *def1 = sel_fuse_producer(sel, sel->src[p1], defs, uses);
+         if (!def0 && !def1)
+            continue;
+
+         /* One saturate flag serves both phases. */
+         if (def0 && def1 && pco_instr_get_sat(def0) != pco_instr_get_sat(def1))
+            def1 = NULL;
+
+         enum pco_op op = sel_fused_op(sel->op,
+                                       def0 ? def0->op : PCO_OP_MBYP,
+                                       def1 ? def1->op : PCO_OP_MBYP);
+         if (op == PCO_OP_NONE)
+            continue;
+
+         unsigned n0 = def0 ? def0->num_srcs : 1;
+         unsigned n1 = def1 ? def1->num_srcs : 1;
+         pco_instr *fused =
+            pco_instr_create(func, 1, n0 + n1 + (extra >= 0 ? 1 : 0));
+         fused->op = op;
+         fused->dest[0] = sel->dest[0];
+
+         unsigned s = 0;
+         if (def0) {
+            for (unsigned i = 0; i < n0; ++i)
+               fused->src[s++] = def0->src[i];
+         } else {
+            fused->src[s++] = sel->src[p0];
+         }
+
+         if (def1) {
+            for (unsigned i = 0; i < n1; ++i)
+               fused->src[s++] = def1->src[i];
+         } else {
+            fused->src[s++] = sel->src[p1];
+         }
+
+         if (extra >= 0)
+            fused->src[s++] = sel->src[extra];
+
+         xfer_set_op_mods(fused, sel);
+         pco_instr_set_rpt(fused, 1);
+         if (pco_instr_has_sat(fused)) {
+            pco_instr_set_sat(fused,
+                              (def0 && pco_instr_get_sat(def0)) ||
+                                 (def1 && pco_instr_get_sat(def1)));
+         }
+
+         pco_builder b =
+            pco_builder_create(func, pco_cursor_before_instr(sel));
+         pco_builder_insert_instr(&b, fused);
+
+         defs[sel->dest[0].val] = fused;
+         if (def0) {
+            uses[def0->dest[0].val] = 0;
+            defs[def0->dest[0].val] = NULL;
+            pco_instr_delete(def0);
+         }
+         if (def1) {
+            uses[def1->dest[0].val] = 0;
+            defs[def1->dest[0].val] = NULL;
+            pco_instr_delete(def1);
+         }
+         pco_instr_delete(sel);
+
+         progress = true;
+      }
+
+      ralloc_free(defs);
+      ralloc_free(uses);
+   }
+
+   return progress;
+}
+
 /* The op pairing first (phase 0) with second (phase 1), or PCO_OP_NONE. */
 static enum pco_op alu_pair_op(enum pco_op first, enum pco_op second)
 {
@@ -1345,10 +1652,6 @@ static bool alu_pair_part(const pco_instr *instr)
 
    pco_foreach_instr_src (psrc, instr) {
       if (!pco_ref_is_reg(*psrc) || pco_ref_get_chans(*psrc) != 1)
-         return false;
-
-      /* Special registers need the other source encoding. */
-      if (pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_SPEC)
          return false;
    }
 

@@ -45,6 +45,16 @@ lower_algebraic.extend([
 ])
 
 # Since fceil/ffloor preserve signed-zero, this ftrunc lowering does so too.
+# A comparison already excludes the opposite one; the pair arises from
+# if/else-if chains lowered to selects.
+lower_cmp_pairs = [
+   (('iand', ('flt', a, b), ('inot', ('flt', b, a))), ('flt', a, b)),
+   (('iand', ('fge', a, b), ('inot', ('flt', a, b))), ('fge', a, b)),
+   (('iand', ('flt', a, b), ('inot', ('fge', a, b))), ('flt', a, b)),
+]
+
+lower_algebraic.extend(lower_cmp_pairs)
+
 lower_ftrunc = [
     (('ftrunc', a) , ('bcsel', ('flt', a, 0.0), ('fceil', a), ('ffloor', a)))
 ]      
