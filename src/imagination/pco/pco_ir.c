@@ -45,6 +45,8 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_const_imms);
    PCO_PASS(_, shader, pco_opt_comp_only_vecs);
    PCO_PASS(_, shader, pco_opt);
+   PCO_PASS(_, shader, pco_opt_fold_sat);
+   PCO_PASS(_, shader, pco_opt_fuse_sel);
 
    do {
       progress = false;
@@ -58,6 +60,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_pre_ra_legalize);
    PCO_PASS(_, shader, pco_opt_cse_moves);
    PCO_PASS(_, shader, pco_opt_vreg_copies);
+   PCO_PASS(_, shader, pco_schedule_pairs);
    PCO_PASS(_, shader, pco_ra);
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_opt_pair_alu);
