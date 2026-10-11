@@ -2445,8 +2445,11 @@ nir_visitor::visit(ir_expression *ir)
                                        : nir_umod(&b, srcs[0], srcs[1]);
       break;
    case ir_binop_min:
+      /* GLSL leaves min/max of a NaN undefined; a NaN-aware select costs a
+       * whole instruction group per min/max on hardware without one.
+       */
       if (type_is_float(out_type)) {
-         b.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+         b.fp_math_ctrl |= nir_fp_preserve_inf;
          result = nir_fmin(&b, srcs[0], srcs[1]);
       } else if (type_is_signed(out_type)) {
          result = nir_imin(&b, srcs[0], srcs[1]);
@@ -2456,7 +2459,7 @@ nir_visitor::visit(ir_expression *ir)
       break;
    case ir_binop_max:
       if (type_is_float(out_type)) {
-         b.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
+         b.fp_math_ctrl |= nir_fp_preserve_inf;
          result = nir_fmax(&b, srcs[0], srcs[1]);
       } else if (type_is_signed(out_type)) {
          result = nir_imax(&b, srcs[0], srcs[1]);

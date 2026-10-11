@@ -501,6 +501,9 @@ O_SCMP = hw_op('scmp', OM_ALU + [OM_TST_OP_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [
 O_BCMP = hw_op('bcmp', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_BCSEL = hw_op('bcsel', OM_ALU, 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_CSEL = hw_op('csel', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
+# csel whose tested source carries modifiers: it goes through p0, the true value through fte.
+# Same mod list as csel, so an op swap keeps the mods.
+O_TCSEL = hw_op('tcsel', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 1, 3, [], [[RM_ABS, RM_NEG], [], [RM_ABS, RM_NEG]])
 O_NANSEL = hw_op('nansel', OM_ALU, 1, 3, [], [[], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_PSEL = hw_op('psel', OM_ALU, 1, 3)
 O_PSEL_TRIG = hw_op('psel_trig', OM_ALU, 1, 3)
@@ -550,6 +553,25 @@ for _a in ALU_PAIR_PARTS:
       ALU_PAIRS[(_a, _b)] = hw_op(f'{_a.name}_{_b.name}', _mods, 2,
                                   _a.num_srcs + _b.num_srcs, [],
                                   _a.src_mods + _b.src_mods)
+
+# A select group whose phase 0 and/or 1 is arithmetic rather than a move: the
+# result of the ALU op is the operand that phase would otherwise have copied.
+# Sources are the phase 0 op's, the phase 1 op's, then the pass-through one.
+SEL_FUSE_BASES = {O_MIN: 0, O_MAX: 0, O_CSEL: 1, O_TCSEL: 1, O_BCSEL: 1}
+SEL_FUSED = {}
+for _base, _extra in SEL_FUSE_BASES.items():
+   for _a in ALU_PAIR_PARTS:
+      for _b in ALU_PAIR_PARTS:
+         if _a is O_MBYP and _b is O_MBYP:
+            continue
+         if _a.num_srcs + _b.num_srcs + _extra > 6:
+            continue
+
+         _mods = [m for m in _base.op_mods if m not in OM_ALU]
+         _mods = OM_ALU + ([OM_SAT] if OM_SAT in _a.op_mods + _b.op_mods else []) + _mods
+         SEL_FUSED[(_base, _a, _b)] = hw_op(f'{_base.name}.{_a.name}.{_b.name}', _mods, 1,
+                                            _a.num_srcs + _b.num_srcs + _extra, [],
+                                            _a.src_mods + _b.src_mods + ([[]] if _extra else []))
 
 # Pseudo-ops (unmapped).
 O_FNEG = pseudo_op('fneg', OM_ALU, 1, 1)

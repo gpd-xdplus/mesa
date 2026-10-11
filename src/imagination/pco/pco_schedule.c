@@ -384,6 +384,157 @@ static bool drop_empty_waits(pco_func *func)
    return progress;
 }
 
+/* An instruction the post-RA pairing can put in a group with another. */
+static bool pair_part(const pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_MBYP:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+      break;
+
+   case PCO_OP_FMAD:
+      if (pco_instr_get_lp(instr))
+         return false;
+      break;
+
+   default:
+      return false;
+   }
+
+   if (pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX ||
+       pco_instr_get_rpt(instr) != 1 || pco_instr_get_olchk(instr) ||
+       pco_instr_get_atom(instr) || pco_instr_get_end(instr)) {
+      return false;
+   }
+
+   if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
+       pco_ref_get_chans(instr->dest[0]) != 1) {
+      return false;
+   }
+
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_is_vreg(*psrc) || pco_ref_is_drc(*psrc) ||
+          pco_ref_get_chans(*psrc) != 1) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool instr_reads_ssa(const pco_instr *instr, unsigned val)
+{
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_is_ssa(*psrc) && psrc->val == val)
+         return true;
+   }
+
+   return false;
+}
+
+/* Whether a pairable instruction may be moved across another one. */
+static bool instr_is_crossable(const pco_instr *instr)
+{
+   if (instr_is_barrier(instr) || instr_uses_drc(instr))
+      return false;
+
+   if (pco_instr_has_exec_cnd(instr) &&
+       pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX)
+      return false;
+
+   pco_foreach_instr_dest (pdest, instr) {
+      if (pco_ref_is_vreg(*pdest))
+         return false;
+   }
+
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_is_vreg(*psrc))
+         return false;
+   }
+
+   return true;
+}
+
+#define PAIR_HOIST_WINDOW 12
+
+/**
+ * \brief Puts an independent simple ALU instruction behind each one whose
+ * successor depends on it.
+ *
+ * The post-RA pairing only joins neighbours; chains of dependent arithmetic
+ * leave every instruction alone in its group. Before RA the nearest later
+ * instruction that depends on nothing in between is hoisted up to be the
+ * partner, so two chains run interleaved.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if any instruction moved.
+ */
+bool pco_schedule_pairs(pco_shader *shader)
+{
+   bool progress = false;
+
+   if (PCO_DEBUG(NO_ALU_PAIR))
+      return false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         pco_instr *instr = pco_first_instr(block);
+         while (instr && instr->parent_block == block) {
+            pco_instr *next = pco_next_instr(instr);
+            if (!pair_part(instr) || !next || next->parent_block != block) {
+               instr = next;
+               continue;
+            }
+
+            /* Already has its partner. */
+            if (pair_part(next) && !instr_reads_ssa(next, instr->dest[0].val)) {
+               instr = pco_next_instr(next);
+               continue;
+            }
+
+            /* SSA values defined between instr and the candidate. */
+            unsigned defs[PAIR_HOIST_WINDOW * 4];
+            unsigned num_defs = 0;
+            defs[num_defs++] = instr->dest[0].val;
+
+            pco_instr *cand = next;
+            for (unsigned w = 0; w < PAIR_HOIST_WINDOW && cand &&
+                                 cand->parent_block == block;
+                 ++w, cand = pco_next_instr(cand)) {
+               if (!instr_is_crossable(cand))
+                  break;
+
+               bool independent = pair_part(cand);
+               for (unsigned d = 0; d < num_defs && independent; ++d)
+                  independent = !instr_reads_ssa(cand, defs[d]);
+
+               if (independent) {
+                  list_del(&cand->link);
+                  list_add(&cand->link, &instr->link);
+                  next = pco_next_instr(cand);
+                  progress = true;
+                  break;
+               }
+
+               pco_foreach_instr_dest (pdest, cand) {
+                  if (num_defs == ARRAY_SIZE(defs))
+                     break;
+                  if (pco_ref_is_ssa(*pdest))
+                     defs[num_defs++] = pdest->val;
+               }
+               if (num_defs == ARRAY_SIZE(defs))
+                  break;
+            }
+
+            instr = next;
+         }
+      }
+   }
+
+   return progress;
+}
+
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
