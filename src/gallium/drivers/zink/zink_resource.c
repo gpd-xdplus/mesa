@@ -1412,6 +1412,13 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
       if (!(vk_domain_from_heap(heap) & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
           !(heap == ZINK_HEAP_DEVICE_LOCAL_VISIBLE && screen->vis_vram_coherent))
          heap = zink_heap_from_domain_flags(alloc_info->flags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, alloc_info->aflags);
+      /* The cached heap may be non-coherent; a coherent map is read without invalidation. */
+      if (heap == ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED) {
+         const uint32_t idx = zink_mem_type_idx_from_types(screen, heap, reqs->memoryTypeBits);
+         if (idx == UINT32_MAX ||
+             !(screen->info.mem_props.memoryTypes[idx].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            heap = ZINK_HEAP_HOST_VISIBLE_COHERENT;
+      }
    }
 
    VkMemoryDedicatedAllocateInfo ded_alloc_info = {
