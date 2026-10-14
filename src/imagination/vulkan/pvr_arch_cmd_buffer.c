@@ -2190,7 +2190,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
        * creation.
        */
       job->samples = dynamic_state->ms.rasterization_samples;
-   } else if (render_pass_info->pass->attachment_count > 0) {
+   } else if (render_pass_info->pass &&
+              render_pass_info->pass->attachment_count > 0) {
       /* If we get here, we have a render pass with subpasses containing no
        * attachments. The next best thing is largest of the sample counts
        * specified by the render pass attachment descriptions.
