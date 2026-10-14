@@ -121,7 +121,9 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.sample_count = image->vk.samples;
    info.addr = image->dev_addr;
 
-   info.format = pCreateInfo->format;
+   /* An external-format (YCbCr AHB) view is created with no format. */
+   info.format = pCreateInfo->format != VK_FORMAT_UNDEFINED ? pCreateInfo->format
+                                                           : iview->vk.format;
    info.layer_size = plane->layer_size;
 
    /* A view of one plane starts at that plane, at its own resolution. */
