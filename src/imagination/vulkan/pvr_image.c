@@ -114,10 +114,13 @@ static void pvr_image_plane_init_physical_extent(
                pCreateInfo->pNext,
                IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
          if (explicit_mod) {
-            const uint32_t bpp =
-              vk_format_get_blocksize(image->vk.format);
+            const uint32_t bpp = vk_format_get_blocksize(
+               vk_format_get_plane_format(image->vk.format, i));
+            /* The pitch is the plane's own; undo the subsampling below. */
+            const uint32_t subsample =
+               ycbcr_info ? ycbcr_info->planes[i].denominator_scales[0] : 1;
             plane->physical_extent.width =
-              explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
+              explicit_mod->pPlaneLayouts[i].rowPitch / bpp * subsample;
             if (i == 0)
                image->import_offset = explicit_mod->pPlaneLayouts[0].offset;
          }
@@ -265,19 +268,32 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
             *modifier = DRM_FORMAT_MOD_LINEAR;
 
    if (explicit_mod) {
-      const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
+      const struct vk_format_ycbcr_info *ycbcr_info =
+         vk_format_get_ycbcr_info(pCreateInfo->format);
+      const uint32_t plane_count = vk_format_get_plane_count(pCreateInfo->format);
+
       assert(explicit_mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
-             explicit_mod->drmFormatModifierPlaneCount == 1);
+             explicit_mod->drmFormatModifierPlaneCount == plane_count);
       *modifier = explicit_mod->drmFormatModifier;
 
-      if (explicit_mod->pPlaneLayouts[0].rowPitch %
-          (bpp * pbe_stride_align) != 0) {
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
-      }
+      for (uint32_t p = 0; p < plane_count; p++) {
+         const VkSubresourceLayout *layout = &explicit_mod->pPlaneLayouts[p];
+         const uint32_t bpp = vk_format_get_blocksize(
+            vk_format_get_plane_format(pCreateInfo->format, p));
+         const uint32_t width =
+            pCreateInfo->extent.width /
+            (ycbcr_info ? ycbcr_info->planes[p].denominator_scales[0] : 1);
 
-      if (explicit_mod->pPlaneLayouts[0].rowPitch <
-          pCreateInfo->extent.width * bpp) {
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+         if (layout->rowPitch % (bpp * pbe_stride_align) != 0)
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+
+         if (layout->rowPitch < width * bpp)
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+
+         /* The texture unit addresses memory in 32-bit units. */
+         if (layout->offset % 4 != 0 ||
+             (p > 0 && layout->offset < explicit_mod->pPlaneLayouts[0].offset))
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
       }
    }
 
@@ -301,13 +317,16 @@ static VkResult pvr_image_init_gralloc_layout(
       mod_info->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
 
    if (mod_info->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
-       mod_info->drmFormatModifierPlaneCount != 1) {
+       mod_info->drmFormatModifierPlaneCount !=
+          vk_format_get_plane_count(image->vk.format)) {
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    }
 
    mod_info->pNext = pCreateInfo->pNext;
    create_info.pNext = mod_info;
    create_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   /* An external format (YCbCr AHB) leaves the API format undefined. */
+   create_info.format = image->vk.format;
 
    /* pvr_image_init() only asserts on the layout, so reject it here. */
    result = pvr_pick_modifier(&create_info,
@@ -346,14 +365,15 @@ VkResult pvr_image_init_ahb(struct pvr_device *device,
    const VkImageCreateInfo *create_info =
       image->vk.android_deferred_create_info;
    VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
-   VkSubresourceLayout layout;
+   VkSubresourceLayout layouts[3];
    VkResult result;
 
    if (!create_info || !ahb)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
-   /* One plane only: multi-planar gralloc layouts are not page aligned. */
-   result = vk_android_get_ahb_layout(ahb, &mod_info, &layout, 1);
+   /* Multi-planar buffers keep gralloc's plane offsets (see pvr_image_init). */
+   result = vk_android_get_ahb_layout(ahb, &mod_info, layouts,
+                                      ARRAY_SIZE(layouts));
    if (result != VK_SUCCESS)
       return result;
 
@@ -527,6 +547,22 @@ void pvr_image_init(struct pvr_device *device,
    pvr_image_init_memlayout(image);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
+
+   /* An imported multi-planar buffer: its planes are where gralloc put them. */
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+   if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       explicit_mod && image->plane_count > 1) {
+      image->total_size = 0;
+      for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+         image->planes[plane].offset = explicit_mod->pPlaneLayouts[plane].offset -
+                                       explicit_mod->pPlaneLayouts[0].offset;
+         image->total_size = MAX2(image->total_size,
+                                  image->planes[plane].offset +
+                                     image->planes[plane].size);
+      }
+   }
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
