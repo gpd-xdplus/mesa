@@ -475,6 +475,7 @@ struct pvr_deferred_cs_command {
 struct pvr_cmd_buffer_draw_state {
    uint32_t base_instance;
    uint32_t base_vertex;
+   uint32_t draw_id;
    bool draw_indirect;
    bool draw_indexed;
 };

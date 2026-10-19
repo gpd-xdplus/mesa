@@ -593,20 +593,19 @@ void pvr_pds_generate_vertex_primary_program(
       pvr_write_draw_index_control =
          pvr_find_constant(const_usage, RESERVE_32BIT, "Draw Index DOUTW Ctrl");
 
-      /* Set draw index to 0 for non-indirect variants. */
+      /* Non-indirect variants take the draw index from the draw state. */
       if ((input_program->flags & PVR_PDS_VERTEX_FLAGS_DRAW_INDIRECT_VARIANT) ==
           0) {
-         struct pvr_const_map_entry_literal32 *literal_entry;
+         struct pvr_const_map_entry_draw_index *draw_index_entry;
 
          draw_index =
             pvr_find_constant(const_usage, RESERVE_32BIT, "draw_index");
 
-         literal_entry =
+         draw_index_entry =
             pvr_prepare_next_pds_const_map_entry(&entry_write_state,
-                                                 sizeof(*literal_entry));
-         literal_entry->type = PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL32;
-         literal_entry->const_offset = draw_index;
-         literal_entry->literal_value = 0;
+                                                 sizeof(*draw_index_entry));
+         draw_index_entry->type = PVR_PDS_CONST_MAP_ENTRY_TYPE_DRAW_INDEX;
+         draw_index_entry->const_offset = draw_index;
       }
    }
 
