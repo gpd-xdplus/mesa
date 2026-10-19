@@ -1412,6 +1412,16 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, pco_nir_compute_instance_check);
    }
 
+   /* Workgroup variables can only be null-initialised: the dispatch zeroes
+    * the whole of shared memory instead.
+    */
+   nir_foreach_variable_with_modes (var, nir, nir_var_mem_shared) {
+      if (var->constant_initializer) {
+         var->constant_initializer = NULL;
+         nir->info.zero_initialize_shared_memory = true;
+      }
+   }
+
    if (internal)
       NIR_PASS(_, nir, nir_lower_returns);
 
