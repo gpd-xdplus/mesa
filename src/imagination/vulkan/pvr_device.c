@@ -832,6 +832,7 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
             buffer->vma = NULL;
             buffer->dev_addr =
                PVR_DEV_ADDR_OFFSET(mem_addr, pBindInfos[i].memoryOffset);
+            pvr_set_bind_status(pBindInfos[i].pNext, VK_SUCCESS);
             continue;
          }
       }
@@ -843,6 +844,7 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
                                buffer->alignment,
                                &buffer->vma,
                                &buffer->dev_addr);
+      pvr_set_bind_status(pBindInfos[i].pNext, result);
       if (result != VK_SUCCESS) {
          while (i--) {
             VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);

@@ -3579,6 +3579,12 @@ void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_buffer, index_buffer, buffer);
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
 
+   if (!index_buffer) {
+      index_buffer = &cmd_buffer->device->null_state.null_index_buffer;
+      offset = 0;
+      size = VK_WHOLE_SIZE;
+   }
+
    assert(offset < index_buffer->vk.size);
    assert(size == VK_WHOLE_SIZE || offset + size <= index_buffer->vk.size);
    assert(indexType == VK_INDEX_TYPE_UINT32 ||
@@ -11836,7 +11842,31 @@ static void pvr_cmd_draw_indexed(struct pvr_cmd_buffer *cmd_buffer,
    struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_buffer *null_ib =
+      &cmd_buffer->device->null_state.null_index_buffer;
    VkResult result;
+
+   /* Every index of a null buffer is zero: draw it in pieces that fit. */
+   if (state->index_buffer_binding.buffer == null_ib) {
+      const uint32_t max = null_ib->vk.size /
+                           vk_index_type_to_bytes(state->index_buffer_binding.type);
+
+      if (firstIndex != 0 || indexCount > max) {
+         while (indexCount) {
+            const uint32_t count = MIN2(indexCount, max);
+
+            pvr_cmd_draw_indexed(cmd_buffer,
+                                 count,
+                                 instanceCount,
+                                 0,
+                                 vertexOffset,
+                                 firstInstance,
+                                 draw_id);
+            indexCount -= count;
+         }
+         return;
+      }
+   }
 
    if (pvr_cmd_uses_tess(cmd_buffer)) {
       pvr_cmd_draw_sw_vs(cmd_buffer,

@@ -175,6 +175,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_maintenance3 = true,
       .KHR_maintenance4 = true,
       .KHR_maintenance5 = true,
+      .KHR_maintenance6 = true,
       .KHR_maintenance7 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
@@ -421,6 +422,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.4 / VK_KHR_maintenance5 */
       .maintenance5 = true,
+
+      /* VK_KHR_maintenance6 */
+      .maintenance6 = true,
 
       /* VK_KHR_maintenance7 */
       .maintenance7 = true,
@@ -1139,6 +1143,11 @@ static bool pvr_physical_device_get_properties(
 
       /* VK_KHR_line_rasterization */
       .lineSubPixelPrecisionBits = line_sub_pixel_precision_bits,
+
+      /* VK_KHR_maintenance6 */
+      .blockTexelViewCompatibleMultipleLayers = false,
+      .maxCombinedImageSamplerDescriptorCount = 3,
+      .fragmentShadingRateClampCombinerInputs = false,
 
       /* VK_KHR_maintenance7 */
       .robustFragmentShadingRateAttachmentAccess = false,

@@ -19,6 +19,7 @@
 #include "vk_device.h"
 #include "vk_device_memory.h"
 #include "vk_physical_device.h"
+#include "vk_util.h"
 
 #include "wsi_common.h"
 
@@ -27,6 +28,7 @@
 #include "ds/pvr_driver_ds.h"
 #include "pdsc/pdsc.h"
 #include "pvr_bo.h"
+#include "pvr_buffer.h"
 #include "pvr_common.h"
 #include "pvr_macros.h"
 #include "pvr_precomp.h"
@@ -147,6 +149,9 @@ struct pvr_device {
 
       /* Written for a null combined image sampler: samples read zeros. */
       struct pvr_image_descriptor null_image;
+
+      /* Bound for a null index buffer (maintenance6): indices read zero. */
+      struct pvr_buffer null_index_buffer;
    } null_state;
 
    struct pvr_border_color_table *border_color_table;
@@ -424,5 +429,15 @@ VkResult pvr_local_arena_get(struct pvr_device *device,
                              struct pvr_local_arena *arena,
                              uint32_t block_size,
                              pvr_dev_addr_t *info_addr_out);
+
+/* VK_KHR_maintenance6: a bind reports its own result when asked. */
+static inline void pvr_set_bind_status(const void *pNext, VkResult result)
+{
+   const VkBindMemoryStatus *status =
+      vk_find_struct_const(pNext, BIND_MEMORY_STATUS);
+
+   if (status)
+      *status->pResult = result;
+}
 
 #endif /* PVR_DEVICE_H */
