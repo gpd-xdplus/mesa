@@ -580,10 +580,13 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.4 / VK_KHR_push_descriptor */
       .pushDescriptor = true,
 
+      /* VK_EXT_transform_feedback */
+      .geometryStreams = xfb && gs,
+
       /* VK_EXT_primitives_generated_query */
       .primitivesGeneratedQuery = xfb,
       .primitivesGeneratedQueryWithRasterizerDiscard = xfb,
-      .primitivesGeneratedQueryWithNonZeroStreams = false,
+      .primitivesGeneratedQueryWithNonZeroStreams = xfb && gs,
 
       /* Vulkan 1.2 / VK_EXT_scalar_block_layout */
       .scalarBlockLayout = true,
@@ -1042,7 +1045,7 @@ static bool pvr_physical_device_get_properties(
       .maxTransformFeedbackBufferDataStride = 512,
       .transformFeedbackQueries = true,
       .transformFeedbackStreamsLinesTriangles = false,
-      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackRasterizationStreamSelect = true,
       .transformFeedbackDraw = false,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */

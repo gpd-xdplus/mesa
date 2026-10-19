@@ -10645,12 +10645,13 @@ static VkResult pvr_xfb_sink(struct pvr_cmd_buffer *cmd_buffer,
 }
 
 /* Where a draw through poly's geometry path counts its primitives. */
+/* Per vertex stream. */
 struct pvr_gs_counters {
-   pvr_dev_addr_t pgq;
-   pvr_dev_addr_t tfq;
+   pvr_dev_addr_t pgq[PVR_MAX_XFB_STREAMS];
+   pvr_dev_addr_t tfq[PVR_MAX_XFB_STREAMS];
 
    /* With both queries active pre_gs counts here, and a kernel adds. */
-   pvr_dev_addr_t shared;
+   pvr_dev_addr_t shared[PVR_MAX_XFB_STREAMS];
 };
 
 /* Capture bindings, offsets and counters into the geometry parameters.
@@ -10681,28 +10682,35 @@ static VkResult pvr_gs_fill_capture(struct pvr_cmd_buffer *cmd_buffer,
    }
    p->xfb_any_overflow = scratch;
 
-   /* A transform feedback query counts only while capture is active. */
-   *counters = (struct pvr_gs_counters){
-      .pgq = state->counted_queries.prims_generated[0],
-      .tfq = state->xfb.active ? state->counted_queries.xfb[0]
-                               : PVR_DEV_ADDR_INVALID,
-   };
+   *counters = (struct pvr_gs_counters){ 0 };
 
-   if (counters->tfq.addr)
-      p->xfb_prims_generated_counter[0] = counters->tfq.addr;
+   for (unsigned s = 0; s < PVR_MAX_XFB_STREAMS; s++) {
+      /* A transform feedback query counts only while capture is active. */
+      const pvr_dev_addr_t pgq = state->counted_queries.prims_generated[s];
+      const pvr_dev_addr_t tfq = state->xfb.active ? state->counted_queries.xfb[s]
+                                                   : PVR_DEV_ADDR_INVALID;
 
-   if (counters->pgq.addr && counters->tfq.addr) {
-      static const uint32_t zero = 0;
-      VkResult result =
-         pvr_tess_upload(cmd_buffer, &zero, sizeof(zero), &counters->shared);
-      if (result != VK_SUCCESS)
-         return result;
+      counters->pgq[s] = pgq;
+      counters->tfq[s] = tfq;
 
-      p->prims_generated_counter[0] = counters->shared.addr;
-   } else if (counters->pgq.addr) {
-      p->prims_generated_counter[0] = counters->pgq.addr;
-   } else if (counters->tfq.addr) {
-      p->prims_generated_counter[0] = counters->tfq.addr + sizeof(uint32_t);
+      if (tfq.addr)
+         p->xfb_prims_generated_counter[s] = tfq.addr;
+
+      if (pgq.addr && tfq.addr) {
+         static const uint32_t zero = 0;
+         VkResult result = pvr_tess_upload(cmd_buffer,
+                                           &zero,
+                                           sizeof(zero),
+                                           &counters->shared[s]);
+         if (result != VK_SUCCESS)
+            return result;
+
+         p->prims_generated_counter[s] = counters->shared[s].addr;
+      } else if (pgq.addr) {
+         p->prims_generated_counter[s] = pgq.addr;
+      } else if (tfq.addr) {
+         p->prims_generated_counter[s] = tfq.addr + sizeof(uint32_t);
+      }
    }
 
    return VK_SUCCESS;
@@ -10790,11 +10798,14 @@ static void pvr_gs_dispatch(struct pvr_cmd_buffer *cmd_buffer,
                               gs_indirect);
    }
 
-   if (counters->shared.addr) {
+   for (unsigned s = 0; s < PVR_MAX_XFB_STREAMS; s++) {
+      if (!counters->shared[s].addr)
+         continue;
+
       const struct cs_add_counter_args args = {
-         .a = counters->pgq.addr,
-         .b = counters->tfq.addr + sizeof(uint32_t),
-         .src = counters->shared.addr,
+         .a = counters->pgq[s].addr,
+         .b = counters->tfq[s].addr + sizeof(uint32_t),
+         .src = counters->shared[s].addr,
       };
 
       pvr_tess_dispatch_kernel(cmd_buffer,
