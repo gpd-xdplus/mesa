@@ -497,13 +497,20 @@ static bool output_to_var(nir_builder *b,
                                           nir_build_deref_var(b, var),
                                           loc - var->data.location);
       const unsigned comps = glsl_get_components(deref->type);
+      const unsigned bits = glsl_get_bit_size(deref->type);
       const unsigned chan = first + c - var->data.location_frac;
       nir_def *chans[NIR_MAX_VEC_COMPONENTS];
 
       for (unsigned i = 0; i < comps; i++)
-         chans[i] = nir_undef(b, 1, 32);
+         chans[i] = nir_undef(b, 1, bits);
 
+      /* A 16-bit output may be stored wide or narrow by now. */
       chans[chan] = nir_channel(b, value, c);
+      if (chans[chan]->bit_size != bits) {
+         chans[chan] = glsl_type_is_float_16_32_64(deref->type)
+                          ? nir_f2fN(b, chans[chan], bits)
+                          : nir_u2uN(b, chans[chan], bits);
+      }
 
       nir_store_deref(b, deref, nir_vec(b, chans, comps), BITFIELD_BIT(chan));
    }
