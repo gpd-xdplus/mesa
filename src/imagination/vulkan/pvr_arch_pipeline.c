@@ -751,6 +751,13 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
       if (local_result != VK_SUCCESS) {
          result = local_result;
          pPipelines[i] = VK_NULL_HANDLE;
+
+         if (vk_compute_pipeline_create_flags(&pCreateInfos[i]) &
+             VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
+            for (uint32_t j = i + 1; j < createInfoCount; j++)
+               pPipelines[j] = VK_NULL_HANDLE;
+            break;
+         }
       }
    }
 
@@ -5303,6 +5310,10 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    }
 
    if (!obj) {
+      if (vk_graphics_pipeline_create_flags(pCreateInfo) &
+          VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
+         return VK_PIPELINE_COMPILE_REQUIRED;
+
       obj = pvr_pcache_obj_create(device, key);
       if (!obj)
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -5557,6 +5568,10 @@ pvr_compute_pipeline_compile(struct pvr_device *const device,
    }
 
    if (!obj) {
+      if (vk_compute_pipeline_create_flags(pCreateInfo) &
+          VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
+         return VK_PIPELINE_COMPILE_REQUIRED;
+
       obj = pvr_pcache_obj_create(device, key);
       if (!obj)
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -6254,6 +6269,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       if (local_result != VK_SUCCESS) {
          result = local_result;
          pPipelines[i] = VK_NULL_HANDLE;
+
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR) {
+            for (uint32_t j = i + 1; j < createInfoCount; j++)
+               pPipelines[j] = VK_NULL_HANDLE;
+            break;
+         }
       }
    }
 
