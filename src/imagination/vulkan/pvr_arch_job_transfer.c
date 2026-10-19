@@ -1932,9 +1932,12 @@ static VkResult pvr_msaa_state(const struct pvr_device_info *dev_info,
          case VK_FORMAT_D16_UNORM:
          case VK_FORMAT_S8_UINT:
          case VK_FORMAT_D24_UNORM_S8_UINT:
+         case VK_FORMAT_D32_SFLOAT_S8_UINT:
          case VK_FORMAT_X8_D24_UNORM_PACK32:
-            if (transfer_cmd->sources[source].surface.vk_format !=
-                transfer_cmd->dst.vk_format) {
+            /* A merge reads one aspect into a combined destination. */
+            if (!(transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) &&
+                transfer_cmd->sources[source].surface.vk_format !=
+                   transfer_cmd->dst.vk_format) {
                return vk_error(transfer_cmd->cmd_buffer,
                                VK_ERROR_FORMAT_NOT_SUPPORTED);
             }

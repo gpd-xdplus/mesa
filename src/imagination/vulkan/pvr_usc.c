@@ -575,6 +575,8 @@ static bool uses_int_resolve(enum pvr_transfer_pbe_pixel_src format)
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32U_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SWAP_LMSB:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D32S8_D32S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_S8_D32S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_S8_D24S8:
       return true;
    default:
       UNREACHABLE("Unsupported pvr_transfer_pbe_pixel_src");
@@ -591,6 +593,14 @@ static void prepare_samples_for_resolve(nir_builder *b,
    unsigned num_components;
 
    if (resolve_op == PVR_RESOLVE_MIN || resolve_op == PVR_RESOLVE_MAX) {
+      /* Stencil sits in the top byte; compare it alone, unsigned. */
+      if (format == PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8 ||
+          format == PVR_TRANSFER_PBE_PIXEL_SRC_SWAP_LMSB) {
+         for (unsigned i = 0; i < num_samples; i++)
+            samples[i] = nir_ushr_imm(b, samples[i], 24);
+         return;
+      }
+
       if (format != PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8)
          return;
 
@@ -645,8 +655,12 @@ static nir_def *post_process_resolve(nir_builder *b,
 {
    unsigned bits;
 
-   if (resolve_op != PVR_RESOLVE_BLEND)
+   if (resolve_op != PVR_RESOLVE_BLEND) {
+      if (format == PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8 ||
+          format == PVR_TRANSFER_PBE_PIXEL_SRC_SWAP_LMSB)
+         return nir_ishl_imm(b, src, 24);
       return src;
+   }
 
    switch (format) {
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
