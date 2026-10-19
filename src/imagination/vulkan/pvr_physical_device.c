@@ -828,9 +828,9 @@ static bool pvr_physical_device_get_properties(
 
       /* Fragment Shader Limits */
       .maxFragmentInputComponents = 64U,
-      .maxFragmentOutputAttachments = 4U,
+      .maxFragmentOutputAttachments = PVR_MAX_COLOR_ATTACHMENTS,
       .maxFragmentDualSrcAttachments = 1U,
-      .maxFragmentCombinedOutputResources = 4U,
+      .maxFragmentCombinedOutputResources = PVR_MAX_COLOR_ATTACHMENTS + 8U + 16U,
 
       /* Compute Shader Limits */
       .maxComputeSharedMemorySize = 16U * 1024U,
@@ -890,7 +890,7 @@ static bool pvr_physical_device_get_properties(
       .framebufferDepthSampleCounts = max_sample_bits,
       .framebufferStencilSampleCounts = max_sample_bits,
       .framebufferNoAttachmentsSampleCounts = max_sample_bits,
-      .maxColorAttachments = 4U,
+      .maxColorAttachments = PVR_MAX_COLOR_ATTACHMENTS,
       .sampledImageColorSampleCounts = max_sample_bits,
       .sampledImageIntegerSampleCounts = max_sample_bits,
       .sampledImageDepthSampleCounts = max_sample_bits,
