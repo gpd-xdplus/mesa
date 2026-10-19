@@ -1942,13 +1942,8 @@ nir_remove_non_entrypoints_or_preamble(nir_shader *nir)
 /* Texture lowering reads descriptor state per sample; inside a loop that
  * state, and arithmetic on it, may be hoisted even past a break.
  */
-static bool licm_tex_state_filter(nir_instr *instr,
-                                  UNUSED nir_loop *loop,
-                                  UNUSED bool dominates_exit)
+static bool is_tex_state_read(nir_instr *instr)
 {
-   if (instr->type == nir_instr_type_alu)
-      return true;
-
    if (instr->type != nir_instr_type_intrinsic)
       return false;
 
@@ -1960,6 +1955,55 @@ static bool licm_tex_state_filter(nir_instr *instr,
    default:
       return false;
    }
+}
+
+static bool is_tex_state_derived(nir_instr *instr, unsigned depth)
+{
+   if (is_tex_state_read(instr))
+      return true;
+
+   if (instr->type != nir_instr_type_alu || !depth)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) {
+      if (is_tex_state_derived(nir_def_instr(alu->src[s].src.ssa), depth - 1))
+         return true;
+   }
+
+   return false;
+}
+
+static bool feeds_tex_state(nir_def *def)
+{
+   nir_foreach_use (src, def) {
+      if (is_tex_state_derived(nir_src_use_instr(src), 4))
+         return true;
+   }
+
+   return false;
+}
+
+static bool licm_tex_state_filter(nir_instr *instr,
+                                  UNUSED nir_loop *loop,
+                                  bool dominates_exit)
+{
+   if (is_tex_state_read(instr))
+      return true;
+
+   if (instr->type == nir_instr_type_load_const)
+      return dominates_exit || feeds_tex_state(&nir_instr_as_load_const(instr)->def);
+
+   if (instr->type == nir_instr_type_undef)
+      return dominates_exit;
+
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   /* Speculative hoisting only for state arithmetic; other ALU would
+    * stretch live ranges across the loop.
+    */
+   return dominates_exit || is_tex_state_derived(instr, 4);
 }
 
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
