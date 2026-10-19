@@ -18,8 +18,39 @@
 #include "pco_builder.h"
 #include "pco_common.h"
 #include "pco_internal.h"
+
 #include "pco_usclib.h"
 #include "pvr_iface.h"
+
+/* Out-of-bounds texel (robustness2): zero, with alpha 1 for formats that
+ * have none.
+ */
+static nir_def *oob_texel(nir_builder *b,
+                          unsigned desc_set,
+                          unsigned binding,
+                          nir_def *elem,
+                          nir_def *texel,
+                          nir_alu_type base_type)
+{
+   nir_def *zero = nir_imm_zero(b, 1, texel->bit_size);
+   if (texel->num_components < 4)
+      return nir_imm_zero(b, texel->num_components, texel->bit_size);
+
+   nir_def *meta = nir_load_tex_meta_pco(b,
+                                         PCO_IMAGE_META_COUNT,
+                                         elem,
+                                         .desc_set = desc_set,
+                                         .binding = binding);
+   nir_def *no_alpha =
+      nir_test_mask(b,
+                    nir_channel(b, meta, PCO_IMAGE_META_PCK_INFO),
+                    PVR_PCK_INFO_NO_ALPHA_BIT);
+   nir_def *one = base_type == nir_type_float
+                     ? nir_imm_floatN_t(b, 1.0, texel->bit_size)
+                     : nir_imm_intN_t(b, 1, texel->bit_size);
+
+   return nir_vec4(b, zero, zero, zero, nir_bcsel(b, no_alpha, one, zero));
+}
 #include "util/u_dynarray.h"
 #include "util/macros.h"
 
@@ -1068,8 +1099,17 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       result = lower_tex_shadow(b, result, comparator, compare_op);
    }
 
-   if (buf_in_bounds)
-      result = nir_bcsel(b, buf_in_bounds, result, nir_imm_zero(b, result->num_components, result->bit_size));
+   if (buf_in_bounds) {
+      result = nir_bcsel(b,
+                         buf_in_bounds,
+                         result,
+                         oob_texel(b,
+                                   tex_desc_set,
+                                   tex_binding,
+                                   tex_elem,
+                                   result,
+                                   nir_alu_type_get_base_type(tex->dest_type)));
+   }
 
    nir_def_rewrite_uses(&tex->def, result);
    return true;
@@ -2080,8 +2120,16 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    if (is_load) {
       nir_def *loaded = &smp->def;
       if (buf_in_bounds) {
-         loaded = nir_bcsel(b, buf_in_bounds, loaded,
-                            nir_imm_zero(b, loaded->num_components, loaded->bit_size));
+         loaded = nir_bcsel(
+            b,
+            buf_in_bounds,
+            loaded,
+            oob_texel(b,
+                      desc_set,
+                      binding,
+                      elem,
+                      loaded,
+                      nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr))));
       }
       nir_def_rewrite_uses(&intr->def, loaded);
       nir_instr_remove(&intr->instr);
