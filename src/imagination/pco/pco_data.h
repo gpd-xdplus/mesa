@@ -285,6 +285,8 @@ typedef struct _pco_common_data {
    mesa_shader_stage api_stage;
 
    bool robust_buffer_access;
+   /* robustBufferAccess2: out-of-bounds loads read zero, not in-bounds data. */
+   bool robust_ubo2, robust_ssbo2;
 
    /* Global stores write through the per-USC cache: for data other
     * dispatches of the same job read.
