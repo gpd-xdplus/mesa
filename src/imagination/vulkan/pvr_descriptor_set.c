@@ -105,11 +105,53 @@ static unsigned pvr_descriptor_size(VkDescriptorType type)
    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
       return 1u;
 
+   /* Without its type list: room for any type a mutable binding can hold. */
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+      return MAX2(MAX3(sizeof(struct pvr_buffer_descriptor),
+                       sizeof(struct pvr_sampler_descriptor),
+                       sizeof(struct pvr_image_descriptor)),
+                  sizeof(struct pvr_combined_image_sampler_descriptor));
+
    default:
       mesa_loge("Unsupported descriptor type %s.\n",
                 vk_DescriptorType_to_str(type));
       UNREACHABLE("");
    }
+}
+
+static unsigned
+pvr_mutable_descriptor_size(const VkMutableDescriptorTypeListEXT *list)
+{
+   unsigned size = 0;
+
+   if (!list || !list->descriptorTypeCount)
+      return pvr_descriptor_size(VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+
+   for (uint32_t t = 0; t < list->descriptorTypeCount; ++t)
+      size = MAX2(size, pvr_descriptor_size(list->pDescriptorTypes[t]));
+
+   return size;
+}
+
+/* The type list of a mutable binding, by its index in pBindings. */
+static const VkMutableDescriptorTypeListEXT *
+pvr_mutable_type_list(const VkDescriptorSetLayoutCreateInfo *info,
+                      uint32_t binding)
+{
+   const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
+      vk_find_struct_const(info->pNext, MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
+
+   if (!mutable_info)
+      return NULL;
+
+   for (uint32_t i = 0; i < info->bindingCount; ++i) {
+      if (info->pBindings[i].binding == binding)
+         return i < mutable_info->mutableDescriptorTypeListCount
+                   ? &mutable_info->pMutableDescriptorTypeLists[i]
+                   : NULL;
+   }
+
+   return NULL;
 }
 
 VkResult pvr_CreateDescriptorSetLayout(
@@ -183,7 +225,11 @@ VkResult pvr_CreateDescriptorSetLayout(
       struct pvr_descriptor_set_layout_binding *layout_binding =
          &layout_bindings[binding->binding];
 
-      layout_binding->stride = pvr_descriptor_size(binding->descriptorType);
+      layout_binding->stride =
+         binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT
+            ? pvr_mutable_descriptor_size(
+                 pvr_mutable_type_list(pCreateInfo, binding->binding))
+            : pvr_descriptor_size(binding->descriptorType);
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          layout_binding->offset = ~0;
