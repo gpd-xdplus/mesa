@@ -471,7 +471,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = true,
-      .robustImageAccess2 = true,
+      .robustImageAccess2 = false,
 
       /* VK_EXT_image_robustness */
       .robustImageAccess = true,
