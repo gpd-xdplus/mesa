@@ -221,6 +221,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_vulkan_memory_model = true,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
+      .EXT_4444_formats = true,
       .EXT_blend_operation_advanced = true,
       .EXT_border_color_swizzle = true,
       .EXT_image_robustness = true,
@@ -504,6 +505,10 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_color_write_enable */
       .colorWriteEnable = false,
+
+      /* VK_EXT_4444_formats */
+      .formatA4R4G4B4 = true,
+      .formatA4B4G4R4 = true,
 
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
       .extendedDynamicState = true,

@@ -86,6 +86,8 @@
 /* clang-format off */
 static const struct pvr_format pvr_format_table[] = {
    FORMAT(A4R4G4B4_UNORM,      A4R4G4B4,     VTR_),
+   FORMAT(B4G4R4A4_UNORM,      A4R4G4B4,     _T__),
+   FORMAT(R4G4B4A4_UNORM,      A4R4G4B4,     _T__),
    FORMAT(B5G6R5_UNORM,        R5G6B5,       VTR_),
    FORMAT(B5G5R5A1_UNORM,      A1R5G5B5,     VTR_),
    FORMAT(R8_UNORM,            U8,           VTRI),
