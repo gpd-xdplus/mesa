@@ -3344,12 +3344,13 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
                                      : PCO_VOTE_OP_ANY);
       break;
 
-   default:
-      printf("Unsupported intrinsic: \"");
-      nir_print_instr(&intr->instr, stdout);
-      printf("\"\n");
+   default: {
+      char *str = nir_instr_as_str(&intr->instr, NULL);
+      mesa_loge("pco: unsupported intrinsic: \"%s\"", str);
+      ralloc_free(str);
       UNREACHABLE("");
       break;
+   }
    }
 
    if (!pco_ref_is_scalar(dest))
@@ -4555,11 +4556,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       instr = pco_mov(&tctx->b, dest, src[0]);
       break;
 
-   default:
-      printf("Unsupported alu instruction: \"");
-      nir_print_instr(&alu->instr, stdout);
-      printf("\"\n");
+   default: {
+      char *str = nir_instr_as_str(&alu->instr, NULL);
+      mesa_loge("pco: unsupported alu instruction: \"%s\"", str);
+      ralloc_free(str);
       UNREACHABLE("");
+   }
    }
 
    if (!pco_ref_is_scalar(dest))
