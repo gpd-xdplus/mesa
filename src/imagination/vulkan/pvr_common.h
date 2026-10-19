@@ -115,6 +115,8 @@ enum pvr_pipeline_type {
    PVR_PIPELINE_TYPE_INVALID = 0, /* explicitly treat 0 as undefined */
    PVR_PIPELINE_TYPE_GRAPHICS,
    PVR_PIPELINE_TYPE_COMPUTE,
+   /* VK_EXT_graphics_pipeline_library: state and stages, nothing compiled. */
+   PVR_PIPELINE_TYPE_GRAPHICS_LIBRARY,
 };
 
 enum pvr_pipeline_stage_bits {

@@ -183,6 +183,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_executable_properties = true,
+      .KHR_pipeline_library = true,
       .KHR_present_id = PVR_USE_WSI_PLATFORM,
       .KHR_present_id2 = PVR_USE_WSI_PLATFORM,
       .KHR_present_wait = PVR_USE_WSI_PLATFORM,
@@ -242,6 +243,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_external_memory_dma_buf = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
+      .EXT_graphics_pipeline_library = true,
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_drm_format_modifier = true,
@@ -485,6 +487,9 @@ static void pvr_physical_device_get_supported_features(
       .leastRepresentableValueForceUnormRepresentation = false,
       .floatRepresentation = false,
       .depthBiasExact = false,
+
+      /* VK_EXT_graphics_pipeline_library: linking compiles in full. */
+      .graphicsPipelineLibrary = true,
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
@@ -1016,6 +1021,10 @@ static bool pvr_physical_device_get_properties(
 
       /* VK_EXT_map_memory_placed */
       .minPlacedMemoryMapAlignment = pdevice->ws->page_size,
+
+      /* VK_EXT_graphics_pipeline_library */
+      .graphicsPipelineLibraryFastLinking = false,
+      .graphicsPipelineLibraryIndependentInterpolationDecoration = false,
 
       /* VK_EXT_multi_draw */
       .maxMultiDrawCount = 2048,
