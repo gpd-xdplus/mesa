@@ -252,6 +252,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
       .EXT_multi_draw = true,
+      .EXT_mutable_descriptor_type = true,
       /* The TPU on GX6250 ignores cemedge_dontfilter: cubes are always seamless. */
       .EXT_non_seamless_cube_map = false,
       .EXT_physical_device_drm = true,
@@ -287,6 +288,7 @@ static void pvr_physical_device_get_supported_extensions(
                                                      &instance->drirc.options),
 #endif
       .IMG_filter_linear_2d = true,
+      .VALVE_mutable_descriptor_type = true,
    };
 }
 
@@ -479,6 +481,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
+
+      /* VK_EXT_mutable_descriptor_type */
+      .mutableDescriptorType = true,
 
       /* Vulkan 1.2 / VK_KHR_uniform_buffer_standard_layout */
       .uniformBufferStandardLayout = true,

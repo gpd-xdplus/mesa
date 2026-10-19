@@ -52,12 +52,13 @@ static void
 write_buffer(const struct pvr_descriptor_set *set,
              const VkDescriptorBufferInfo *buffer_info,
              const struct pvr_descriptor_set_layout_binding *binding,
+             VkDescriptorType type,
              uint32_t elem)
 {
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
-      if (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+      if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
          /* Uniform loads read zeros from the zero page without a null test;
           * it covers the uniform buffer range limit. The size stays 0.
           */
@@ -375,6 +376,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             write_buffer(set,
                          &write->pBufferInfo[j],
                          binding,
+                      write->descriptorType,
                          write->dstArrayElement + j);
          }
          break;
@@ -485,7 +487,10 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       if (!src_binding->stage_flags)
          continue;
 
-      assert(src_binding->stride == dst_binding->stride);
+      /* A mutable binding is as wide as its widest type; what is copied is
+       * the narrower of the two.
+       */
+      const unsigned copy_size = MIN2(src_binding->stride, dst_binding->stride);
 
       if (vk_descriptor_type_is_dynamic(src_binding->type)) {
          const unsigned src_desc_offset =
@@ -500,7 +505,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
          continue;
       }
 
-      if (src_binding->stride > 0) {
+      if (copy_size > 0) {
          for (uint32_t j = 0; j < copy->descriptorCount; j++) {
             const unsigned src_desc_offset =
                src_binding->offset +
@@ -512,7 +517,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                dst_binding->offset +
                ((copy->dstArrayElement + j) * dst_binding->stride);
 
-            desc_put(dst_set, dst_desc_offset, src_desc, src_binding->stride);
+            desc_put(dst_set, dst_desc_offset, src_desc, copy_size);
          }
       }
    }
@@ -548,7 +553,11 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_buffer(set, info, layout_binding, entry->array_element + j);
+            write_buffer(set,
+                         info,
+                         layout_binding,
+                         entry->type,
+                         entry->array_element + j);
          }
          break;
 
