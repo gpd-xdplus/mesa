@@ -11801,6 +11801,10 @@ static void pvr_cmd_draw(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VkResult result;
 
+   /* The VDM draws one instance for a count of zero. */
+   if (!vertexCount || !instanceCount)
+      return;
+
    if (pvr_cmd_uses_tess(cmd_buffer)) {
       pvr_cmd_draw_sw_vs(cmd_buffer,
                         &(struct pvr_tess_draw){
@@ -11865,6 +11869,9 @@ static void pvr_cmd_draw_indexed(struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_buffer *null_ib =
       &cmd_buffer->device->null_state.null_index_buffer;
    VkResult result;
+
+   if (!indexCount || !instanceCount)
+      return;
 
    /* Every index of a null buffer is zero: draw it in pieces that fit. */
    if (state->index_buffer_binding.buffer == null_ib) {
