@@ -662,6 +662,32 @@ pvr_compute_pipeline_init(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+/* Only a hit in the application's own cache counts as one. */
+static void pvr_pipeline_creation_feedback(const void *pnext,
+                                           const struct vk_pipeline_cache *cache,
+                                           bool cache_hit,
+                                           int64_t start)
+{
+   VkPipelineCreationFeedbackCreateInfo *info =
+      vk_find_struct((void *)pnext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
+   if (!info)
+      return;
+
+   const VkPipelineCreationFeedbackFlags flags =
+      VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
+      (cache && cache_hit
+          ? VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT
+          : 0);
+
+   info->pPipelineCreationFeedback->flags = flags;
+   info->pPipelineCreationFeedback->duration = os_time_get_nano() - start;
+
+   for (uint32_t i = 0; i < info->pipelineStageCreationFeedbackCount; i++) {
+      info->pPipelineStageCreationFeedbacks[i].flags = flags;
+      info->pPipelineStageCreationFeedbacks[i].duration = 0;
+   }
+}
+
 static VkResult
 pvr_compute_pipeline_create(struct pvr_device *device,
                             struct vk_pipeline_cache *cache,
@@ -680,7 +706,7 @@ pvr_compute_pipeline_create(struct pvr_device *device,
    if (!compute_pipeline)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   const int64_t start = PVR_IS_DEBUG_SET(PCACHE) ? os_time_get_nano() : 0;
+   const int64_t start = os_time_get_nano();
 
    /* Compiles and uploads shaders and PDS programs. */
    result = pvr_compute_pipeline_init(device,
@@ -701,6 +727,11 @@ pvr_compute_pipeline_create(struct pvr_device *device,
       vk_free2(&device->vk.alloc, allocator, compute_pipeline);
       return result;
    }
+
+   pvr_pipeline_creation_feedback(pCreateInfo->pNext,
+                                  cache,
+                                  compute_pipeline->base.cache_hit,
+                                  start);
 
    *pipeline_out = pvr_pipeline_to_handle(&compute_pipeline->base);
 
@@ -5918,6 +5949,7 @@ pvr_graphics_library_create(struct pvr_device *device,
    struct vk_multiview_state mv_state;
    struct vk_render_pass_state rp_state;
    VkPipelineLayout layout = info->layout;
+   const int64_t start = os_time_get_nano();
    VkResult result;
 
    struct pvr_graphics_library *lib =
@@ -6001,6 +6033,8 @@ pvr_graphics_library_create(struct pvr_device *device,
             lib->rendering = pvr_copy_rendering_info(lib->mem_ctx, ri);
       }
    }
+
+   pvr_pipeline_creation_feedback(info->pNext, NULL, false, start);
 
    *pipeline_out = pvr_pipeline_to_handle(&lib->base);
    return VK_SUCCESS;
@@ -6213,7 +6247,7 @@ pvr_graphics_pipeline_create(struct pvr_device *device,
    if (!gfx_pipeline)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   const int64_t start = PVR_IS_DEBUG_SET(PCACHE) ? os_time_get_nano() : 0;
+   const int64_t start = os_time_get_nano();
 
    /* Compiles and uploads shaders and PDS programs too. */
    result = pvr_graphics_pipeline_init(device,
@@ -6234,6 +6268,11 @@ pvr_graphics_pipeline_create(struct pvr_device *device,
       vk_free2(&device->vk.alloc, allocator, gfx_pipeline);
       return result;
    }
+
+   pvr_pipeline_creation_feedback(pCreateInfo->pNext,
+                                  cache,
+                                  gfx_pipeline->base.cache_hit,
+                                  start);
 
    *pipeline_out = pvr_pipeline_to_handle(&gfx_pipeline->base);
 
