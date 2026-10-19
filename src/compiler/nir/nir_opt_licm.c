@@ -31,7 +31,10 @@ is_instr_loop_invariant(nir_instr *instr, licm_state *state)
    switch (instr->type) {
    case nir_instr_type_load_const:
    case nir_instr_type_undef:
-      return true;
+      /* A filter also decides on speculative hoisting of constants. */
+      return !state->filter ||
+             state->filter(instr, state->loop,
+                           state->current_block_dominates_exit);
 
    case nir_instr_type_intrinsic:
       if (!nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr)))
