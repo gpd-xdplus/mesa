@@ -224,6 +224,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_blend_operation_advanced = true,
       .EXT_border_color_swizzle = true,
       .EXT_image_robustness = true,
+      .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_robustness = true,
       /* Its dynamic state makes every fragment shader read the tile, so no
        * object is opaque to hidden surface removal.
@@ -569,6 +570,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = false,
+
+      /* Vulkan 1.3 / VK_EXT_pipeline_creation_cache_control */
+      .pipelineCreationCacheControl = true,
 
       /* Vulkan 1.3 / VK_EXT_private_data */
       .privateData = true,
