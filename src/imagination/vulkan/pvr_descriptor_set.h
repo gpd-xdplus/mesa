@@ -79,6 +79,7 @@ struct pvr_descriptor_set {
    struct pvr_descriptor_pool *pool;
 
    unsigned size; /** Descriptor set size. */
+   unsigned dev_size; /** Size in device memory: less with a variable count. */
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
    void *mapping; /** Descriptor set CPU mapping. */
    /* Host copy of mapping: GPU memory is slow to read back from the CPU. */

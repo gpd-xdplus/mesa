@@ -355,9 +355,15 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
       }
    }
 
+   /* A shader reads a variable-count binding's whole declared range: keep
+    * that inside the pool's memory (no binding exceeds 128 descriptors).
+    */
+   const uint64_t tail =
+      128 * sizeof(struct pvr_combined_image_sampler_descriptor);
+
    /* Sets never written in full still read as zero, as null descriptors. */
    result = pvr_bo_suballoc(&device->suballoc_general,
-                            bo_size,
+                            bo_size + tail,
                             cache_line_size,
                             true,
                             &pool->pvr_bo);
@@ -410,8 +416,8 @@ static void pvr_free_descriptor_set(struct pvr_device *device,
 {
    list_del(&set->link);
    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
-   if (set->size > 0)
-      pvr_pool_free(pool, &set->dev_addr, set->size);
+   if (set->dev_size > 0)
+      pvr_pool_free(pool, &set->dev_addr, set->dev_size);
    vk_object_free(&device->vk, &pool->alloc, set);
 }
 
@@ -466,6 +472,7 @@ static VkResult
 pvr_descriptor_set_create(struct pvr_device *device,
                           struct pvr_descriptor_pool *pool,
                           struct pvr_descriptor_set_layout *layout,
+                          const uint32_t *variable_count,
                           struct pvr_descriptor_set **const descriptor_set_out)
 {
    struct pvr_descriptor_set *set;
@@ -487,9 +494,28 @@ pvr_descriptor_set_create(struct pvr_device *device,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    set->size = layout->size;
+   set->dev_size = layout->size;
    set->host = &set->dynamic_buffers[layout->dynamic_buffer_count];
-   if (set->size > 0) {
-      result = pvr_pool_alloc(pool, set->size, &set->dev_addr, &set->mapping);
+
+   /* Only the last binding can be variable; the pool's tail padding covers
+    * the shader reading the whole declared range.
+    */
+   if (variable_count && layout->binding_count) {
+      const struct pvr_descriptor_set_layout_binding *last =
+         &layout->bindings[layout->binding_count - 1];
+
+      if ((last->flags &
+           VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) &&
+          last->dynamic_buffer_idx == ~0 &&
+          *variable_count < last->descriptor_count) {
+         set->dev_size -=
+            (last->descriptor_count - *variable_count) * last->stride;
+      }
+   }
+
+   if (set->dev_size > 0) {
+      result =
+         pvr_pool_alloc(pool, set->dev_size, &set->dev_addr, &set->mapping);
       if (result != VK_SUCCESS)
          goto err_free_descriptor_set;
    }
@@ -524,17 +550,23 @@ pvr_AllocateDescriptorSets(VkDevice _device,
    VkResult result;
    uint32_t i;
 
-   vk_foreach_struct_const (sType, ext, pAllocateInfo->pNext) {
-      vk_debug_ignored_stype(sType);
-   }
+   const VkDescriptorSetVariableDescriptorCountAllocateInfo *variable_info =
+      vk_find_struct_const(
+         pAllocateInfo->pNext,
+         DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO);
 
    for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
       VK_FROM_HANDLE(pvr_descriptor_set_layout,
                      layout,
                      pAllocateInfo->pSetLayouts[i]);
       struct pvr_descriptor_set *set;
+      const uint32_t *variable_count =
+         variable_info && i < variable_info->descriptorSetCount
+            ? &variable_info->pDescriptorCounts[i]
+            : NULL;
 
-      result = pvr_descriptor_set_create(device, pool, layout, &set);
+      result =
+         pvr_descriptor_set_create(device, pool, layout, variable_count, &set);
       if (result != VK_SUCCESS)
          goto err_free_descriptor_sets;
 
