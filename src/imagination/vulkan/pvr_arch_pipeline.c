@@ -2323,7 +2323,9 @@ pvr_preprocess_shader_data(pco_data *data,
       data->fs.uses.multisampled = false;
       data->fs.uses.alpha_to_one = false;
       if (state->ms) {
-         data->fs.uses.alpha_to_one = state->ms->alpha_to_one_enable;
+         data->fs.uses.alpha_to_one =
+            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ||
+            state->ms->alpha_to_one_enable;
          data->fs.uses.multisampled =
             BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
             state->ms->rasterization_samples > VK_SAMPLE_COUNT_1_BIT;
