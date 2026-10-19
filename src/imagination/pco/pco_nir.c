@@ -70,6 +70,14 @@ static const nir_shader_compiler_options nir_options = {
 
    .lower_int64_options = ~0U,
    .lower_pack_64_2x32 = true,
+   .lower_pack_64_4x16 = true,
+   .lower_pack_32_2x16 = true,
+   .lower_pack_32_2x16_split = true,
+   .lower_unpack_32_2x16_split = true,
+   .lower_extract_byte = true,
+   .lower_extract_word = true,
+   .lower_insert_byte = true,
+   .lower_insert_word = true,
    .lower_pack_64_2x32_split = true,
    .lower_unpack_64_2x32_split = true,
 
@@ -1139,7 +1147,8 @@ static void lower_mem_access(nir_shader *nir)
             &(nir_lower_mem_access_bit_sizes_options){
                .modes = nir_var_mem_global | nir_var_mem_constant |
                         nir_var_mem_shared | nir_var_function_temp |
-                        nir_var_shader_temp,
+                        nir_var_shader_temp | nir_var_mem_ubo |
+                        nir_var_mem_ssbo | nir_var_mem_push_const,
                .callback = mem_access_size_align_cb,
                .may_lower_unaligned_stores_to_atomics = true,
             });
@@ -1241,6 +1250,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       NIR_PASS(progress, nir, nir_opt_phi_precision);
       NIR_PASS(progress, nir, nir_lower_alu);
       NIR_PASS(progress, nir, pco_nir_lower_alu);
+      NIR_PASS(progress, nir, pco_nir_lower_small_conversions);
       NIR_PASS(progress, nir, nir_lower_pack);
 
       if (algebraic) {
