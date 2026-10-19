@@ -12351,6 +12351,113 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
                            0U);
 }
 
+/* The count is read on the GPU: a pre-render dispatch copies the records with
+ * the ones past the count zeroed, then max_draws records draw as usual.
+ */
+static void pvr_cmd_draw_indirect_count(struct pvr_cmd_buffer *cmd_buffer,
+                                        VkBuffer _buffer,
+                                        VkDeviceSize offset,
+                                        VkBuffer _count_buffer,
+                                        VkDeviceSize count_offset,
+                                        uint32_t max_draws,
+                                        uint32_t stride,
+                                        bool indexed)
+{
+   VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(pvr_buffer, count_buffer, _count_buffer);
+   const uint32_t dwords = indexed ? 5 : 4;
+   struct pvr_suballoc_bo *records;
+
+   if (!max_draws)
+      return;
+
+   if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                     cmd_buffer->device->heaps.general_heap,
+                                     (uint64_t)max_draws * dwords * 4,
+                                     &records) != VK_SUCCESS) {
+      return;
+   }
+
+   const struct cs_draw_count_args args = {
+      .dst = records->dev_addr.addr,
+      .src = buffer->dev_addr.addr + offset,
+      .src_stride_B = stride,
+      .count = count_buffer->dev_addr.addr + count_offset,
+      .max_draws = max_draws,
+      .dwords = dwords,
+   };
+
+   pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                   CS_DRAW_COUNT,
+                                   &args,
+                                   sizeof(args));
+
+   struct pvr_buffer copy = {
+      .vk.size = (uint64_t)max_draws * dwords * 4,
+      .dev_addr = records->dev_addr,
+   };
+   VkBuffer copy_handle = pvr_buffer_to_handle(&copy);
+   VkCommandBuffer cmd_handle = pvr_cmd_buffer_to_handle(cmd_buffer);
+
+   if (indexed) {
+      PVR_PER_ARCH(CmdDrawIndexedIndirect)(cmd_handle,
+                                           copy_handle,
+                                           0,
+                                           max_draws,
+                                           dwords * 4);
+   } else {
+      PVR_PER_ARCH(CmdDrawIndirect)(cmd_handle,
+                                    copy_handle,
+                                    0,
+                                    max_draws,
+                                    dwords * 4);
+   }
+}
+
+void PVR_PER_ARCH(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer,
+                                        VkBuffer buffer,
+                                        VkDeviceSize offset,
+                                        VkBuffer countBuffer,
+                                        VkDeviceSize countBufferOffset,
+                                        uint32_t maxDrawCount,
+                                        uint32_t stride)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   pvr_cmd_draw_indirect_count(cmd_buffer,
+                               buffer,
+                               offset,
+                               countBuffer,
+                               countBufferOffset,
+                               maxDrawCount,
+                               stride,
+                               false);
+}
+
+void PVR_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer,
+                                               VkBuffer buffer,
+                                               VkDeviceSize offset,
+                                               VkBuffer countBuffer,
+                                               VkDeviceSize countBufferOffset,
+                                               uint32_t maxDrawCount,
+                                               uint32_t stride)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   pvr_cmd_draw_indirect_count(cmd_buffer,
+                               buffer,
+                               offset,
+                               countBuffer,
+                               countBufferOffset,
+                               maxDrawCount,
+                               stride,
+                               true);
+}
+
 /******************************************************************************
    Transform feedback
  ******************************************************************************/

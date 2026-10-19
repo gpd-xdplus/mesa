@@ -149,3 +149,25 @@ cs_count_tess_prims(global uint32_t *counter,
 {
    *counter += draw[0] / verts_per_prim;
 }
+
+/* Copies the indirect records of a count draw, zeroing every record from the
+ * count on, so the draw can run as a plain indirect draw of max_draws.
+ */
+KERNEL(1)
+cs_draw_count(global uint32_t *dst,
+              constant uint32_t *src,
+              uint32_t src_stride_B,
+              constant uint32_t *count,
+              uint32_t max_draws,
+              uint32_t dwords)
+{
+   uint32_t n = min(*count, max_draws);
+
+   for (uint32_t d = 0; d < max_draws; ++d) {
+      constant uint32_t *rec =
+         (constant uint32_t *)((uintptr_t)src + d * src_stride_B);
+
+      for (uint32_t w = 0; w < dwords; ++w)
+         dst[d * dwords + w] = d < n ? rec[w] : 0;
+   }
+}
