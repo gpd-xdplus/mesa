@@ -543,13 +543,15 @@ static void pvr_pipeline_init(struct pvr_device *device,
 
    assert(!pipeline->layout);
    pipeline->layout = vk_pipeline_layout_from_handle(layout);
-   vk_pipeline_layout_ref(pipeline->layout);
+   if (pipeline->layout)
+      vk_pipeline_layout_ref(pipeline->layout);
 }
 
 static void pvr_pipeline_finish(struct pvr_device *device,
                                 struct pvr_pipeline *pipeline)
 {
-   vk_pipeline_layout_unref(&device->vk, pipeline->layout);
+   if (pipeline->layout)
+      vk_pipeline_layout_unref(&device->vk, pipeline->layout);
    vk_object_base_finish(&pipeline->base);
 }
 
@@ -5800,6 +5802,91 @@ static void pvr_graphics_library_destroy(struct pvr_device *device,
    vk_free2(&device->vk.alloc, allocator, lib);
 }
 
+static void pvr_layout_union_add(const struct vk_pipeline_layout *layout,
+                                 VkDescriptorSetLayout *sets,
+                                 uint32_t *set_count,
+                                 VkPushConstantRange *ranges,
+                                 uint32_t *range_count)
+{
+   if (!layout)
+      return;
+
+   for (uint32_t s = 0; s < layout->set_count; s++) {
+      if (!sets[s] && layout->set_layouts[s]) {
+         sets[s] = vk_descriptor_set_layout_to_handle(layout->set_layouts[s]);
+         *set_count = MAX2(*set_count, s + 1);
+      }
+   }
+
+   for (uint32_t r = 0; r < layout->push_range_count; r++) {
+      uint32_t i;
+      for (i = 0; i < *range_count; i++) {
+         if (!memcmp(&ranges[i], &layout->push_ranges[r], sizeof(ranges[i])))
+            break;
+      }
+      if (i == *range_count && i < MESA_VK_MAX_PUSH_CONSTANT_RANGES - 1)
+         ranges[(*range_count)++] = layout->push_ranges[r];
+   }
+}
+
+/* Independent-set libraries each carry only the sets their stages use; the
+ * pipeline gets the union. *owned is set when a new layout was made.
+ */
+static VkResult
+pvr_library_layout(struct pvr_device *device,
+                   VkPipelineLayout base,
+                   const VkPipelineLibraryCreateInfoKHR *lib_info,
+                   VkPipelineLayout *layout_out,
+                   bool *owned)
+{
+   VkDescriptorSetLayout sets[MESA_VK_MAX_DESCRIPTOR_SETS] = { 0 };
+   VkPushConstantRange ranges[MESA_VK_MAX_PUSH_CONSTANT_RANGES];
+   struct vk_pipeline_layout *only = vk_pipeline_layout_from_handle(base);
+   uint32_t set_count = 0, range_count = 0;
+   bool distinct = false;
+
+   *owned = false;
+
+   for (uint32_t l = 0; lib_info && l < lib_info->libraryCount; l++) {
+      VK_FROM_HANDLE(pvr_pipeline, src, lib_info->pLibraries[l]);
+      if (!src->layout || src->layout == only)
+         continue;
+      if (only)
+         distinct = true;
+      else
+         only = src->layout;
+   }
+
+   if (!distinct) {
+      *layout_out = vk_pipeline_layout_to_handle(only);
+      return VK_SUCCESS;
+   }
+
+   pvr_layout_union_add(vk_pipeline_layout_from_handle(base),
+                        sets, &set_count, ranges, &range_count);
+   for (uint32_t l = 0; l < lib_info->libraryCount; l++) {
+      VK_FROM_HANDLE(pvr_pipeline, src, lib_info->pLibraries[l]);
+      pvr_layout_union_add(src->layout, sets, &set_count, ranges, &range_count);
+   }
+
+   const VkPipelineLayoutCreateInfo create_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT,
+      .setLayoutCount = set_count,
+      .pSetLayouts = sets,
+      .pushConstantRangeCount = range_count,
+      .pPushConstantRanges = ranges,
+   };
+   struct vk_pipeline_layout *layout =
+      vk_pipeline_layout_zalloc(&device->vk, sizeof(*layout), &create_info);
+   if (!layout)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   *layout_out = vk_pipeline_layout_to_handle(layout);
+   *owned = true;
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_graphics_library_create(struct pvr_device *device,
                             const VkGraphicsPipelineCreateInfo *info,
@@ -5827,10 +5914,12 @@ pvr_graphics_library_create(struct pvr_device *device,
    if (!lib)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   for (uint32_t l = 0; lib_info && l < lib_info->libraryCount; l++) {
-      VK_FROM_HANDLE(pvr_pipeline, src, lib_info->pLibraries[l]);
-      if (layout == VK_NULL_HANDLE && src->layout)
-         layout = vk_pipeline_layout_to_handle(src->layout);
+   bool layout_owned;
+   result = pvr_library_layout(device, info->layout, lib_info, &layout,
+                               &layout_owned);
+   if (result != VK_SUCCESS) {
+      vk_free2(&device->vk.alloc, allocator, lib);
+      return result;
    }
 
    pvr_pipeline_init(device,
@@ -5838,6 +5927,8 @@ pvr_graphics_library_create(struct pvr_device *device,
                      layout,
                      vk_graphics_pipeline_create_flags(info),
                      &lib->base);
+   if (layout_owned)
+      vk_pipeline_layout_unref(&device->vk, lib->base.layout);
    lib->mem_ctx = ralloc_context(NULL);
 
    for (uint32_t l = 0; lib_info && l < lib_info->libraryCount; l++) {
@@ -5943,9 +6034,6 @@ pvr_link_create_info(const VkGraphicsPipelineCreateInfo *info,
          linked->pNext = rendering;
          rendering_added = true;
       }
-
-      if (linked->layout == VK_NULL_HANDLE && lib->base.layout)
-         linked->layout = vk_pipeline_layout_to_handle(lib->base.layout);
    }
 
    for (uint32_t i = 0; i < info->stageCount; i++)
@@ -5992,11 +6080,20 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
 
    pvr_create_renderpass_state(pCreateInfo, &mv_state, &rp_state);
 
+   VkPipelineLayout layout;
+   bool layout_owned;
+   result = pvr_library_layout(device, pCreateInfo->layout, lib_info, &layout,
+                               &layout_owned);
+   if (result != VK_SUCCESS)
+      return result;
+
    pvr_pipeline_init(device,
                      PVR_PIPELINE_TYPE_GRAPHICS,
-                     pCreateInfo->layout,
+                     layout,
                      vk_graphics_pipeline_create_flags(pCreateInfo),
                      &gfx_pipeline->base);
+   if (layout_owned)
+      vk_pipeline_layout_unref(&device->vk, gfx_pipeline->base.layout);
 
    result = vk_graphics_pipeline_state_fill(&device->vk,
                                             &state,
