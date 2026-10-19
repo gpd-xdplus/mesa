@@ -1870,19 +1870,76 @@ static void pco_nir_promote_ubos(nir_shader *nir, pco_common_data *common)
    }
 }
 
+/* robustBufferAccess2: a load past the descriptor's range reads zero. */
+static bool lower_robust2_load(nir_builder *b,
+                               nir_intrinsic_instr *intr,
+                               void *data)
+{
+   const pco_common_data *common = data;
+   bool ubo;
+
+   if (intr->intrinsic == nir_intrinsic_load_ubo && common->robust_ubo2)
+      ubo = true;
+   else if (intr->intrinsic == nir_intrinsic_load_ssbo && common->robust_ssbo2)
+      ubo = false;
+   else
+      return false;
+
+   if (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)
+      return false;
+
+   nir_def *index = intr->src[0].ssa;
+   if (ubo) {
+      nir_scalar scalar = nir_scalar_resolved(index, 0);
+      nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
+      nir_intrinsic_instr *vk_res_idx =
+         nir_src_as_intrinsic(load_vk_desc->src[0]);
+
+      if (is_inline_ubo(nir_intrinsic_desc_set(vk_res_idx),
+                        nir_intrinsic_binding(vk_res_idx),
+                        common)) {
+         return false;
+      }
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *size = ubo ? nir_get_ubo_size(b, 32, index)
+                       : nir_get_ssbo_size(b, 32, index);
+   const unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
+   nir_def *last = nir_iadd_imm(b, intr->src[1].ssa, bytes - 1);
+   nir_def *zero =
+      nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+
+   nir_push_if(b, nir_ult(b, last, size));
+   nir_instr *load = nir_instr_clone(b->shader, &intr->instr);
+   nir_intrinsic_instr *clone = nir_instr_as_intrinsic(load);
+   nir_intrinsic_set_access(clone, nir_intrinsic_access(clone) | ACCESS_IN_BOUNDS);
+   nir_builder_instr_insert(b, load);
+   nir_pop_if(b, NULL);
+
+   nir_def_rewrite_uses(&intr->def,
+                        nir_if_phi(b, &nir_instr_as_intrinsic(load)->def, zero));
+   nir_instr_remove(&intr->instr);
+
+   return true;
+}
+
 static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    const pco_common_data *common = data;
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_ssbo:
+      return common->robust_buffer_access && !common->robust_ssbo2;
+
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
       return common->robust_buffer_access;
 
    case nir_intrinsic_load_ubo: {
-      if (!common->robust_buffer_access)
+      if (!common->robust_buffer_access || common->robust_ubo2)
          return false;
 
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
@@ -2086,6 +2143,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL);
 
    lower_mem_access(nir);
+
+   if (data->common.robust_ubo2 || data->common.robust_ssbo2) {
+      NIR_PASS(_,
+               nir,
+               nir_shader_intrinsics_pass,
+               lower_robust2_load,
+               nir_metadata_none,
+               &data->common);
+   }
 
    if (data->common.robust_buffer_access || data->common.robust_image_access) {
       NIR_PASS(_,

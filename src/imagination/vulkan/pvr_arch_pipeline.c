@@ -2473,6 +2473,12 @@ static void pvr_early_init_shader_data(pco_data *data,
    data->common.robust_buffer_access =
       rs.storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
       rs.uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+   data->common.robust_ubo2 =
+      rs.uniform_buffers ==
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+   data->common.robust_ssbo2 =
+      rs.storage_buffers ==
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
    data->common.robust_image_access =
       rs.images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
    data->common.robust_vertex_input =
