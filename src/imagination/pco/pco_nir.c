@@ -564,7 +564,7 @@ static bool pco_nir_lower_printf(nir_shader *nir)
 }
 
 static nir_mem_access_size_align
-mem_access_size_align_cb(UNUSED nir_intrinsic_op intrin,
+mem_access_size_align_cb(nir_intrinsic_op intrin,
                          uint8_t bytes,
                          UNUSED uint8_t bit_size,
                          UNUSED uint32_t align_mul,
@@ -573,8 +573,15 @@ mem_access_size_align_cb(UNUSED nir_intrinsic_op intrin,
                          UNUSED enum gl_access_qualifier access,
                          UNUSED const void *cb_data)
 {
+   /* A store may not cover bytes past its own; a sub-dword tail is left to
+    * the masked atomic path.
+    */
+   const bool store = nir_intrinsic_infos[intrin].num_srcs > 0 &&
+                      !nir_intrinsic_infos[intrin].has_dest;
+   const unsigned dwords = store ? MAX2(bytes / 4, 1) : DIV_ROUND_UP(bytes, 4);
+
    return (nir_mem_access_size_align){
-      .num_components = MIN2(DIV_ROUND_UP(bytes, 4), 4),
+      .num_components = MIN2(dwords, 4),
       .bit_size = 32,
       .align = 4,
       .shift = nir_mem_access_shift_method_scalar,
