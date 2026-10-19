@@ -1880,6 +1880,58 @@ static void pco_nir_promote_ubos(nir_shader *nir, pco_common_data *common)
    }
 }
 
+/* Varyings and attributes are 32-bit slots: 16-bit I/O converts at the
+ * boundary.
+ */
+static bool widen_16bit_io(nir_builder *b,
+                           nir_intrinsic_instr *intr,
+                           UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output: {
+      nir_def *value = intr->src[0].ssa;
+      if (value->bit_size != 16)
+         return false;
+
+      const nir_alu_type base =
+         nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *wide = base == nir_type_float ? nir_f2f32(b, value)
+                      : base == nir_type_int ? nir_i2i32(b, value)
+                                             : nir_u2u32(b, value);
+      nir_src_rewrite(&intr->src[0], wide);
+      nir_intrinsic_set_src_type(intr, base | 32);
+      return true;
+   }
+
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_per_vertex_input:
+   case nir_intrinsic_load_output: {
+      if (intr->def.bit_size != 16)
+         return false;
+
+      const nir_alu_type base =
+         nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+
+      intr->def.bit_size = 32;
+      nir_intrinsic_set_dest_type(intr, base | 32);
+
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *narrow = base == nir_type_float ? nir_f2f16(b, &intr->def)
+                        : base == nir_type_int ? nir_i2i16(b, &intr->def)
+                                               : nir_u2u16(b, &intr->def);
+      nir_def_rewrite_uses_after(&intr->def, narrow);
+      return true;
+   }
+
+   default:
+      return false;
+   }
+}
+
 /* robustBufferAccess2: a load past the descriptor's range reads zero. */
 static bool lower_robust2_load(nir_builder *b,
                                nir_intrinsic_instr *intr,
@@ -2215,6 +2267,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             glsl_type_size,
             nir_lower_io_lower_64bit_to_32 |
                nir_lower_io_use_interpolated_input_intrinsics);
+
+   NIR_PASS(_,
+            nir,
+            nir_shader_intrinsics_pass,
+            widen_16bit_io,
+            nir_metadata_control_flow,
+            NULL);
 
    nir_variable_mode vec_modes = nir->info.stage == MESA_SHADER_FRAGMENT
                                     ? nir_var_shader_out
