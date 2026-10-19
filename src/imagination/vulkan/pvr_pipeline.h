@@ -131,6 +131,29 @@ struct pvr_pipeline {
    uint32_t cache_key_prefix;
 };
 
+struct pvr_graphics_library {
+   struct pvr_pipeline base;
+
+   VkGraphicsPipelineLibraryFlagsEXT lib_flags;
+   struct vk_graphics_pipeline_state state;
+   void *state_mem;
+
+   /* Copies of what linking reads from a create info. */
+   void *mem_ctx;
+   uint32_t stage_count;
+   VkPipelineShaderStageCreateInfo stages[MESA_SHADER_STAGES];
+   VkRenderPass render_pass;
+   uint32_t subpass;
+   VkPipelineRenderingCreateInfo *rendering;
+};
+
+static inline struct pvr_graphics_library *
+to_pvr_graphics_library(struct pvr_pipeline *pipeline)
+{
+   assert(pipeline->type == PVR_PIPELINE_TYPE_GRAPHICS_LIBRARY);
+   return container_of(pipeline, struct pvr_graphics_library, base);
+}
+
 struct pvr_compute_pipeline {
    struct pvr_pipeline base;
 

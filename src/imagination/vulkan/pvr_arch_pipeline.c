@@ -79,6 +79,7 @@
 #include "vk_object.h"
 #include "vk_pipeline_cache.h"
 #include "vk_pipeline_layout.h"
+#include "vk_shader_module.h"
 #include "vk_render_pass.h"
 #include "vk_util.h"
 #include "vulkan/runtime/vk_pipeline.h"
@@ -5661,6 +5662,283 @@ pvr_create_renderpass_state(const VkGraphicsPipelineCreateInfo *const info,
    };
 }
 
+/******************************************************************************
+   Graphics pipeline libraries
+ ******************************************************************************/
+
+/* A library compiles nothing: it keeps its state and copies of its stages,
+ * and the pipeline linking it compiles everything as one.
+ */
+static void pvr_copy_shader_stage(void *mem_ctx,
+                                  VkPipelineShaderStageCreateInfo *dst,
+                                  const VkPipelineShaderStageCreateInfo *src)
+{
+   const void *code = NULL;
+   size_t code_size = 0;
+
+   if (src->module != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(vk_shader_module, module, src->module);
+      code = module->data;
+      code_size = module->size;
+   } else {
+      const VkShaderModuleCreateInfo *module_info =
+         vk_find_struct_const(src->pNext, SHADER_MODULE_CREATE_INFO);
+      if (module_info) {
+         code = module_info->pCode;
+         code_size = module_info->codeSize;
+      }
+   }
+
+   *dst = *src;
+   dst->module = VK_NULL_HANDLE;
+   dst->pNext = NULL;
+   dst->pName = ralloc_strdup(mem_ctx, src->pName);
+
+   VkShaderModuleCreateInfo *module_copy =
+      rzalloc(mem_ctx, VkShaderModuleCreateInfo);
+   module_copy->sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+   module_copy->codeSize = code_size;
+   module_copy->pCode = ralloc_memdup(mem_ctx, code, code_size);
+   dst->pNext = module_copy;
+
+   const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *subgroup =
+      vk_find_struct_const(
+         src->pNext,
+         PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO);
+   if (subgroup) {
+      VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *copy =
+         ralloc_memdup(mem_ctx, subgroup, sizeof(*subgroup));
+      copy->pNext = dst->pNext;
+      dst->pNext = copy;
+   }
+
+   const VkPipelineRobustnessCreateInfoEXT *robustness =
+      vk_find_struct_const(src->pNext, PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
+   if (robustness) {
+      VkPipelineRobustnessCreateInfoEXT *copy =
+         ralloc_memdup(mem_ctx, robustness, sizeof(*robustness));
+      copy->pNext = dst->pNext;
+      dst->pNext = copy;
+   }
+
+   if (src->pSpecializationInfo) {
+      const VkSpecializationInfo *spec = src->pSpecializationInfo;
+      VkSpecializationInfo *copy = rzalloc(mem_ctx, VkSpecializationInfo);
+
+      copy->mapEntryCount = spec->mapEntryCount;
+      copy->pMapEntries =
+         ralloc_memdup(mem_ctx,
+                       spec->pMapEntries,
+                       spec->mapEntryCount * sizeof(*spec->pMapEntries));
+      copy->dataSize = spec->dataSize;
+      copy->pData = ralloc_memdup(mem_ctx, spec->pData, spec->dataSize);
+      dst->pSpecializationInfo = copy;
+   }
+}
+
+static VkPipelineRenderingCreateInfo *
+pvr_copy_rendering_info(void *mem_ctx, const VkPipelineRenderingCreateInfo *ri)
+{
+   VkPipelineRenderingCreateInfo *copy = ralloc_memdup(mem_ctx, ri, sizeof(*ri));
+
+   copy->pNext = NULL;
+   copy->pColorAttachmentFormats =
+      ralloc_memdup(mem_ctx,
+                    ri->pColorAttachmentFormats,
+                    ri->colorAttachmentCount * sizeof(VkFormat));
+   return copy;
+}
+
+static void pvr_graphics_library_take(struct pvr_graphics_library *lib,
+                                      struct vk_graphics_pipeline_state *state,
+                                      const struct pvr_graphics_library *src)
+{
+   vk_graphics_pipeline_state_merge(state, &src->state);
+   lib->lib_flags |= src->lib_flags;
+
+   for (uint32_t s = 0; s < src->stage_count; s++) {
+      pvr_copy_shader_stage(lib->mem_ctx,
+                            &lib->stages[lib->stage_count++],
+                            &src->stages[s]);
+   }
+
+   if (src->render_pass) {
+      lib->render_pass = src->render_pass;
+      lib->subpass = src->subpass;
+   }
+
+   if (src->rendering && !lib->rendering)
+      lib->rendering = pvr_copy_rendering_info(lib->mem_ctx, src->rendering);
+}
+
+static void pvr_graphics_library_destroy(struct pvr_device *device,
+                                         const VkAllocationCallbacks *allocator,
+                                         struct pvr_graphics_library *lib)
+{
+   vk_free2(&device->vk.alloc, allocator, lib->state_mem);
+   ralloc_free(lib->mem_ctx);
+   pvr_pipeline_finish(device, &lib->base);
+   vk_free2(&device->vk.alloc, allocator, lib);
+}
+
+static VkResult
+pvr_graphics_library_create(struct pvr_device *device,
+                            const VkGraphicsPipelineCreateInfo *info,
+                            const VkAllocationCallbacks *allocator,
+                            VkPipeline *pipeline_out)
+{
+   const VkPipelineLibraryCreateInfoKHR *lib_info =
+      vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
+   const VkGraphicsPipelineLibraryCreateInfoEXT *gpl_info =
+      vk_find_struct_const(info->pNext,
+                           GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT);
+   struct vk_graphics_pipeline_all_state all_state;
+   struct vk_graphics_pipeline_state state = { 0 };
+   struct vk_multiview_state mv_state;
+   struct vk_render_pass_state rp_state;
+   VkPipelineLayout layout = info->layout;
+   VkResult result;
+
+   struct pvr_graphics_library *lib =
+      vk_zalloc2(&device->vk.alloc,
+                 allocator,
+                 sizeof(*lib),
+                 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!lib)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   for (uint32_t l = 0; lib_info && l < lib_info->libraryCount; l++) {
+      VK_FROM_HANDLE(pvr_pipeline, src, lib_info->pLibraries[l]);
+      if (layout == VK_NULL_HANDLE && src->layout)
+         layout = vk_pipeline_layout_to_handle(src->layout);
+   }
+
+   pvr_pipeline_init(device,
+                     PVR_PIPELINE_TYPE_GRAPHICS_LIBRARY,
+                     layout,
+                     vk_graphics_pipeline_create_flags(info),
+                     &lib->base);
+   lib->mem_ctx = ralloc_context(NULL);
+
+   for (uint32_t l = 0; lib_info && l < lib_info->libraryCount; l++) {
+      VK_FROM_HANDLE(pvr_pipeline, src, lib_info->pLibraries[l]);
+      pvr_graphics_library_take(lib, &state, to_pvr_graphics_library(src));
+   }
+
+   if (gpl_info)
+      lib->lib_flags |= gpl_info->flags;
+
+   pvr_create_renderpass_state(info, &mv_state, &rp_state);
+
+   result = vk_graphics_pipeline_state_fill(&device->vk,
+                                            &state,
+                                            info,
+                                            &mv_state,
+                                            &rp_state,
+                                            0,
+                                            &all_state,
+                                            NULL,
+                                            0,
+                                            NULL);
+   if (result != VK_SUCCESS)
+      goto err_destroy;
+
+   result = vk_graphics_pipeline_state_copy(&device->vk,
+                                            &lib->state,
+                                            &state,
+                                            allocator,
+                                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
+                                            &lib->state_mem);
+   if (result != VK_SUCCESS)
+      goto err_destroy;
+
+   for (uint32_t i = 0; i < info->stageCount; i++) {
+      if (!(state.shader_stages & info->pStages[i].stage))
+         continue;
+
+      pvr_copy_shader_stage(lib->mem_ctx,
+                            &lib->stages[lib->stage_count++],
+                            &info->pStages[i]);
+   }
+
+   if (gpl_info &&
+       (gpl_info->flags &
+        (VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT |
+         VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT))) {
+      if (info->renderPass) {
+         lib->render_pass = info->renderPass;
+         lib->subpass = info->subpass;
+      } else {
+         const VkPipelineRenderingCreateInfo *ri =
+            vk_find_struct_const(info->pNext, PIPELINE_RENDERING_CREATE_INFO);
+         if (ri && !lib->rendering)
+            lib->rendering = pvr_copy_rendering_info(lib->mem_ctx, ri);
+      }
+   }
+
+   *pipeline_out = pvr_pipeline_to_handle(&lib->base);
+   return VK_SUCCESS;
+
+err_destroy:
+   pvr_graphics_library_destroy(device, allocator, lib);
+   return result;
+}
+
+/* The create info a linked pipeline compiles from: the libraries' stages,
+ * render pass or rendering info, and layout, with their state merged.
+ */
+static const VkGraphicsPipelineCreateInfo *
+pvr_link_create_info(const VkGraphicsPipelineCreateInfo *info,
+                     const VkPipelineLibraryCreateInfoKHR *lib_info,
+                     struct vk_graphics_pipeline_state *state,
+                     VkGraphicsPipelineCreateInfo *linked,
+                     VkPipelineShaderStageCreateInfo *stages,
+                     VkPipelineRenderingCreateInfo *rendering)
+{
+   const bool has_rendering =
+      vk_find_struct_const(info->pNext, PIPELINE_RENDERING_CREATE_INFO);
+   bool rendering_added = false;
+   uint32_t count = 0;
+
+   *linked = *info;
+
+   for (uint32_t l = 0; l < lib_info->libraryCount; l++) {
+      VK_FROM_HANDLE(pvr_pipeline, pipeline, lib_info->pLibraries[l]);
+      const struct pvr_graphics_library *lib =
+         to_pvr_graphics_library(pipeline);
+
+      vk_graphics_pipeline_state_merge(state, &lib->state);
+
+      for (uint32_t s = 0; s < lib->stage_count; s++)
+         stages[count++] = lib->stages[s];
+
+      if (!linked->renderPass && lib->render_pass) {
+         linked->renderPass = lib->render_pass;
+         linked->subpass = lib->subpass;
+      }
+
+      if (!has_rendering && !rendering_added && lib->rendering) {
+         *rendering = *lib->rendering;
+         rendering->pNext = linked->pNext;
+         linked->pNext = rendering;
+         rendering_added = true;
+      }
+
+      if (linked->layout == VK_NULL_HANDLE && lib->base.layout)
+         linked->layout = vk_pipeline_layout_to_handle(lib->base.layout);
+   }
+
+   for (uint32_t i = 0; i < info->stageCount; i++)
+      stages[count++] = info->pStages[i];
+
+   linked->stageCount = count;
+   linked->pStages = stages;
+
+   return linked;
+}
+
+
 static VkResult
 pvr_graphics_pipeline_init(struct pvr_device *device,
                            struct vk_pipeline_cache *cache,
@@ -5674,10 +5952,24 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
    struct vk_graphics_pipeline_state state = { 0 };
    struct vk_multiview_state mv_state;
    struct vk_render_pass_state rp_state;
+   VkGraphicsPipelineCreateInfo linked;
+   VkPipelineShaderStageCreateInfo linked_stages[MESA_SHADER_STAGES * 2];
+   VkPipelineRenderingCreateInfo linked_rendering;
    VkResult result;
 
    gfx_pipeline->base.pipeline_flags =
       vk_graphics_pipeline_create_flags(pCreateInfo);
+
+   const VkPipelineLibraryCreateInfoKHR *lib_info =
+      vk_find_struct_const(pCreateInfo->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
+   if (lib_info && lib_info->libraryCount) {
+      pCreateInfo = pvr_link_create_info(pCreateInfo,
+                                         lib_info,
+                                         &state,
+                                         &linked,
+                                         linked_stages,
+                                         &linked_rendering);
+   }
 
    pvr_create_renderpass_state(pCreateInfo, &mv_state, &rp_state);
 
@@ -5764,6 +6056,7 @@ err_pipeline_finish:
    return result;
 }
 
+
 /* If allocator == NULL, the internal one will be used. */
 static VkResult
 pvr_graphics_pipeline_create(struct pvr_device *device,
@@ -5823,12 +6116,19 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
    VkResult result = VK_SUCCESS;
 
    for (uint32_t i = 0; i < createInfoCount; i++) {
+      const VkPipelineCreateFlags2KHR flags =
+         vk_graphics_pipeline_create_flags(&pCreateInfos[i]);
       const VkResult local_result =
-         pvr_graphics_pipeline_create(device,
-                                      cache,
-                                      &pCreateInfos[i],
-                                      pAllocator,
-                                      &pPipelines[i]);
+         (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)
+            ? pvr_graphics_library_create(device,
+                                          &pCreateInfos[i],
+                                          pAllocator,
+                                          &pPipelines[i])
+            : pvr_graphics_pipeline_create(device,
+                                           cache,
+                                           &pCreateInfos[i],
+                                           pAllocator,
+                                           &pPipelines[i]);
       if (local_result != VK_SUCCESS) {
          result = local_result;
          pPipelines[i] = VK_NULL_HANDLE;
@@ -5869,6 +6169,12 @@ void PVR_PER_ARCH(DestroyPipeline)(VkDevice _device,
       break;
    }
 
+   case PVR_PIPELINE_TYPE_GRAPHICS_LIBRARY:
+      pvr_graphics_library_destroy(device,
+                                   pAllocator,
+                                   to_pvr_graphics_library(pipeline));
+      break;
+
    default:
       UNREACHABLE("Unknown pipeline type.");
    }
@@ -5894,6 +6200,9 @@ static uint32_t pvr_get_executable_count(struct pvr_pipeline *pipeline)
       exe_count = 1;
       break;
    }
+
+   case PVR_PIPELINE_TYPE_GRAPHICS_LIBRARY:
+      break;
 
    default:
       UNREACHABLE("Unknown pipeline type.");
@@ -5939,6 +6248,9 @@ VkResult PVR_PER_ARCH(GetPipelineExecutableStatisticsKHR)(
          vk_add_pvr_stats(out, compute_pipeline->cs_stats);
       break;
    }
+
+   case PVR_PIPELINE_TYPE_GRAPHICS_LIBRARY:
+      break;
 
    default:
       UNREACHABLE("Unknown pipeline type.");
@@ -6008,6 +6320,9 @@ VkResult PVR_PER_ARCH(GetPipelineExecutablePropertiesKHR)(
       }
       break;
    }
+   case PVR_PIPELINE_TYPE_GRAPHICS_LIBRARY:
+      break;
+
    default:
       UNREACHABLE("Unknown pipeline type.");
    }
@@ -6095,6 +6410,9 @@ VkResult PVR_PER_ARCH(GetPipelineExecutableInternalRepresentationsKHR)(
 
       break;
    }
+
+   case PVR_PIPELINE_TYPE_GRAPHICS_LIBRARY:
+      break;
 
    default:
       UNREACHABLE("Unknown pipeline type.");
