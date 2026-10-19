@@ -225,6 +225,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_border_color_swizzle = true,
       .EXT_image_robustness = true,
       .EXT_pipeline_creation_cache_control = true,
+      .EXT_pipeline_creation_feedback = true,
       .EXT_pipeline_robustness = true,
       /* Its dynamic state makes every fragment shader read the tile, so no
        * object is opaque to hidden surface removal.
@@ -1025,6 +1026,7 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4U,
       .maxDescriptorSetInlineUniformBlocks = 4U,
       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4U,
+      .maxInlineUniformTotalSize = 4U * 256U,
 
       /* VK_EXT_map_memory_placed */
       .minPlacedMemoryMapAlignment = pdevice->ws->page_size,
