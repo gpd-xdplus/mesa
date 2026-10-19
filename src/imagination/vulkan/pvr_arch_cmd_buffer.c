@@ -6034,6 +6034,19 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
          break;
       }
 
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_DRAW_INDEX: {
+         const struct pvr_const_map_entry_draw_index *const draw_index =
+            (struct pvr_const_map_entry_draw_index *)entries;
+
+         PVR_WRITE(dword_buffer,
+                   state->draw_state.draw_id,
+                   draw_index->const_offset,
+                   pds_info->data_size_in_dwords);
+
+         entries += sizeof(*draw_index);
+         break;
+      }
+
       case PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_VERTEX: {
          const struct pvr_const_map_entry_base_instance *const base_instance =
             (struct pvr_const_map_entry_base_instance *)entries;
@@ -7433,6 +7446,12 @@ pvr_update_draw_state(struct pvr_cmd_buffer_state *const state,
               state->gfx_pipeline->vs_data.common.sys_vals[SYSTEM_VALUE_BASE_VERTEX]
                  .count) {
       /* gl_BaseVertex is a constant in the same data section. */
+      state->dirty.draw_base_instance = true;
+   } else if (state->draw_state.draw_id != draw_state->draw_id &&
+              state->gfx_pipeline &&
+              state->gfx_pipeline->vs_data.common.sys_vals[SYSTEM_VALUE_DRAW_ID]
+                 .count) {
+      /* So is gl_DrawID of a direct draw. */
       state->dirty.draw_base_instance = true;
    }
 
@@ -11738,24 +11757,23 @@ static void pvr_cmd_count_draw_prims(struct pvr_cmd_buffer *cmd_buffer,
                                    sizeof(args));
 }
 
-void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
-                           uint32_t vertexCount,
-                           uint32_t instanceCount,
-                           uint32_t firstVertex,
-                           uint32_t firstInstance)
+static void pvr_cmd_draw(struct pvr_cmd_buffer *cmd_buffer,
+                         uint32_t vertexCount,
+                         uint32_t instanceCount,
+                         uint32_t firstVertex,
+                         uint32_t firstInstance,
+                         uint32_t draw_id)
 {
    const struct pvr_cmd_buffer_draw_state draw_state = {
       .base_vertex = firstVertex,
       .base_instance = firstInstance,
+      .draw_id = draw_id,
    };
 
-   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VkResult result;
-
-   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (pvr_cmd_uses_tess(cmd_buffer)) {
       pvr_cmd_draw_sw_vs(cmd_buffer,
@@ -11764,6 +11782,7 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
                            .instance_count = instanceCount,
                            .first = firstVertex,
                            .first_instance = firstInstance,
+                           .draw_id = draw_id,
                         });
       return;
    }
@@ -11799,26 +11818,25 @@ end_cmd_draw:
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
-void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
-                                  uint32_t indexCount,
-                                  uint32_t instanceCount,
-                                  uint32_t firstIndex,
-                                  int32_t vertexOffset,
-                                  uint32_t firstInstance)
+static void pvr_cmd_draw_indexed(struct pvr_cmd_buffer *cmd_buffer,
+                                 uint32_t indexCount,
+                                 uint32_t instanceCount,
+                                 uint32_t firstIndex,
+                                 int32_t vertexOffset,
+                                 uint32_t firstInstance,
+                                 uint32_t draw_id)
 {
    const struct pvr_cmd_buffer_draw_state draw_state = {
       .base_vertex = vertexOffset,
       .base_instance = firstInstance,
+      .draw_id = draw_id,
       .draw_indexed = true,
    };
 
-   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VkResult result;
-
-   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (pvr_cmd_uses_tess(cmd_buffer)) {
       pvr_cmd_draw_sw_vs(cmd_buffer,
@@ -11829,6 +11847,7 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
                            .first = firstIndex,
                            .vertex_offset = vertexOffset,
                            .first_instance = firstInstance,
+                           .draw_id = draw_id,
                         });
       return;
    }
@@ -11864,6 +11883,91 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
 
 end_cmd_draw_indexed:
    PVR_TRACE_END_DRAW(cmd_buffer);
+}
+
+void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
+                           uint32_t vertexCount,
+                           uint32_t instanceCount,
+                           uint32_t firstVertex,
+                           uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   pvr_cmd_draw(cmd_buffer,
+                vertexCount,
+                instanceCount,
+                firstVertex,
+                firstInstance,
+                0);
+}
+
+void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
+                                  uint32_t indexCount,
+                                  uint32_t instanceCount,
+                                  uint32_t firstIndex,
+                                  int32_t vertexOffset,
+                                  uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   pvr_cmd_draw_indexed(cmd_buffer,
+                        indexCount,
+                        instanceCount,
+                        firstIndex,
+                        vertexOffset,
+                        firstInstance,
+                        0);
+}
+
+void PVR_PER_ARCH(CmdDrawMultiEXT)(VkCommandBuffer commandBuffer,
+                                   uint32_t drawCount,
+                                   const VkMultiDrawInfoEXT *pVertexInfo,
+                                   uint32_t instanceCount,
+                                   uint32_t firstInstance,
+                                   uint32_t stride)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   unsigned i = 0;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   vk_foreach_multi_draw (draw, i, pVertexInfo, drawCount, stride) {
+      pvr_cmd_draw(cmd_buffer,
+                   draw->vertexCount,
+                   instanceCount,
+                   draw->firstVertex,
+                   firstInstance,
+                   i);
+   }
+}
+
+void PVR_PER_ARCH(CmdDrawMultiIndexedEXT)(
+   VkCommandBuffer commandBuffer,
+   uint32_t drawCount,
+   const VkMultiDrawIndexedInfoEXT *pIndexInfo,
+   uint32_t instanceCount,
+   uint32_t firstInstance,
+   uint32_t stride,
+   const int32_t *pVertexOffset)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   unsigned i = 0;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   vk_foreach_multi_draw_indexed (draw, i, pIndexInfo, drawCount, stride) {
+      pvr_cmd_draw_indexed(cmd_buffer,
+                           draw->indexCount,
+                           instanceCount,
+                           draw->firstIndex,
+                           pVertexOffset ? *pVertexOffset : draw->vertexOffset,
+                           firstInstance,
+                           i);
+   }
 }
 
 void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
