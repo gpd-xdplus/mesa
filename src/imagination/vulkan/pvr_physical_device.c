@@ -366,7 +366,7 @@ static void pvr_physical_device_get_supported_features(
       .storageBuffer16BitAccess = true,
       .uniformAndStorageBuffer16BitAccess = true,
       .storagePushConstant16 = true,
-      .storageInputOutput16 = false,
+      .storageInputOutput16 = true,
       .variablePointers = false,
       .protectedMemory = false,
       .samplerYcbcrConversion = true,
