@@ -419,12 +419,12 @@ static unsigned rt_sop_lanes(const nir_lower_blend_options *opts,
       *has_alpha = true;
       lanes = 4;
       break;
-   /* F16 on chip; only blends gain over pck. */
+   /* F16 on chip; only blends gain over pck. sRGB targets stay on the F32
+    * blend: some blend states lose the j half of each dword.
+    */
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
       *unorm = false;
       FALLTHROUGH;
-   case PIPE_FORMAT_R8G8B8A8_SRGB:
-   case PIPE_FORMAT_B8G8R8A8_SRGB:
    case PIPE_FORMAT_R10G10B10A2_UNORM:
       if (PCO_DEBUG(NO_SOP_F16) || !rt_reads_dst(r, 4))
          return 0;
