@@ -4168,6 +4168,19 @@ static void pvr_gscache_put(struct pvr_device *device,
  * (the hardware vertex shader), pre_gs, and the compute shaders that write
  * indices and counts; templates hold its output variables.
  */
+static bool pvr_lower_rasterization_stream(nir_builder *b,
+                                           nir_intrinsic_instr *intr,
+                                           void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_rasterization_stream)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_imm_intN_t(b, (uintptr_t)data, intr->def.bit_size));
+   return true;
+}
+
 static void pvr_gs_finish(struct pvr_graphics_pipeline *gfx_pipeline,
                           pco_ctx *pco_ctx,
                           nir_shader *gs,
@@ -4211,9 +4224,6 @@ static void pvr_gs_finish(struct pvr_graphics_pipeline *gfx_pipeline,
 
 lowered:
 
-   /* Only stream 0 exists: geometryStreams is off. */
-   assert(!info.multistream);
-
    gfx_pipeline->gs.shape = info.shape;
    gfx_pipeline->gs.rast_prim = info.mode;
    gfx_pipeline->gs.max_indices = info.max_indices;
@@ -4229,6 +4239,15 @@ lowered:
             gs_copy,
             nir_lower_idiv,
             &(nir_lower_idiv_options){ .allow_fp16 = false });
+
+   /* Vertices of the other streams are culled; the stream is static. */
+   const unsigned rast_stream = state->rs ? state->rs->rasterization_stream : 0;
+   NIR_PASS(_,
+            gs_copy,
+            nir_shader_intrinsics_pass,
+            pvr_lower_rasterization_stream,
+            nir_metadata_control_flow,
+            (void *)(uintptr_t)rast_stream);
    NIR_PASS(_,
             gs_copy,
             pvr_nir_lower_tess_sysvals,
@@ -6037,6 +6056,12 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
          UNREACHABLE("Unsupported stage.");
       }
    }
+
+   /* Only a geometry shader writes other streams: without one, a
+    * rasterization stream other than 0 rasterizes nothing.
+    */
+   if (state.rs && state.rs->rasterization_stream != 0 && !gfx_pipeline->gs.api)
+      dynamic_state->rs.rasterizer_discard_enable = true;
 
    /* Compiles and uploads shaders and PDS programs. */
    result = pvr_graphics_pipeline_compile(device,
