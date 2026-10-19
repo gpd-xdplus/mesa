@@ -230,6 +230,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_color_write_enable = false,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
+      .EXT_depth_bias_control = true,
       .EXT_depth_clamp_zero_one = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_memory_report = true,
@@ -478,6 +479,12 @@ static void pvr_physical_device_get_supported_features(
       /* VK_EXT_pipeline_robustness */
       .pipelineRobustness = true,
       .nullDescriptor = true,
+
+      /* VK_EXT_depth_bias_control: the format's own representation only. */
+      .depthBiasControl = true,
+      .leastRepresentableValueForceUnormRepresentation = false,
+      .floatRepresentation = false,
+      .depthBiasExact = false,
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
