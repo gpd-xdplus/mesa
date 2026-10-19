@@ -1986,7 +1986,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          pvr_render_targets_dataset_init(cmd_buffer->device,
                                          rstate,
                                          hw_render,
-                                         cmd_buffer->device->queue_count == 1);
+                                         cmd_buffer->device->gfx_queue_count == 1);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd_buffer->vk, result);
          return result;

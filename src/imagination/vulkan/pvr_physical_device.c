@@ -1546,13 +1546,25 @@ err_out:
    return result;
 }
 
-const static VkQueueFamilyProperties pvr_queue_family_properties = {
-   .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT |
-                 VK_QUEUE_TRANSFER_BIT,
-   .queueCount = PVR_MAX_QUEUES,
-   .timestampValidBits = 0,
-   .minImageTransferGranularity = { 1, 1, 1 },
-};
+/* Family 1 is compute and transfer only, for applications that look for a
+ * queue without graphics.
+ */
+const static VkQueueFamilyProperties
+   pvr_queue_family_properties[PVR_QUEUE_FAMILY_COUNT] = {
+      {
+         .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT |
+                       VK_QUEUE_TRANSFER_BIT,
+         .queueCount = PVR_MAX_QUEUES,
+         .timestampValidBits = 0,
+         .minImageTransferGranularity = { 1, 1, 1 },
+      },
+      {
+         .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queueCount = 1,
+         .timestampValidBits = 0,
+         .minImageTransferGranularity = { 1, 1, 1 },
+      },
+   };
 
 void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    VkPhysicalDevice physicalDevice,
@@ -1564,30 +1576,32 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
                           pQueueFamilyProperties,
                           pQueueFamilyPropertyCount);
 
-   vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
-      p->queueFamilyProperties = pvr_queue_family_properties;
+   for (uint32_t f = 0; f < PVR_QUEUE_FAMILY_COUNT; f++) {
+      vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
+         p->queueFamilyProperties = pvr_queue_family_properties[f];
 
-      vk_foreach_struct (sType, ext, p->pNext) {
-         switch (sType) {
-         case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES: {
-            VkQueueFamilyGlobalPriorityProperties
-               *pvr_queue_global_family_properties =
-                  (VkQueueFamilyGlobalPriorityProperties *)ext;
-            uint32_t priority_index = 0;
+         vk_foreach_struct (sType, ext, p->pNext) {
+            switch (sType) {
+            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES: {
+               VkQueueFamilyGlobalPriorityProperties
+                  *pvr_queue_global_family_properties =
+                     (VkQueueFamilyGlobalPriorityProperties *)ext;
+               uint32_t priority_index = 0;
 
-            pvr_queue_global_family_properties->priorities[priority_index++] =
-               VK_QUEUE_GLOBAL_PRIORITY_LOW;
-            pvr_queue_global_family_properties->priorities[priority_index++] =
-               VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
-            /* Granted when the kernel allows it, medium otherwise. */
-            pvr_queue_global_family_properties->priorities[priority_index++] =
-               VK_QUEUE_GLOBAL_PRIORITY_HIGH;
-            pvr_queue_global_family_properties->priorityCount = priority_index;
-            break;
-         }
-         default:
-            vk_debug_ignored_stype(sType);
-            break;
+               pvr_queue_global_family_properties->priorities[priority_index++] =
+                  VK_QUEUE_GLOBAL_PRIORITY_LOW;
+               pvr_queue_global_family_properties->priorities[priority_index++] =
+                  VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+               /* Granted when the kernel allows it, medium otherwise. */
+               pvr_queue_global_family_properties->priorities[priority_index++] =
+                  VK_QUEUE_GLOBAL_PRIORITY_HIGH;
+               pvr_queue_global_family_properties->priorityCount = priority_index;
+               break;
+            }
+            default:
+               vk_debug_ignored_stype(sType);
+               break;
+            }
          }
       }
    }

@@ -76,6 +76,8 @@ struct pvr_device {
 
    struct pvr_queue *queues;
    uint32_t queue_count;
+   /* Queues of the graphics family: render datasets are shared within one. */
+   uint32_t gfx_queue_count;
 
    /* Running count of the number of job submissions across all queue. */
    uint32_t global_cmd_buffer_submit_count;
