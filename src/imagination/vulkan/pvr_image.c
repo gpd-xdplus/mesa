@@ -678,9 +678,11 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                  image->vma->dev_addr.addr,
                                  image->vma->size,
                                  VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+      pvr_set_bind_status(pBindInfos[i].pNext, VK_SUCCESS);
       continue;
 
 err_unbind:
+      pvr_set_bind_status(pBindInfos[i].pNext, result);
       while (i--) {
          VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
 

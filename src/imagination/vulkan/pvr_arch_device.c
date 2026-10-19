@@ -451,9 +451,10 @@ static VkResult pvr_init_null_pages(struct pvr_device *device)
    /* TODO: make this read-only if we have a debug build so that we fault and
     * catch any writes.
     */
+   const uint64_t zero_size = ALIGN_POT(MAX2(size, 1024 * 1024), page_size);
    result = pvr_bo_alloc(device,
                          device->heaps.general_heap,
-                         size,
+                         zero_size,
                          4,
                          0,
                          &device->null_state.zero_bo);
@@ -496,6 +497,12 @@ static VkResult pvr_init_null_pages(struct pvr_device *device)
 
    device->null_state.null_image.meta[PCO_IMAGE_META_BUFFER_ELEMS] =
       PCO_IMAGE_META_NULL;
+
+   device->null_state.null_index_buffer = (struct pvr_buffer){
+      .vk.size = zero_size,
+      .alignment = 4,
+      .dev_addr = device->null_state.zero_bo->vma->dev_addr,
+   };
 
    return VK_SUCCESS;
 
