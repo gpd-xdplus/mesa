@@ -108,6 +108,9 @@ static uint32_t setup_pck_info(VkFormat vk_format)
    if (util_format_is_unorm(format))
       pck_info |= PVR_PCK_INFO_UNORM_BIT;
 
+   if (!util_format_has_alpha(format))
+      pck_info |= PVR_PCK_INFO_NO_ALPHA_BIT;
+
    return pck_info;
 }
 
