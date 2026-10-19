@@ -72,3 +72,53 @@ bool pco_nir_lower_alu(nir_shader *shader)
                               nir_metadata_control_flow,
                               NULL);
 }
+
+/* Conversions between 8/16-bit integers or booleans and F16, and from floats
+ * to 8/16-bit integers, have no USC form: route them through 32 bits.
+ */
+static bool
+lower_small_conversion(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   if (!info->is_conversion)
+      return false;
+
+   const unsigned src_bits = alu->src[0].src.ssa->bit_size;
+   const unsigned dst_bits = alu->def.bit_size;
+   const nir_alu_type st = nir_alu_type_get_base_type(info->input_types[0]);
+   const nir_alu_type dt = nir_alu_type_get_base_type(info->output_type);
+
+   if (src_bits == 64 || dst_bits == 64)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *res;
+
+   if (dt == nir_type_float && dst_bits == 16 && st != nir_type_float) {
+      nir_def *f = st == nir_type_bool  ? nir_b2f32(b, src)
+                   : st == nir_type_int ? nir_i2f32(b, src)
+                                        : nir_u2f32(b, src);
+      res = nir_f2f16(b, f);
+   } else if (st == nir_type_float && src_bits == 16 &&
+              (dt == nir_type_int || dt == nir_type_uint)) {
+      res = nir_build_alu1(b, alu->op, nir_f2f32(b, src));
+   } else if (st == nir_type_float && src_bits == 32 && dst_bits < 32 &&
+              (dt == nir_type_int || dt == nir_type_uint)) {
+      res = dt == nir_type_int ? nir_i2iN(b, nir_f2i32(b, src), dst_bits)
+                               : nir_u2uN(b, nir_f2u32(b, src), dst_bits);
+   } else {
+      return false;
+   }
+
+   nir_def_replace(&alu->def, res);
+   return true;
+}
+
+bool pco_nir_lower_small_conversions(nir_shader *shader)
+{
+   return nir_shader_alu_pass(shader,
+                              lower_small_conversion,
+                              nir_metadata_control_flow,
+                              NULL);
+}
