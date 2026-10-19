@@ -591,6 +591,35 @@ static unsigned lower_bit_size_cb(const nir_instr *instr, UNUSED void *data)
    if (instr->type == nir_instr_type_phi)
       return is_small_int(nir_instr_as_phi(instr)->def.bit_size) ? 32 : 0;
 
+   /* Subgroup operations work on 32-bit values. */
+   if (instr->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+      switch (intr->intrinsic) {
+      case nir_intrinsic_read_invocation:
+      case nir_intrinsic_read_first_invocation:
+      case nir_intrinsic_shuffle:
+      case nir_intrinsic_shuffle_xor:
+      case nir_intrinsic_shuffle_up:
+      case nir_intrinsic_shuffle_down:
+      case nir_intrinsic_quad_broadcast:
+      case nir_intrinsic_quad_swap_horizontal:
+      case nir_intrinsic_quad_swap_vertical:
+      case nir_intrinsic_quad_swap_diagonal:
+      case nir_intrinsic_reduce:
+      case nir_intrinsic_inclusive_scan:
+      case nir_intrinsic_exclusive_scan:
+         return is_small_int(intr->def.bit_size) ? 32 : 0;
+
+      case nir_intrinsic_vote_feq:
+      case nir_intrinsic_vote_ieq:
+         return is_small_int(intr->src[0].ssa->bit_size) ? 32 : 0;
+
+      default:
+         return 0;
+      }
+   }
+
    if (instr->type != nir_instr_type_alu)
       return 0;
 
