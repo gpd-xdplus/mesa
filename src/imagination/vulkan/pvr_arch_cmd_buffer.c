@@ -7653,8 +7653,16 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
             : NULL;
    }
 
-   const enum ROGUE_TA_OBJTYPE obj_type =
+   enum ROGUE_TA_OBJTYPE obj_type =
       pvr_ta_objtype(dynamic_state->ia.primitive_topology);
+
+   /* Non-solid fill: the ISP rasterises the triangle's edges or vertices. */
+   if (obj_type == ROGUE_TA_OBJTYPE_TRIANGLE) {
+      if (dynamic_state->rs.polygon_mode == VK_POLYGON_MODE_LINE)
+         obj_type = ROGUE_TA_OBJTYPE_LINE_FILLED_TRIANGLE;
+      else if (dynamic_state->rs.polygon_mode == VK_POLYGON_MODE_POINT)
+         obj_type = ROGUE_TA_OBJTYPE_POINT_FILLED_TRIANGLE;
+   }
 
    VkImageAspectFlags ds_aspects =
       (!rasterizer_discard && attachment)
@@ -7844,7 +7852,9 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
 
       ispctl.dbenable = !rasterizer_discard &&
                         dynamic_state->rs.depth_bias.enable &&
-                        obj_type == ROGUE_TA_OBJTYPE_TRIANGLE;
+                        (obj_type == ROGUE_TA_OBJTYPE_TRIANGLE ||
+                         obj_type == ROGUE_TA_OBJTYPE_LINE_FILLED_TRIANGLE ||
+                         obj_type == ROGUE_TA_OBJTYPE_POINT_FILLED_TRIANGLE);
       if (!rasterizer_discard && cmd_buffer->state.vis_test_enabled) {
          ispctl.vistest = true;
          ispctl.visreg = cmd_buffer->state.vis_reg;
@@ -8160,6 +8170,8 @@ pvr_setup_triangle_merging_flag(struct pvr_cmd_buffer *const cmd_buffer,
        * always.
        */
       if (ispa->objtype == ROGUE_TA_OBJTYPE_LINE ||
+          ispa->objtype == ROGUE_TA_OBJTYPE_LINE_FILLED_TRIANGLE ||
+          ispa->objtype == ROGUE_TA_OBJTYPE_POINT_FILLED_TRIANGLE ||
           ispa->passtype == ROGUE_TA_PASSTYPE_PUNCH_THROUGH ||
           (ispa->dwritedisable && ispa->dcmpmode == ROGUE_TA_CMPMODE_ALWAYS)) {
          size_info.pds_tri_merge_disable = true;
@@ -9022,6 +9034,8 @@ static inline bool pvr_ppp_dynamic_state_isp_faces_and_control_dirty(
           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) ||
           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE) ||
           BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_RS_LINE_WIDTH) ||
+          BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
+          BITSET_TEST(dynamic_dirty, MESA_VK_DYNAMIC_RS_POLYGON_MODE) ||
           BITSET_TEST(dynamic_dirty,
                       MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE) ||
           BITSET_TEST(dynamic_dirty,
