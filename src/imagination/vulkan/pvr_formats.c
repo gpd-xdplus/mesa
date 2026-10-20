@@ -384,6 +384,12 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    }
 
+   /* Host copies address uncompressed colour texels only. */
+   if ((flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) && !ycbcr_info &&
+       !vk_format_is_compressed(vk_format) &&
+       !vk_format_is_depth_or_stencil(vk_format))
+      flags |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+
    return flags;
 }
 
@@ -620,6 +626,8 @@ vk_image_usage_to_format_features(VkImageUsageFlagBits usage_flag)
    case VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT:
       return VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
              VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+   case VK_IMAGE_USAGE_HOST_TRANSFER_BIT:
+      return VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
    default:
       return 0;
    }
@@ -768,6 +776,9 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    }
 
+   if (usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT)
+      pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+
    switch (info->type) {
    case VK_IMAGE_TYPE_1D:
       pImageFormatProperties->maxExtent.height = 1;
@@ -891,6 +902,13 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
       case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID:
          /* Filled below, with the external properties. */
          break;
+      case VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY: {
+         /* Host transfer usage changes nothing in the layout. */
+         VkHostImageCopyDevicePerformanceQuery *query = ext;
+         query->optimalDeviceAccess = true;
+         query->identicalMemoryLayout = true;
+         break;
+      }
       default:
          vk_debug_ignored_stype(sType);
          break;
