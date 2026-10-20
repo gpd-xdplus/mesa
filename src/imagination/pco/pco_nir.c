@@ -591,6 +591,17 @@ static inline bool is_small_int(unsigned bit_size)
    return bit_size == 8 || bit_size == 16;
 }
 
+static unsigned lower_bit_size_cb(const nir_instr *instr, UNUSED void *data);
+
+/* Only the subgroup operations, ahead of their emulation. */
+static unsigned lower_subgroup_bit_size_cb(const nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return 0;
+
+   return lower_bit_size_cb(instr, data);
+}
+
 static unsigned lower_bit_size_cb(const nir_instr *instr, UNUSED void *data)
 {
    if (instr->type == nir_instr_type_phi)
@@ -1495,6 +1506,31 @@ static bool pco_nir_verify_shared_stores(nir_shader *nir)
                                      NULL);
 }
 
+static bool is_64bit_subgroup_op(const nir_intrinsic_instr *intr,
+                                 UNUSED const void *data)
+{
+   if (!nir_intrinsic_infos[intr->intrinsic].has_dest)
+      return false;
+
+   if (intr->def.bit_size == 64)
+      return true;
+
+   /* F16 reductions round at each step: build them from shuffles. */
+   if (intr->def.bit_size == 16 &&
+       (intr->intrinsic == nir_intrinsic_reduce ||
+        intr->intrinsic == nir_intrinsic_inclusive_scan ||
+        intr->intrinsic == nir_intrinsic_exclusive_scan) &&
+       nir_op_infos[nir_intrinsic_reduction_op(intr)].output_type == nir_type_float)
+      return true;
+
+   for (unsigned s = 0; s < nir_intrinsic_infos[intr->intrinsic].num_srcs; s++) {
+      if (intr->src[s].ssa->bit_size == 64)
+         return true;
+   }
+
+   return false;
+}
+
 /**
  * \brief Runs pre-processing passes on a NIR shader.
  *
@@ -1554,6 +1590,22 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_COMPUTE)
       NIR_PASS(_, nir, pco_nir_split_workgroup);
 
+   /* The subgroup emulation moves 32-bit words: 64-bit shuffles split, and
+    * 64-bit and F16 reductions and scans become shuffles first.
+    */
+   NIR_PASS(_, nir, nir_lower_subgroups, &(nir_lower_subgroups_options){
+         .filter = is_64bit_subgroup_op,
+         .subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK,
+         .ballot_bit_size = 32,
+         .ballot_components = 1,
+         .lower_to_scalar = true,
+         .lower_shuffle_to_32bit = true,
+         .lower_relative_shuffle = true,
+         .lower_rotate_to_shuffle = true,
+         .lower_rotate_clustered_to_shuffle = true,
+         .lower_reduce = true,
+      });
+
    NIR_PASS(_, nir, nir_lower_subgroups, &(nir_lower_subgroups_options){
          .subgroup_size = ROGUE_MAX_INSTANCES_PER_TASK,
          .ballot_bit_size = 32,
@@ -1574,6 +1626,8 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          .lower_boolean_shuffle = true,
       });
 
+   /* The emulation stores whole words: widen narrow values first. */
+   NIR_PASS(_, nir, nir_lower_bit_size, lower_subgroup_bit_size_cb, NULL);
    NIR_PASS(_, nir, pco_nir_lower_subgroups);
 
    NIR_PASS(_,
