@@ -393,10 +393,9 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    }
 
-   /* Host copies address uncompressed colour texels only. */
+   /* Host copies address uncompressed texels, and depth/stencil aspects. */
    if ((flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) && !ycbcr_info &&
-       !vk_format_is_compressed(vk_format) &&
-       !vk_format_is_depth_or_stencil(vk_format))
+       !vk_format_is_compressed(vk_format))
       flags |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
 
    return flags;
