@@ -158,6 +158,9 @@ struct pvr_image_view {
 
    /* Prepacked Sampler Words with YCbCr plane addresses */
    uint64_t sampler_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+
+   /* Opaque black borders take the alternate border table entry. */
+   bool border_alt;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
