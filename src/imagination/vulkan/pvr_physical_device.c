@@ -181,6 +181,8 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_maintenance5 = true,
       .KHR_maintenance6 = true,
       .KHR_maintenance7 = true,
+      .KHR_maintenance8 = true,
+      .KHR_maintenance9 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_executable_properties = true,
@@ -447,6 +449,12 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_KHR_maintenance7 */
       .maintenance7 = true,
+
+      /* VK_KHR_maintenance8 */
+      .maintenance8 = true,
+
+      /* VK_KHR_maintenance9 */
+      .maintenance9 = true,
 
       /* VK_KHR_shader_clock */
       .shaderSubgroupClock = true,
@@ -1239,6 +1247,11 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_UNIFORM_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_STORAGE_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = PVR_MAX_DYNAMIC_BUFFERS,
+
+      /* VK_KHR_maintenance9 */
+      .image2DViewOf3DSparse = false,
+      .defaultVertexAttributeValue =
+         VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR,
    };
 
    if (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) {
@@ -1690,6 +1703,12 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
                pvr_queue_global_family_properties->priorities[priority_index++] =
                   VK_QUEUE_GLOBAL_PRIORITY_HIGH;
                pvr_queue_global_family_properties->priorityCount = priority_index;
+               break;
+            }
+            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR: {
+               /* One queue family: no transfers to optimise. */
+               VkQueueFamilyOwnershipTransferPropertiesKHR *props = (void *)ext;
+               props->optimalImageTransferToQueueFamilies = 0;
                break;
             }
             default:
