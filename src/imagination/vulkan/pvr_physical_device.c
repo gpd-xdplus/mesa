@@ -820,7 +820,7 @@ static bool pvr_physical_device_get_properties(
       .maxSamplerAllocationCount = 4000U,
       .bufferImageGranularity = 1U,
       .sparseAddressSpaceSize = 0U, /* Requires sparseBinding */
-      .maxBoundDescriptorSets = 4U,
+      .maxBoundDescriptorSets = PVR_MAX_DESCRIPTOR_SETS,
       .maxPerStageDescriptorSamplers = 16,
       .maxPerStageDescriptorUniformBuffers = 14,
       .maxPerStageDescriptorStorageBuffers = 16,
