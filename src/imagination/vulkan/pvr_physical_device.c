@@ -813,30 +813,29 @@ static bool pvr_physical_device_get_properties(
       .maxImageDimensionCube = max_render_size,
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
       .maxTexelBufferElements = 64U * 1024U,
-      .maxUniformBufferRange = 16U * 1024U,
+      .maxUniformBufferRange = 64U * 1024U,
       .maxStorageBufferRange = 128U * 1024U * 1024U,
-      .maxPushConstantsSize = 128U,
+      .maxPushConstantsSize = PVR_MAX_PUSH_CONSTANTS_SIZE,
       .maxMemoryAllocationCount = 4096U,
       .maxSamplerAllocationCount = 4000U,
       .bufferImageGranularity = 1U,
       .sparseAddressSpaceSize = 0U, /* Requires sparseBinding */
       .maxBoundDescriptorSets = PVR_MAX_DESCRIPTOR_SETS,
       .maxPerStageDescriptorSamplers = 16,
-      .maxPerStageDescriptorUniformBuffers = 14,
+      .maxPerStageDescriptorUniformBuffers = 15,
       .maxPerStageDescriptorStorageBuffers = 16,
       .maxPerStageDescriptorSampledImages = 16,
       .maxPerStageDescriptorStorageImages = 8,
       .maxPerStageDescriptorInputAttachments = 4,
-      /* Spec minimum: the per-stage limits plus colour attachments. */
-      .maxPerStageResources = 66,
-      /* Per-set minimums count all six stages (tess and geometry exposed). */
+      .maxPerStageResources = 200,
+      /* Per-set limits cover all six stages (tess and geometry exposed). */
       .maxDescriptorSetSamplers = 6U * 16U,
-      .maxDescriptorSetUniformBuffers = 6U * 12U,
+      .maxDescriptorSetUniformBuffers = 6U * 15U,
       .maxDescriptorSetUniformBuffersDynamic = 8U,
-      .maxDescriptorSetStorageBuffers = 6U * 4U,
+      .maxDescriptorSetStorageBuffers = 6U * 16U,
       .maxDescriptorSetStorageBuffersDynamic = 4U,
       .maxDescriptorSetSampledImages = 6U * 16U,
-      .maxDescriptorSetStorageImages = 6U * 8U,
+      .maxDescriptorSetStorageImages = 144U,
       .maxDescriptorSetInputAttachments = 4U,
 
       /* Vertex Shader Limits */
