@@ -2485,11 +2485,30 @@ static bool pvr_pipeline_no_border_blend(const struct pvr_device *device,
    return false;
 }
 
+/* The colour attachment written at a location; slots past the attachment
+ * count keep their identity entries, so only real attachments match.
+ */
+static unsigned pvr_cal_attachment(const struct vk_graphics_pipeline_state *state,
+                                   unsigned loc)
+{
+   unsigned count = MESA_VK_MAX_COLOR_ATTACHMENTS;
+   if (state->rp &&
+       state->rp->color_attachment_count != MESA_VK_COLOR_ATTACHMENT_COUNT_UNKNOWN)
+      count = MIN2(state->rp->color_attachment_count, count);
+
+   for (unsigned j = 0; j < count; j++) {
+      if (state->cal->color_map[j] == loc)
+         return j;
+   }
+
+   return ~0u;
+}
+
 static bool pvr_remap_tile_image_location(nir_builder *b,
                                           nir_intrinsic_instr *intr,
                                           void *data)
 {
-   const struct vk_color_attachment_location_state *cal = data;
+   const struct vk_graphics_pipeline_state *state = data;
 
    if (intr->intrinsic != nir_intrinsic_load_tile_image)
       return false;
@@ -2498,15 +2517,13 @@ static bool pvr_remap_tile_image_location(nir_builder *b,
    if (sem.location < FRAG_RESULT_DATA0)
       return false;
 
-   for (unsigned j = 0; j < ARRAY_SIZE(cal->color_map); j++) {
-      if (cal->color_map[j] == sem.location - FRAG_RESULT_DATA0) {
-         sem.location = FRAG_RESULT_DATA0 + j;
-         nir_intrinsic_set_io_semantics(intr, sem);
-         return true;
-      }
-   }
+   unsigned att = pvr_cal_attachment(state, sem.location - FRAG_RESULT_DATA0);
+   if (att == ~0u)
+      return false;
 
-   return false;
+   sem.location = FRAG_RESULT_DATA0 + att;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   return true;
 }
 
 /* Dynamic rendering addresses colour outputs and on-chip input attachments
@@ -2527,18 +2544,14 @@ pvr_fs_remap_local_read(nir_shader *nir,
                nir_shader_intrinsics_pass,
                pvr_remap_tile_image_location,
                nir_metadata_all,
-               (void *)cal);
+               (void *)state);
 
       nir_foreach_shader_out_variable_safe (var, nir) {
          if (var->data.location < FRAG_RESULT_DATA0)
             continue;
 
-         unsigned loc = var->data.location - FRAG_RESULT_DATA0;
-         unsigned att = ~0u;
-         for (unsigned j = 0; j < ARRAY_SIZE(cal->color_map); j++) {
-            if (cal->color_map[j] == loc)
-               att = j;
-         }
+         unsigned att =
+            pvr_cal_attachment(state, var->data.location - FRAG_RESULT_DATA0);
 
          if (att == ~0u) {
             var->data.mode = nir_var_shader_temp;
@@ -2567,8 +2580,10 @@ pvr_fs_remap_local_read(nir_shader *nir,
          if (idx != NIR_VARIABLE_NO_INDEX && idx != ial->depth_att &&
              idx != ial->stencil_att && !glsl_type_is_array(var->type)) {
             for (unsigned j = 0; j < count; j++) {
-               if (ial->color_map[j] == idx)
+               if (ial->color_map[j] == idx) {
                   att = j;
+                  break;
+               }
             }
          }
          var->data.index = att;
