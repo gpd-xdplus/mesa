@@ -294,6 +294,14 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
 {
    VkFormatFeatureFlags2 flags = 0;
 
+   /* D16S8 images are D24S8 underneath; host copies would see the layout. */
+   if (vk_format == VK_FORMAT_D16_UNORM_S8_UINT) {
+      return pvr_get_image_format_features2(pdevice,
+                                            VK_FORMAT_D24_UNORM_S8_UINT,
+                                            vk_tiling) &
+             ~VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+   }
+
    /* Formats the texture unit cannot read copy through a raw format. */
    const VkFormatFeatureFlags2 raw_copy =
       VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
@@ -666,7 +674,10 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-   const struct pvr_format *pvr_format = pvr_get_format(pdevice, info->format);
+   const struct pvr_format *pvr_format = pvr_get_format(
+      pdevice,
+      info->format == VK_FORMAT_D16_UNORM_S8_UINT ? VK_FORMAT_D24_UNORM_S8_UINT
+                                                  : info->format);
    VkFormatFeatureFlags2 tiling_features2;
    VkImageUsageFlags usage =
       info->usage | (stencil_usage_info ? stencil_usage_info->stencilUsage : 0);
@@ -1112,6 +1123,7 @@ uint32_t pvr_pbe_pixel_num_loads(enum pvr_transfer_pbe_pixel_src pbe_format)
    case PVR_TRANSFER_PBE_PIXEL_SRC_D32S8:
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D32:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32U_D32F:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_S8D24_D24S8:
@@ -1124,6 +1136,7 @@ uint32_t pvr_pbe_pixel_num_loads(enum pvr_transfer_pbe_pixel_src pbe_format)
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32U_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_Y_UV_INTERLEAVED:
    case PVR_TRANSFER_PBE_PIXEL_SRC_Y_U_V:
@@ -1185,6 +1198,7 @@ bool pvr_pbe_pixel_is_norm(enum pvr_transfer_pbe_pixel_src pbe_format)
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D32S8_D32S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32S8_D32S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D32:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32U_D32F:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
@@ -1197,6 +1211,7 @@ bool pvr_pbe_pixel_is_norm(enum pvr_transfer_pbe_pixel_src pbe_format)
    case PVR_TRANSFER_PBE_PIXEL_SRC_MASK128:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_S8D24_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32U_D24S8:
       return false;
 
@@ -1230,12 +1245,14 @@ uint32_t pvr_pbe_pixel_size(enum pvr_transfer_pbe_pixel_src pbe_format)
    case PVR_TRANSFER_PBE_PIXEL_SRC_S8D24:
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D32:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32U_D32F:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32U_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_S8D24_D24S8:
 
@@ -1299,9 +1316,11 @@ unsigned pvr_pbe_format_num_sample_components(enum pvr_transfer_pbe_pixel_src fo
    switch (format) {
    case PVR_TRANSFER_PBE_PIXEL_SRC_MOV_BY45:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D32:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32U_D32F:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32U_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D32S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SWAP_LMSB:

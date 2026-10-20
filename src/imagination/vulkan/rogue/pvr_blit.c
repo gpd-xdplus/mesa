@@ -1116,7 +1116,9 @@ pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
       if ((aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) {
          src_format = vk_format_stencil_only(image->vk.format);
       } else {
-         src_format = vk_format_depth_only(image->vk.format);
+         /* An emulated D16S8 image takes 16-bit depth from the buffer. */
+         src_format = image->d16s8 ? VK_FORMAT_D16_UNORM
+                                   : vk_format_depth_only(image->vk.format);
          flags |= PVR_TRANSFER_CMD_FLAGS_PICKD;
       }
 
@@ -1356,7 +1358,11 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
     * raw format.
     */
    if (aspect_mask & (~VK_IMAGE_ASPECT_STENCIL_BIT)) {
-      if (src_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+      if (image->d16s8) {
+         /* An emulated D16S8 image gives the buffer 16-bit depth. */
+         src_format = VK_FORMAT_X8_D24_UNORM_PACK32;
+         dst_format = VK_FORMAT_D16_UNORM;
+      } else if (src_format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
          dst_format = VK_FORMAT_D32_SFLOAT;
       } else {
          src_format = pvr_get_raw_copy_format(src_format);

@@ -211,7 +211,12 @@ enum pvr_transfer_pbe_pixel_src {
    /* FIXME: This changes for other BVNC's which may change the hashing logic
     * in pvr_hash_shader.
     */
-   PVR_TRANSFER_PBE_PIXEL_SRC_NUM = 54,
+   /* D: D16, from D24 (emulated D16S8 depth read back). */
+   PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16 = 54,
+   /* D : D24_S8, from D16 bits (emulated D16S8 depth uploads). */
+   PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8 = 55,
+
+   PVR_TRANSFER_PBE_PIXEL_SRC_NUM = 56,
 };
 
 #define PVR_BIND_VERTEX_BUFFER BITFIELD_BIT(0)
