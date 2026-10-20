@@ -1060,7 +1060,8 @@ static bool pvr_physical_device_get_properties(
       .maxTransformFeedbackBufferDataStride = 512,
       .transformFeedbackQueries = true,
       .transformFeedbackStreamsLinesTriangles = false,
-      .transformFeedbackRasterizationStreamSelect = true,
+      /* A non-zero rasterization stream draws nothing yet. */
+      .transformFeedbackRasterizationStreamSelect = false,
       .transformFeedbackDraw = false,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
