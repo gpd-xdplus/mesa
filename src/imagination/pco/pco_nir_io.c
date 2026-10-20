@@ -269,6 +269,49 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots)
                                      &usc_slots);
 }
 
+/* 64-bit data through a 2x32 address, as physical storage buffer pointers
+ * produce, moves as twice the dwords.
+ */
+static bool split_global_2x32_64bit(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic == nir_intrinsic_load_global_2x32) {
+      if (intr->def.bit_size != 64)
+         return false;
+
+      const unsigned comps = intr->def.num_components;
+      b->cursor = nir_after_instr(&intr->instr);
+      intr->def.bit_size = 32;
+      intr->def.num_components = comps * 2;
+      intr->num_components = comps * 2;
+
+      nir_def *narrow = &intr->def;
+      nir_def *wide = nir_extract_bits(b, &narrow, 1, 0, comps, 64);
+      nir_def_rewrite_uses_after(&intr->def, wide);
+      return true;
+   }
+
+   if (intr->intrinsic == nir_intrinsic_store_global_2x32) {
+      nir_def *value = intr->src[0].ssa;
+      if (value->bit_size != 64)
+         return false;
+
+      const unsigned comps = value->num_components;
+      const unsigned mask = nir_intrinsic_write_mask(intr);
+      unsigned wide_mask = 0;
+      u_foreach_bit (c, mask)
+         wide_mask |= 3u << (2 * c);
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[0],
+                      nir_extract_bits(b, &value, 1, 0, comps * 2, 32));
+      intr->num_components = comps * 2;
+      nir_intrinsic_set_write_mask(intr, wide_mask);
+      return true;
+   }
+
+   return false;
+}
+
 static bool lower_global_2x32(nir_builder *b,
                               nir_intrinsic_instr *intr,
                               UNUSED void *cb_data)
@@ -276,6 +319,9 @@ static bool lower_global_2x32(nir_builder *b,
    nir_intrinsic_op op;
    unsigned addr_src = 0;
    enum gl_access_qualifier access = 0;
+
+   if (split_global_2x32_64bit(b, intr))
+      return true;
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_global:
@@ -313,6 +359,8 @@ static bool lower_global_2x32(nir_builder *b,
    intr->intrinsic = op;
    if (access)
       nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) | access);
+
+   split_global_2x32_64bit(b, intr);
 
    return true;
 }
