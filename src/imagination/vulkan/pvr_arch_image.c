@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "pvr_border.h"
 #include "pvr_image.h"
 
 #include <assert.h>
@@ -280,6 +281,9 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       if (result != VK_SUCCESS)
          goto err_vk_image_view_destroy;
    }
+
+   iview->border_alt = !ycbcr_iview && !ycbcr_image &&
+                      pvr_arch_border_color_view_needs_alt(iview->vk.view_format);
 
    *pView = pvr_image_view_to_handle(iview);
 

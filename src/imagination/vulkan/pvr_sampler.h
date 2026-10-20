@@ -26,6 +26,8 @@ struct pvr_sampler {
    uint32_t border_color_table_index;
    /* Black entry of the shader border blend; builtin when unused. */
    uint32_t border0_table_index;
+   /* The entry for views needing the alternate opaque black. */
+   uint32_t border_alt_table_index;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_sampler,

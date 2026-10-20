@@ -180,6 +180,11 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       ((pCreateInfo->addressModeV == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT)
        << 1);
 
+   sampler->border_alt_table_index =
+      sampler->vk.border_color == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+         ? PVR_BORDER_COLOR_TABLE_OPAQUE_BLACK_ALT
+         : sampler->border_color_table_index;
+
    pvr_csb_pack (&sampler->descriptor.words[0], TEXSTATE_SAMPLER_WORD0, word) {
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
       const float lod_clamp_max = (float)ROGUE_TEXSTATE_CLAMP_MAX /
