@@ -96,6 +96,11 @@ static VkResult pvr_pbe_src_format_pick_depth(
          *src_format_out = PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8;
          break;
 
+      /* Emulated D16S8 uploads: the transfer loads D16 as raw bits. */
+      case VK_FORMAT_D16_UNORM:
+         *src_format_out = PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8;
+         break;
+
       case VK_FORMAT_D32_SFLOAT:
          *src_format_out = PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8;
          break;
@@ -254,6 +259,10 @@ pvr_pbe_src_format_ds(const struct pvr_transfer_cmd_surface *src,
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
          *src_format_out = PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D32;
+         break;
+
+      case 16:
+         *src_format_out = PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16;
          break;
 
       default:
@@ -855,10 +864,12 @@ pvr_pbe_get_pixel_size(enum pvr_transfer_pbe_pixel_src pixel_format)
 {
    switch (pixel_format) {
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D32:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_S8D24_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_F16_U8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_F32:
    case PVR_TRANSFER_PBE_PIXEL_SRC_RAW32:
@@ -1509,6 +1520,7 @@ static inline VkResult pvr_image_state_set_codegen_defaults(
       case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32S8_D32S8:
       case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32_D24S8:
       case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
+      case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8:
       case PVR_TRANSFER_PBE_PIXEL_SRC_D32S8:
          info.format = VK_FORMAT_R32G32_UINT;
          break;
@@ -1521,6 +1533,12 @@ static inline VkResult pvr_image_state_set_codegen_defaults(
    case VK_FORMAT_D24_UNORM_S8_UINT:
    case VK_FORMAT_X8_D24_UNORM_PACK32:
       info.format = VK_FORMAT_R32_UINT;
+      break;
+
+   case VK_FORMAT_D16_UNORM:
+      info.format = layer->pbe_format == PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8
+                       ? VK_FORMAT_R16_UINT
+                       : surface->vk_format;
       break;
 
    default:
@@ -1693,6 +1711,7 @@ pvr_sampler_image_state(struct pvr_transfer_ctx *ctx,
             case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
             case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
             case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
+            case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8:
             case PVR_TRANSFER_PBE_PIXEL_SRC_F16F16:
             case PVR_TRANSFER_PBE_PIXEL_SRC_F16_U8:
                if (load > 0U) {

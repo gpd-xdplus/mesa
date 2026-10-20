@@ -4086,6 +4086,13 @@ pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
    }
 }
 
+/* The depth format the API rendered with, for the depth bias unit. */
+static VkFormat pvr_iview_depth_format(const struct pvr_image_view *iview)
+{
+   return pvr_image_view_get_image(iview)->d16s8 ? VK_FORMAT_D16_UNORM_S8_UINT
+                                                 : iview->vk.format;
+}
+
 static void pvr_stash_depth_format(struct pvr_cmd_buffer_state *state,
                                    struct pvr_sub_cmd_gfx *const sub_cmd)
 {
@@ -4096,7 +4103,7 @@ static void pvr_stash_depth_format(struct pvr_cmd_buffer_state *state,
    if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {
       struct pvr_image_view **iviews = state->render_pass_info.attachments;
 
-      state->depth_format = iviews[hw_render->ds_attach_idx]->vk.format;
+      state->depth_format = pvr_iview_depth_format(iviews[hw_render->ds_attach_idx]);
    }
 }
 
@@ -5674,12 +5681,12 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
        pRenderingInfo->pDepthAttachment->imageView) {
       struct pvr_image_view *iview = pvr_image_view_from_handle(
          pRenderingInfo->pDepthAttachment->imageView);
-      state->depth_format = iview->vk.format;
+      state->depth_format = pvr_iview_depth_format(iview);
    } else if (pRenderingInfo->pStencilAttachment &&
               pRenderingInfo->pStencilAttachment->imageView) {
       struct pvr_image_view *iview = pvr_image_view_from_handle(
          pRenderingInfo->pStencilAttachment->imageView);
-      state->depth_format = iview->vk.format;
+      state->depth_format = pvr_iview_depth_format(iview);
    } else {
       state->depth_format = VK_FORMAT_UNDEFINED;
    }
@@ -8060,6 +8067,7 @@ pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
    if (PVR_HAS_ENHANCEMENT(dev_info, 42307)) {
       switch (format) {
       case VK_FORMAT_D16_UNORM:
+      case VK_FORMAT_D16_UNORM_S8_UINT:
          return depth_bias / (1 << 15);
 
       case VK_FORMAT_D24_UNORM_S8_UINT:
@@ -8084,6 +8092,7 @@ pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
     */
    switch (format) {
    case VK_FORMAT_D16_UNORM:
+   case VK_FORMAT_D16_UNORM_S8_UINT:
       depth_bias *= 512.0f;
       nudge_factor = 1.0f;
       break;

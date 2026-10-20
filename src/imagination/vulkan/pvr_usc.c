@@ -224,6 +224,7 @@ static bool needs_packing(enum pvr_transfer_pbe_pixel_src format)
    case PVR_TRANSFER_PBE_PIXEL_SRC_MOV_BY45:
    case PVR_TRANSFER_PBE_PIXEL_SRC_D32S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D32:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32U_D32F:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_RAW32:
@@ -245,9 +246,11 @@ static bool needs_conversion(enum pvr_transfer_pbe_pixel_src format)
 {
    switch (format) {
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D32:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32U_D32F:
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32U_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D32S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SWAP_LMSB:
@@ -549,6 +552,7 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32U_D24S8:
       return merge_depth_stencil(b,
                                  src,
@@ -738,6 +742,16 @@ static nir_def *pvr_uscgen_tq_frag_conv(nir_builder *b,
 {
    unsigned bits;
    switch (format) {
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16: {
+      bits = 24;
+      nir_def *d = nir_format_unorm_to_float(
+         b,
+         nir_iand_imm(b, nir_channel(b, src, 0), BITFIELD_MASK(24)),
+         &bits);
+      return nir_pack_unorm_2x16(b, nir_vec2(b, nir_channel(b, d, 0),
+                                             nir_imm_float(b, 0.0f)));
+   }
+
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D32:
       bits = 32;
       return nir_format_unorm_to_float(
@@ -748,6 +762,16 @@ static nir_def *pvr_uscgen_tq_frag_conv(nir_builder *b,
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32U_D32F:
       bits = 32;
       return nir_format_unorm_to_float(b, nir_channel(b, src, 0), &bits);
+
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D16_D24S8: {
+      unsigned bits16 = 16;
+      nir_def *d = nir_format_unorm_to_float(
+         b,
+         nir_iand_imm(b, nir_channel(b, src, 0), BITFIELD_MASK(16)),
+         &bits16);
+      bits = 24;
+      return nir_format_float_to_unorm(b, d, &bits);
+   }
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D32_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32_D24S8:
