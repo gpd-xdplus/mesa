@@ -235,7 +235,7 @@ static void pvr_physical_device_get_supported_extensions(
       /* Its dynamic state makes every fragment shader read the tile, so no
        * object is opaque to hidden surface removal.
        */
-      .EXT_color_write_enable = false,
+      .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
@@ -530,7 +530,7 @@ static void pvr_physical_device_get_supported_features(
       .uniformBufferStandardLayout = true,
 
       /* VK_EXT_color_write_enable */
-      .colorWriteEnable = false,
+      .colorWriteEnable = true,
 
       /* VK_EXT_4444_formats */
       .formatA4R4G4B4 = true,
