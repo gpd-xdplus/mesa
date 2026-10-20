@@ -80,12 +80,33 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
 {
    switch (format) {
    case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_R5G6B5_UNORM:
+   case PIPE_FORMAT_B8G8R8_UNORM:
       return PIPE_FORMAT_R8G8B8_UNORM;
 
+   case PIPE_FORMAT_B8G8R8_SNORM:
+      return PIPE_FORMAT_R8G8B8_SNORM;
+   case PIPE_FORMAT_B8G8R8_UINT:
+      return PIPE_FORMAT_R8G8B8_UINT;
+   case PIPE_FORMAT_B8G8R8_SINT:
+      return PIPE_FORMAT_R8G8B8_SINT;
+
+   /* The PBE swizzles; A8 keeps alpha in the fourth channel for it. */
    case PIPE_FORMAT_A4R4G4B4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_R5G5B5A1_UNORM:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
+   case PIPE_FORMAT_A8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
       return PIPE_FORMAT_R8G8B8A8_UNORM;
+
+   case PIPE_FORMAT_B8G8R8A8_SNORM:
+      return PIPE_FORMAT_R8G8B8A8_SNORM;
+   case PIPE_FORMAT_B8G8R8A8_UINT:
+      return PIPE_FORMAT_R8G8B8A8_UINT;
+   case PIPE_FORMAT_B8G8R8A8_SINT:
+      return PIPE_FORMAT_R8G8B8A8_SINT;
 
    case PIPE_FORMAT_R8G8B8A8_SRGB:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
@@ -438,6 +459,7 @@ static bool lower_pfo_load(nir_builder *b,
          break;
 
       case PIPE_FORMAT_R10G10B10A2_UNORM:
+      case PIPE_FORMAT_B10G10R10A2_UNORM:
          repl = nir_fsat(b, repl);
          break;
 
