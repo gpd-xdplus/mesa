@@ -233,6 +233,12 @@ VkResult PVR_PER_ARCH(mrt_load_ops_setup)(struct pvr_cmd_buffer *cmd_buffer,
 
 #   define pvr_arch_mrt_load_ops_setup PVR_PER_ARCH(mrt_load_ops_setup)
 
+VkResult PVR_PER_ARCH(mrt_reload_ops_setup)(struct pvr_cmd_buffer *cmd_buffer,
+                                            const VkAllocationCallbacks *alloc,
+                                            struct pvr_load_op_state **out);
+
+#   define pvr_arch_mrt_reload_ops_setup PVR_PER_ARCH(mrt_reload_ops_setup)
+
 void PVR_PER_ARCH(mrt_load_op_state_cleanup)(const struct pvr_device *device,
                                              const VkAllocationCallbacks *alloc,
                                              struct pvr_load_op_state *state);

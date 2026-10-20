@@ -1647,8 +1647,11 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
                      const struct pvr_renderpass_hwsetup_render *hw_render,
                      struct pvr_render_pass_info *render_pass_info,
                      uint32_t view_index,
+                     bool skip_resolves,
                      struct pvr_emit_state *emit_state)
 {
+   ASSERTED uint32_t skipped = 0;
+
    assert(hw_render->pbe_emits <= PVR_NUM_PBE_EMIT_REGS);
 
    if (hw_render->eot_surface_count == 0) {
@@ -1690,6 +1693,11 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             const struct pvr_image_plane *plane = pvr_single_plane_const(image);
 
             emit_state->layer_size[emit_state->emit_count] = plane->layer_size;
+         }
+
+         if (surface->need_resolve && skip_resolves) {
+            skipped += surface->resolve_type == PVR_RESOLVE_TYPE_PBE;
+            continue;
          }
 
          if (surface->need_resolve) {
@@ -1743,7 +1751,7 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
       }
    }
 
-   assert(emit_state->emit_count == hw_render->pbe_emits);
+   assert(emit_state->emit_count + skipped == hw_render->pbe_emits);
 }
 
 static inline bool
@@ -1831,7 +1839,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
     */
    job->view_state.view_index = 0;
 
-   if (sub_cmd->barrier_store) {
+   if (sub_cmd->barrier_store && !sub_cmd->barrier_to_images) {
       /* Store to the SPM scratch buffer. */
 
       /* The scratch buffer is always needed and allocated to avoid data loss in
@@ -1869,6 +1877,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                               hw_render,
                               render_pass_info,
                               view_idx,
+                              sub_cmd->barrier_to_images,
                               &emit_state);
 
          unsigned pixel_output_width =
@@ -1907,7 +1916,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
              sizeof(job->pbe_reg_words));
    }
 
-   if (sub_cmd->barrier_load) {
+   const struct pvr_load_op_state *load_op_state = hw_render->load_op_state;
+   if (sub_cmd->barrier_from_images)
+      load_op_state = sub_cmd->dr_info->reload_op_state;
+
+   if (sub_cmd->barrier_load && !sub_cmd->barrier_from_images) {
       job->enable_bg_tag = true;
       job->process_empty_tiles = true;
 
@@ -1929,9 +1942,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       /* Configure the job view state for a barrier load */
       assert(!job->view_state.view_index);
       job->view_state.force_pds_bgnd_reg_values_zero = true;
-   } else if (hw_render->load_op_state) {
-      const struct pvr_load_op_state *load_op_state = hw_render->load_op_state;
-
+   } else if (load_op_state) {
       /* We always have at least 1 bit set in the view_mask */
       assert(load_op_state->load_op_count);
 
@@ -1956,8 +1967,10 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          }
       }
 
-      job->enable_bg_tag = render_pass_info->enable_bg_tag;
-      job->process_empty_tiles = render_pass_info->process_empty_tiles;
+      job->enable_bg_tag = render_pass_info->enable_bg_tag ||
+                           sub_cmd->barrier_from_images;
+      job->process_empty_tiles = render_pass_info->process_empty_tiles ||
+                                 sub_cmd->barrier_from_images;
    }
 
    if (!pvr_render_prs_to_scratch(hw_render, rstate)) {
@@ -4889,6 +4902,9 @@ static void pvr_dynamic_rendering_output_attachments_cleanup(
    pvr_arch_mrt_load_op_state_cleanup(device,
                                       allocator,
                                       dr_info->hw_render.load_op_state);
+   pvr_arch_mrt_load_op_state_cleanup(device,
+                                      allocator,
+                                      dr_info->reload_op_state);
 
    pvr_arch_destroy_mrt_setup(device, &dr_info->hw_render.eot_setup);
    pvr_arch_destroy_mrt_setup(device, &dr_info->hw_render.init_setup);
@@ -4928,6 +4944,19 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       if (!dr_info->color_attachments) {
          return vk_command_buffer_set_error(&cmd_buffer->vk,
                                             VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   /* A multisampled local read must split the render through the images. */
+   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+      const VkRenderingAttachmentInfo *info = &pRenderingInfo->pColorAttachments[i];
+      VK_FROM_HANDLE(pvr_image_view, view, info->imageView);
+
+      if (view &&
+          (info->imageLayout == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR ||
+           info->imageLayout == VK_IMAGE_LAYOUT_GENERAL) &&
+          pvr_image_view_get_image(view)->vk.samples > 1) {
+         dr_info->split_on_barrier = true;
       }
    }
 
@@ -4972,6 +5001,8 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       attachment->resolve_target = VK_ATTACHMENT_UNUSED;
       attachment->load_op = attachment_info->loadOp;
       attachment->store_op = attachment_info->storeOp;
+      if (dr_info->split_on_barrier && attachment_info->imageView)
+         attachment->store_op = VK_ATTACHMENT_STORE_OP_STORE;
       attachment->resolve_mode = attachment_info->resolveMode;
       attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -5038,8 +5069,11 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
             dr_info->hw_render.has_side_effects = true;
       }
 
+      /* A split render reloads every stored attachment. */
       if (attachment->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-          attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+          attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+          (dr_info->split_on_barrier &&
+           attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE)) {
          dr_info->hw_render.color_init_count++;
       }
 
@@ -5159,7 +5193,9 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
          continue;
 
       if (attachment->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-          attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+          attachment->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+          (dr_info->split_on_barrier &&
+           attachment->store_op == VK_ATTACHMENT_STORE_OP_STORE)) {
          dr_info->hw_render.color_init[init_setup_idx].index = i;
          dr_info->hw_render.color_init[init_setup_idx].op = attachment->load_op;
          dr_info->hw_render.init_setup.mrt_resources[init_setup_idx] =
@@ -5818,6 +5854,8 @@ static void pvr_cmd_buffer_state_from_dynamic_inheritance(
    }
 
    dr_info->hw_render.sample_count = inheritance_info->rasterizationSamples;
+   /* Layouts are unknown here: the primary decides at execution. */
+   dr_info->split_on_barrier = inheritance_info->rasterizationSamples > 1;
    dr_info->hw_render.multiview_enabled = !!inheritance_info->viewMask;
    dr_info->hw_render.view_mask = MAX2(1, inheritance_info->viewMask);
    dr_info->attachment_count = has_depth || has_stencil;
@@ -13243,8 +13281,21 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                                 struct pvr_sub_cmd,
                                 link) != sec_sub_cmd);
 
+         struct pvr_dynamic_render_info *dr_info = state->render_pass_info.dr_info;
+         bool to_images = sec_sub_cmd->gfx.barrier_to_images && dr_info &&
+                          dr_info->split_on_barrier;
+
+         if (to_images && !dr_info->reload_op_state) {
+            result = pvr_arch_mrt_reload_ops_setup(cmd_buffer,
+                                                   &cmd_buffer->vk.pool->alloc,
+                                                   &dr_info->reload_op_state);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+
          /* Kick render to store stencil. */
          state->current_sub_cmd->gfx.barrier_store = true;
+         state->current_sub_cmd->gfx.barrier_to_images = to_images;
          state->current_sub_cmd->gfx.empty_cmd = false;
          state->current_sub_cmd->gfx.rasterizes = true;
 
@@ -13264,6 +13315,7 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
           */
          primary_sub_cmd->gfx.barrier_load = sec_next->gfx.barrier_load;
          primary_sub_cmd->gfx.barrier_store = sec_next->gfx.barrier_store;
+         primary_sub_cmd->gfx.barrier_from_images = to_images;
          primary_sub_cmd->gfx.empty_cmd = false;
          primary_sub_cmd->gfx.rasterizes = true;
       }
@@ -13616,17 +13668,31 @@ static bool pvr_is_stencil_store_load_needed(
 VkResult
 PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cmd_buffer,
                                              uint32_t src_stage_mask,
-                                             uint32_t dst_stage_mask)
+                                             uint32_t dst_stage_mask,
+                                             bool to_images)
 {
    struct pvr_sub_cmd *prev_sub_cmd = cmd_buffer->state.current_sub_cmd;
+   struct pvr_dynamic_render_info *dr_info =
+      cmd_buffer->state.render_pass_info.dr_info;
    VkResult result;
 
    assert(cmd_buffer->state.current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+
+   /* A secondary has no images: its primary sets up the reload. */
+   if (to_images && !dr_info->reload_op_state &&
+       cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      result = pvr_arch_mrt_reload_ops_setup(cmd_buffer,
+                                             &cmd_buffer->vk.pool->alloc,
+                                             &dr_info->reload_op_state);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    cmd_buffer->state.current_sub_cmd->gfx.empty_cmd = false;
    cmd_buffer->state.current_sub_cmd->gfx.rasterizes = true;
 
    cmd_buffer->state.current_sub_cmd->gfx.barrier_store = true;
+   cmd_buffer->state.current_sub_cmd->gfx.barrier_to_images = to_images;
 
    result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
    if (result != VK_SUCCESS)
@@ -13660,6 +13726,8 @@ PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cm
    /* Use existing render setup, but load color attachments from HW BGOBJ */
    cmd_buffer->state.current_sub_cmd->gfx.barrier_load = true;
    cmd_buffer->state.current_sub_cmd->gfx.barrier_store = false;
+   cmd_buffer->state.current_sub_cmd->gfx.barrier_from_images = to_images;
+   cmd_buffer->state.current_sub_cmd->gfx.barrier_to_images = false;
    cmd_buffer->state.current_sub_cmd->gfx.empty_cmd = false;
    cmd_buffer->state.current_sub_cmd->gfx.rasterizes = true;
 
@@ -13681,6 +13749,17 @@ static bool pvr_dep_writes_ds_for_ia(VkAccessFlags2 src, VkAccessFlags2 dst)
    return (src & ds_write) && (dst & ia_read);
 }
 
+static bool pvr_dep_writes_color_for_ia(VkAccessFlags2 src, VkAccessFlags2 dst)
+{
+   const VkAccessFlags2 color_write =
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+   const VkAccessFlags2 ia_read =
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+
+   return (src & color_write) && (dst & ia_read);
+}
+
 /* A barrier inside dynamic rendering orders local reads: colour stays in the
  * tile behind a new ISP user pass, depth/stencil is stored and reloaded.
  */
@@ -13691,11 +13770,12 @@ pvr_dynamic_render_barrier(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    struct pvr_sub_cmd_gfx *const gfx = &state->current_sub_cmd->gfx;
    const struct pvr_dynamic_render_info *dr_info = state->render_pass_info.dr_info;
-   bool ds = false;
+   bool ds = false, color = false;
 
    for (uint32_t i = 0; i < dep_info->memoryBarrierCount; i++) {
       const VkMemoryBarrier2 *b = &dep_info->pMemoryBarriers[i];
       ds |= pvr_dep_writes_ds_for_ia(b->srcAccessMask, b->dstAccessMask);
+      color |= pvr_dep_writes_color_for_ia(b->srcAccessMask, b->dstAccessMask);
    }
 
    for (uint32_t i = 0; i < dep_info->imageMemoryBarrierCount; i++) {
@@ -13703,14 +13783,32 @@ pvr_dynamic_render_barrier(struct pvr_cmd_buffer *cmd_buffer,
       if (b->subresourceRange.aspectMask &
           (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
          ds |= pvr_dep_writes_ds_for_ia(b->srcAccessMask, b->dstAccessMask);
+      if (b->subresourceRange.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+         color |= pvr_dep_writes_color_for_ia(b->srcAccessMask, b->dstAccessMask);
    }
 
    ds &= dr_info && dr_info->hw_render.ds_attach_idx != VK_ATTACHMENT_UNUSED;
 
+   /* Tile reads see one sample: a multisampled read goes through the images. */
+   color &= dr_info && dr_info->split_on_barrier &&
+            dr_info->hw_render.sample_count > 1;
+
+   if (color && !gfx->multiview_enabled) {
+      if (pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
+                                                       PVR_PIPELINE_STAGE_FRAG_BIT,
+                                                       PVR_PIPELINE_STAGE_FRAG_BIT,
+                                                       true) !=
+          VK_SUCCESS) {
+         mesa_loge("Failed to insert mid frag barrier event.");
+      }
+      return;
+   }
+
    if (ds && !gfx->multiview_enabled) {
       if (pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
                                                        PVR_PIPELINE_STAGE_FRAG_BIT,
-                                                       PVR_PIPELINE_STAGE_FRAG_BIT) !=
+                                                       PVR_PIPELINE_STAGE_FRAG_BIT,
+                                                       false) !=
           VK_SUCCESS) {
          mesa_loge("Failed to insert mid frag barrier event.");
       }
@@ -13755,7 +13853,8 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
       result = pvr_cmd_buffer_insert_mid_frag_barrier_event(
          cmd_buffer,
          PVR_PIPELINE_STAGE_FRAG_BIT,
-         PVR_PIPELINE_STAGE_FRAG_BIT);
+         PVR_PIPELINE_STAGE_FRAG_BIT,
+         false);
       if (result != VK_SUCCESS)
          vk_command_buffer_set_error(&cmd_buffer->vk, result);
       return;
@@ -13886,7 +13985,8 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
       assert(render_pass);
       result = pvr_arch_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
                                                             src_stage_mask,
-                                                            dst_stage_mask);
+                                                            dst_stage_mask,
+                                                            false);
       if (result != VK_SUCCESS)
          mesa_loge("Failed to insert mid frag barrier event.");
    } else if (is_barrier_needed) {

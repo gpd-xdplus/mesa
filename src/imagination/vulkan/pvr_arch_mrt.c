@@ -709,6 +709,30 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
    return result;
 }
 
+/* Load state reloading every colour attachment from its image. */
+VkResult pvr_arch_mrt_reload_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
+                                       const VkAllocationCallbacks *alloc,
+                                       struct pvr_load_op_state **out)
+{
+   struct pvr_renderpass_hwsetup_render *hw_render =
+      &cmd_buffer->state.render_pass_info.dr_info->hw_render;
+   VkAttachmentLoadOp ops[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
+   VkResult result;
+
+   assert(hw_render->color_init_count <= ARRAY_SIZE(ops));
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      ops[i] = hw_render->color_init[i].op;
+      hw_render->color_init[i].op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   }
+
+   result = pvr_arch_mrt_load_ops_setup(cmd_buffer, alloc, out);
+
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++)
+      hw_render->color_init[i].op = ops[i];
+
+   return result;
+}
+
 static VkResult pvr_pds_fragment_program_create_and_upload(
    struct pvr_device *device,
    const VkAllocationCallbacks *allocator,
