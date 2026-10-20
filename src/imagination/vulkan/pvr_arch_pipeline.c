@@ -1852,6 +1852,9 @@ static void pvr_init_fs_blend(pco_data *data,
       const struct vk_color_blend_attachment_state *rt = &cb->attachments[u];
       gl_frag_result location = FRAG_RESULT_DATA0 + u;
       blend_opts->rt[u].format = data->fs.output_formats[location];
+      /* A8 is an RGBA8 word on chip: blend keeps alpha, not channel 0. */
+      if (blend_opts->rt[u].format == PIPE_FORMAT_A8_UNORM)
+         blend_opts->rt[u].format = PIPE_FORMAT_R8G8B8A8_UNORM;
 
       if (cb->logic_op_enable) {
          /* No blending, but we get the colour mask below */
