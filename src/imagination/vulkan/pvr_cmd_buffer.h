@@ -535,6 +535,11 @@ struct pvr_cmd_buffer_state {
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
 
+   /* The bound pipeline when its vertex input is dynamic; gfx_pipeline is
+    * then the variant for the current vertex input.
+    */
+   const struct pvr_graphics_pipeline *gfx_vi_pipeline;
+
    /* Bound graphics shader objects, by stage; active until a pipeline is
     * bound. The pipeline for them is looked up at each draw.
     */

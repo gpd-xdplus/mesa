@@ -836,11 +836,22 @@ static void pvr_tess_cs_destroy(struct pvr_device *device,
                                 const VkAllocationCallbacks *allocator,
                                 struct pvr_compute_pipeline *cs_pipeline);
 
+static void pvr_vi_deferred_destroy(struct pvr_device *device,
+                                    const VkAllocationCallbacks *allocator,
+                                    struct pvr_vi_deferred *def);
+
 static void
 pvr_graphics_pipeline_destroy(struct pvr_device *const device,
                               const VkAllocationCallbacks *const allocator,
                               struct pvr_graphics_pipeline *const gfx_pipeline)
 {
+   if (gfx_pipeline->vi_deferred) {
+      pvr_vi_deferred_destroy(device, allocator, gfx_pipeline->vi_deferred);
+      pvr_pipeline_finish(device, &gfx_pipeline->base);
+      vk_free2(&device->vk.alloc, allocator, gfx_pipeline);
+      return;
+   }
+
    const uint32_t num_vertex_attrib_programs =
       ARRAY_SIZE(gfx_pipeline->shader_state.vertex.pds_attrib_programs);
 
@@ -6291,6 +6302,326 @@ pvr_link_create_info(const VkGraphicsPipelineCreateInfo *info,
 }
 
 
+/******************************************************************************
+   Dynamic vertex input
+ ******************************************************************************/
+
+/* Vertex input reaches the vertex shader and its PDS programs, so such a
+ * pipeline keeps copies of its create info and compiles per vertex input.
+ */
+struct pvr_vi_deferred {
+   simple_mtx_t mtx;
+   struct hash_table *variants;
+
+   struct vk_graphics_pipeline_state state;
+   void *state_mem;
+
+   void *mem_ctx;
+   uint32_t stage_count;
+   VkPipelineShaderStageCreateInfo stages[MESA_SHADER_STAGES];
+   VkRenderPass render_pass;
+   uint32_t subpass;
+   VkPipelineRenderingCreateInfo *rendering;
+   VkPipelineRobustnessCreateInfoEXT *robustness;
+   VkPipelineHintsPVR *hints;
+   VkPipelineCreateFlags2KHR flags;
+};
+
+struct pvr_vi_variant {
+   blake3_hash key;
+   struct pvr_graphics_pipeline *pipeline;
+};
+
+static VkResult
+pvr_vi_deferred_create(struct pvr_device *device,
+                       const VkGraphicsPipelineCreateInfo *info,
+                       const VkAllocationCallbacks *allocator,
+                       const struct vk_graphics_pipeline_state *state,
+                       struct pvr_graphics_pipeline *gfx_pipeline)
+{
+   const VkPipelineCreateFlags2KHR drop =
+      VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR |
+      VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR |
+      VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR |
+      VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT |
+      VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+   VkResult result;
+
+   assert(info->stageCount <= MESA_SHADER_STAGES);
+
+   struct pvr_vi_deferred *def =
+      vk_zalloc2(&device->vk.alloc,
+                 allocator,
+                 sizeof(*def),
+                 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!def)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   result = vk_graphics_pipeline_state_copy(&device->vk,
+                                            &def->state,
+                                            state,
+                                            allocator,
+                                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
+                                            &def->state_mem);
+   if (result != VK_SUCCESS) {
+      vk_free2(&device->vk.alloc, allocator, def);
+      return result;
+   }
+
+   def->variants =
+      _mesa_hash_table_create(NULL, pvr_scache_key_hash, pvr_scache_key_equal);
+   def->mem_ctx = ralloc_context(NULL);
+   if (!def->variants || !def->mem_ctx) {
+      _mesa_hash_table_destroy(def->variants, NULL);
+      ralloc_free(def->mem_ctx);
+      vk_free2(&device->vk.alloc, allocator, def->state_mem);
+      vk_free2(&device->vk.alloc, allocator, def);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   simple_mtx_init(&def->mtx, mtx_plain);
+
+   for (uint32_t i = 0; i < info->stageCount; i++) {
+      pvr_copy_shader_stage(def->mem_ctx,
+                            &def->stages[def->stage_count++],
+                            &info->pStages[i]);
+   }
+
+   if (info->renderPass) {
+      def->render_pass = info->renderPass;
+      def->subpass = info->subpass;
+   } else {
+      const VkPipelineRenderingCreateInfo *ri =
+         vk_find_struct_const(info->pNext, PIPELINE_RENDERING_CREATE_INFO);
+      if (ri)
+         def->rendering = pvr_copy_rendering_info(def->mem_ctx, ri);
+   }
+
+   const VkPipelineRobustnessCreateInfoEXT *robustness =
+      vk_find_struct_const(info->pNext, PIPELINE_ROBUSTNESS_CREATE_INFO_EXT);
+   if (robustness) {
+      def->robustness =
+         ralloc_memdup(def->mem_ctx, robustness, sizeof(*robustness));
+      def->robustness->pNext = NULL;
+   }
+
+   const VkPipelineHintsPVR *hints =
+      __vk_find_struct((void *)info->pNext, VK_STRUCTURE_TYPE_PIPELINE_HINTS_PVR);
+   if (hints) {
+      def->hints = ralloc_memdup(def->mem_ctx, hints, sizeof(*hints));
+      def->hints->pNext = NULL;
+   }
+
+   def->flags = gfx_pipeline->base.pipeline_flags & ~drop;
+   gfx_pipeline->vi_deferred = def;
+
+   return VK_SUCCESS;
+}
+
+static void pvr_vi_deferred_destroy(struct pvr_device *device,
+                                    const VkAllocationCallbacks *allocator,
+                                    struct pvr_vi_deferred *def)
+{
+   hash_table_foreach (def->variants, entry) {
+      struct pvr_vi_variant *v = entry->data;
+      pvr_graphics_pipeline_destroy(device, NULL, v->pipeline);
+      free(v);
+   }
+   _mesa_hash_table_destroy(def->variants, NULL);
+   simple_mtx_destroy(&def->mtx);
+
+   ralloc_free(def->mem_ctx);
+   vk_free2(&device->vk.alloc, allocator, def->state_mem);
+   vk_free2(&device->vk.alloc, allocator, def);
+}
+
+/* A render pass may be destroyed after pipeline creation: compile against
+ * the compatible one being drawn in.
+ */
+static VkResult
+pvr_vi_variant_compile(struct pvr_device *device,
+                       const struct pvr_graphics_pipeline *parent,
+                       const struct vk_vertex_input_state *vi,
+                       const struct pvr_render_pass *pass,
+                       struct pvr_graphics_pipeline **variant_out)
+{
+   const struct pvr_vi_deferred *def = parent->vi_deferred;
+   VkVertexInputBindingDescription bindings[MESA_VK_MAX_VERTEX_BINDINGS];
+   VkVertexInputAttributeDescription attribs[MESA_VK_MAX_VERTEX_ATTRIBUTES];
+   VkResult result;
+
+   /* Strides stay dynamic; the draw reads them. */
+   VkPipelineVertexInputStateCreateInfo vi_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      .pVertexBindingDescriptions = bindings,
+      .pVertexAttributeDescriptions = attribs,
+   };
+
+   u_foreach_bit (b, vi->bindings_valid) {
+      bindings[vi_info.vertexBindingDescriptionCount++] =
+         (VkVertexInputBindingDescription){
+            .binding = b,
+            .inputRate = vi->bindings[b].input_rate,
+         };
+   }
+
+   u_foreach_bit (a, vi->attributes_valid) {
+      attribs[vi_info.vertexAttributeDescriptionCount++] =
+         (VkVertexInputAttributeDescription){
+            .location = a,
+            .binding = vi->attributes[a].binding,
+            .format = vi->attributes[a].format,
+            .offset = vi->attributes[a].offset,
+         };
+   }
+
+   VkPipelineCreateFlags2CreateInfoKHR flags_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+      .flags = def->flags,
+   };
+   VkPipelineRobustnessCreateInfoEXT robustness;
+   VkPipelineHintsPVR hints;
+   VkPipelineRenderingCreateInfo rendering;
+   const void *next = &flags_info;
+
+   if (def->robustness) {
+      robustness = *def->robustness;
+      robustness.pNext = next;
+      next = &robustness;
+   }
+
+   if (def->hints) {
+      hints = *def->hints;
+      hints.pNext = next;
+      next = &hints;
+   }
+
+   if (def->rendering) {
+      rendering = *def->rendering;
+      rendering.pNext = next;
+      next = &rendering;
+   }
+
+   VkRenderPass render_pass = def->render_pass;
+   if (render_pass && pass)
+      render_pass = pvr_render_pass_to_handle((struct pvr_render_pass *)pass);
+
+   const VkGraphicsPipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = next,
+      .flags = (VkPipelineCreateFlags)def->flags,
+      .stageCount = def->stage_count,
+      .pStages = def->stages,
+      .pVertexInputState = &vi_info,
+      .layout = vk_pipeline_layout_to_handle(parent->base.layout),
+      .renderPass = render_pass,
+      .subpass = def->subpass,
+   };
+
+   struct vk_graphics_pipeline_state state = def->state;
+   state.vi = vi;
+   BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_VI);
+   BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_VI_BINDINGS_VALID);
+
+   struct pvr_graphics_pipeline *variant =
+      vk_zalloc(&device->vk.alloc,
+                sizeof(*variant),
+                8,
+                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!variant)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   pvr_pipeline_init(device,
+                     PVR_PIPELINE_TYPE_GRAPHICS,
+                     info.layout,
+                     parent->base.pipeline_flags,
+                     &variant->base);
+
+   variant->dynamic_state = parent->dynamic_state;
+   memcpy(variant->stage_indices,
+          parent->stage_indices,
+          sizeof(variant->stage_indices));
+   variant->tess.enabled = parent->tess.enabled;
+   variant->gs.enabled = parent->gs.enabled;
+   variant->gs.api = parent->gs.api;
+
+   result = pvr_graphics_pipeline_compile(device,
+                                          NULL,
+                                          &info,
+                                          NULL,
+                                          variant,
+                                          &state);
+   if (result != VK_SUCCESS) {
+      pvr_pipeline_finish(device, &variant->base);
+      vk_free(&device->vk.alloc, variant);
+      return result;
+   }
+
+   *variant_out = variant;
+   return VK_SUCCESS;
+}
+
+VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
+   struct pvr_device *device,
+   const struct pvr_graphics_pipeline *pipeline,
+   const struct vk_vertex_input_state *dyn_vi,
+   const struct pvr_render_pass *pass,
+   const struct pvr_graphics_pipeline **variant_out)
+{
+   struct pvr_vi_deferred *def = pipeline->vi_deferred;
+   struct vk_vertex_input_state vi;
+   blake3_hash key;
+
+   memset(&vi, 0, sizeof(vi));
+   vi.bindings_valid = dyn_vi->bindings_valid;
+   vi.attributes_valid = dyn_vi->attributes_valid;
+   u_foreach_bit (b, vi.bindings_valid) {
+      vi.bindings[b].input_rate = dyn_vi->bindings[b].input_rate;
+      vi.bindings[b].divisor = dyn_vi->bindings[b].divisor;
+   }
+   u_foreach_bit (a, vi.attributes_valid)
+      vi.attributes[a] = dyn_vi->attributes[a];
+
+   _mesa_blake3_compute(&vi, sizeof(vi), key);
+
+   simple_mtx_lock(&def->mtx);
+   struct hash_entry *entry = _mesa_hash_table_search(def->variants, key);
+   simple_mtx_unlock(&def->mtx);
+
+   if (entry) {
+      *variant_out = ((struct pvr_vi_variant *)entry->data)->pipeline;
+      return VK_SUCCESS;
+   }
+
+   struct pvr_vi_variant *v = malloc(sizeof(*v));
+   if (!v)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   memcpy(v->key, key, sizeof(key));
+   VkResult result =
+      pvr_vi_variant_compile(device, pipeline, &vi, pass, &v->pipeline);
+   if (result != VK_SUCCESS) {
+      free(v);
+      return result;
+   }
+
+   simple_mtx_lock(&def->mtx);
+   entry = _mesa_hash_table_search(def->variants, key);
+   if (entry) {
+      /* Another recording thread compiled it first. */
+      pvr_graphics_pipeline_destroy(device, NULL, v->pipeline);
+      free(v);
+      v = entry->data;
+   } else {
+      _mesa_hash_table_insert(def->variants, v->key, v);
+   }
+   simple_mtx_unlock(&def->mtx);
+
+   *variant_out = v->pipeline;
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_graphics_pipeline_init(struct pvr_device *device,
                            struct vk_pipeline_cache *cache,
@@ -6404,6 +6735,19 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
     */
    if (state.rs && state.rs->rasterization_stream != 0 && !gfx_pipeline->gs.api)
       dynamic_state->rs.rasterizer_discard_enable = true;
+
+   /* Compiled at draw time, once the vertex input is known. */
+   if (BITSET_TEST(state.dynamic, MESA_VK_DYNAMIC_VI)) {
+      result = pvr_vi_deferred_create(device,
+                                      pCreateInfo,
+                                      allocator,
+                                      &state,
+                                      gfx_pipeline);
+      if (result != VK_SUCCESS)
+         goto err_pipeline_finish;
+
+      return VK_SUCCESS;
+   }
 
    /* A linked pipeline's vertex input lives in its library's state. */
    VkVertexInputBindingDescription vi_bindings[MESA_VK_MAX_VERTEX_BINDINGS];
@@ -6598,6 +6942,9 @@ static uint32_t pvr_get_executable_count(struct pvr_pipeline *pipeline)
    case PVR_PIPELINE_TYPE_GRAPHICS: {
       struct pvr_graphics_pipeline *const gfx_pipeline =
          to_pvr_graphics_pipeline(pipeline);
+
+      if (gfx_pipeline->vi_deferred)
+         break;
 
       exe_count = 1;
       if (gfx_pipeline->stage_indices[MESA_SHADER_FRAGMENT] != ~0)
