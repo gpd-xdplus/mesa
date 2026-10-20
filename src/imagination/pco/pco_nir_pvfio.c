@@ -203,9 +203,18 @@ static nir_def *pack_to_format(nir_builder *b,
          unsigned offset = desc->channel[u].shift % 32;
          unsigned size = desc->channel[u].size;
 
+         /* Out-of-range integers saturate rather than wrap. */
+         nir_def *value = input_comps[u];
+         if (size < 32 && desc->channel[u].type == UTIL_FORMAT_TYPE_SIGNED) {
+            value = nir_imax(b, value, nir_imm_intN_t(b, u_intN_min(size), value->bit_size));
+            value = nir_imin(b, value, nir_imm_intN_t(b, u_intN_max(size), value->bit_size));
+         } else if (size < 32) {
+            value = nir_umin(b, value, nir_imm_intN_t(b, u_uintN_max(size), value->bit_size));
+         }
+
          packed_comps[dword] = nir_bitfield_insert_imm(b,
                                                        packed_comps[dword],
-                                                       input_comps[u],
+                                                       value,
                                                        offset,
                                                        size);
       }
