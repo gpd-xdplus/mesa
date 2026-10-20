@@ -3218,6 +3218,7 @@ init_driver_workarounds(struct zink_screen *screen)
    }
    /* TODO: maybe compile multiple variants for different set counts for compact mode? */
    if (screen->info.props.limits.maxBoundDescriptorSets < ZINK_DESCRIPTOR_ALL_TYPES ||
+       zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
        zink_debug & (ZINK_DEBUG_COMPACT | ZINK_DEBUG_NOSHOBJ))
       screen->info.have_EXT_shader_object = false;
    /* EDS2 is only used with EDS1 */
@@ -4076,7 +4077,9 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
     * by default, 6 sets are used to provide more granular updating
     * in compact mode, a maximum of 4 sets are used, with like-types combined
     */
+   /* pvr fetches each bound set per stage; the GL path is tested compact. */
    if ((zink_debug & ZINK_DEBUG_COMPACT) ||
+       zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA ||
        screen->info.props.limits.maxBoundDescriptorSets < ZINK_MAX_DESCRIPTOR_SETS) {
       screen->desc_set_id[ZINK_DESCRIPTOR_TYPE_UNIFORMS] = 0;
       screen->desc_set_id[ZINK_DESCRIPTOR_TYPE_UBO] = 1;
