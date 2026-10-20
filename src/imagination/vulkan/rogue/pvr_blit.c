@@ -44,6 +44,8 @@
 #include "pvr_usc.h"
 #include "pvr_utrace.h"
 #include "util/bitscan.h"
+#include "util/format/format_utils.h"
+#include "util/format/u_format.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/u_dynarray.h"
@@ -477,10 +479,21 @@ end_cmd_blit_image2:
    PVR_TRACE_END_TRANSFER(cmd_buffer);
 }
 
+/* Copies of formats the texture unit cannot read go through raw texels. */
+static inline bool pvr_format_needs_raw_copy(VkFormat format)
+{
+   return !vk_format_is_depth_or_stencil(format) &&
+          !vk_format_is_compressed(format) &&
+          !pvr_arch_format_is_sampled(format);
+}
+
 static VkFormat pvr_get_copy_format(VkFormat format,
                                     VkImageAspectFlagBits aspect)
 {
    format = vk_format_get_plane_aspect_format(format, aspect);
+
+   if (pvr_format_needs_raw_copy(format))
+      return pvr_get_raw_copy_format(format);
 
    switch (format) {
    case VK_FORMAT_R8_SNORM:
@@ -1403,6 +1416,47 @@ static void pvr_calc_mip_level_extents(const struct pvr_image *image,
    extent_out->depth = MAX2(extent->depth >> mip_level, clamp);
 }
 
+/* A clear value packed into its texel; scaled formats take integer values. */
+static void pvr_pack_clear_texel(VkFormat format,
+                                 const VkClearColorValue *color,
+                                 uint8_t texel[static 16])
+{
+   const enum pipe_format pformat = vk_format_to_pipe_format(format);
+
+   if (format == VK_FORMAT_R4G4_UNORM_PACK8) {
+      texel[0] = _mesa_float_to_unorm(color->float32[0], 4) << 4 |
+                 _mesa_float_to_unorm(color->float32[1], 4);
+      return;
+   }
+
+   if (vk_format_is_scaled(format)) {
+      const struct util_format_description *desc =
+         vk_format_description(format);
+      uint64_t bits = 0;
+
+      for (unsigned k = 0; k < 4; k++) {
+         const unsigned c = desc->swizzle[k];
+         if (c >= desc->nr_channels)
+            continue;
+
+         const unsigned size = desc->channel[c].size;
+         const uint64_t value =
+            desc->channel[c].type == UTIL_FORMAT_TYPE_SIGNED
+               ? (uint64_t)CLAMP(color->int32[k], u_intN_min(size), u_intN_max(size))
+               : MIN2(color->uint32[k], u_uintN_max(size));
+         bits |= (value & BITFIELD64_MASK(size)) << desc->channel[c].shift;
+      }
+
+      memcpy(texel, &bits, vk_format_get_blocksize(format));
+      return;
+   }
+
+   if (util_format_is_pure_integer(pformat))
+      util_format_pack_rgba(pformat, texel, color->uint32, 1);
+   else
+      util_format_pack_rgba(pformat, texel, color->float32, 1);
+}
+
 static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
                                       const struct pvr_image *image,
                                       const VkClearColorValue *pColor,
@@ -1414,9 +1468,26 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t max_layers = psRange->baseArrayLayer + layer_count;
    VkFormat format = image->vk.format;
    const VkOffset3D offset = { 0 };
+   VkClearColorValue color = *pColor;
    VkExtent3D mip_extent;
 
    assert((psRange->baseArrayLayer + layer_count) <= image->vk.array_layers);
+
+   /* Clear a raw-copied format with its packed texel as raw channels; the
+    * fill writes nothing for normalized three-byte texels.
+    */
+   if (pvr_format_needs_raw_copy(format) ||
+       (vk_format_get_blocksize(format) == 3 && !vk_format_is_int(format))) {
+      uint8_t texel[16] = { 0 };
+
+      pvr_pack_clear_texel(format, pColor, texel);
+      format = pvr_get_raw_copy_format(format);
+      memset(&color, 0, sizeof(color));
+      util_format_unpack_rgba(vk_format_to_pipe_format(format),
+                              color.uint32,
+                              texel,
+                              1);
+   }
 
    for (uint32_t layer = psRange->baseArrayLayer; layer < max_layers; layer++) {
       const uint32_t level_count =
@@ -1440,7 +1511,7 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
             transfer_cmd->flags |= PVR_TRANSFER_CMD_FLAGS_FILL;
 
             for (uint32_t i = 0; i < ARRAY_SIZE(transfer_cmd->clear_color); i++)
-               transfer_cmd->clear_color[i].ui = pColor->uint32[i];
+               transfer_cmd->clear_color[i].ui = color.uint32[i];
 
             pvr_setup_transfer_surface(cmd_buffer->device,
                                        &transfer_cmd->dst,

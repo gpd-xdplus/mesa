@@ -316,6 +316,29 @@ pvr_vk_format_get_common_color_channel_count(VkFormat src_format,
    return count;
 }
 
+/* A plain colour format whose texel size has a raw copy format. */
+static inline bool pvr_format_is_raw_copyable(VkFormat vk_format)
+{
+   if (!vk_format_is_color(vk_format) || vk_format_is_compressed(vk_format) ||
+       vk_format_get_ycbcr_info(vk_format) ||
+       vk_format_description(vk_format)->layout != UTIL_FORMAT_LAYOUT_PLAIN)
+      return false;
+
+   switch (vk_format_get_blocksize(vk_format)) {
+   case 1:
+   case 2:
+   case 3:
+   case 4:
+   case 6:
+   case 8:
+   case 12:
+   case 16:
+      return true;
+   default:
+      return false;
+   }
+}
+
 #ifdef PVR_PER_ARCH
 
 struct pvr_format_table PVR_PER_ARCH(get_format_table)(void);
@@ -323,6 +346,9 @@ struct pvr_format_table PVR_PER_ARCH(get_format_table)(void);
 
 uint32_t PVR_PER_ARCH(get_tex_format)(VkFormat vk_format);
 #   define pvr_arch_get_tex_format PVR_PER_ARCH(get_tex_format)
+
+bool PVR_PER_ARCH(format_is_sampled)(VkFormat vk_format);
+#   define pvr_arch_format_is_sampled PVR_PER_ARCH(format_is_sampled)
 
 uint32_t PVR_PER_ARCH(get_tex_format_aspect)(VkFormat vk_format,
                                              VkImageAspectFlags aspect_mask);
