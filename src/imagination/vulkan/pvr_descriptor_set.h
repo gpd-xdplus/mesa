@@ -36,6 +36,8 @@ struct pvr_descriptor_set_layout_binding {
    unsigned offset; /** Offset within the descriptor set. */
    unsigned dynamic_buffer_idx;
    unsigned stride; /** Stride of each descriptor in this binding. */
+   /** Combined image samplers per element, one per shader-sampled plane. */
+   unsigned plane_count;
 };
 
 struct pvr_descriptor_set_layout {

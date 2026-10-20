@@ -231,6 +231,19 @@ VkResult pvr_CreateDescriptorSetLayout(
                  pvr_mutable_type_list(pCreateInfo, binding->binding))
             : pvr_descriptor_size(binding->descriptorType);
 
+      layout_binding->plane_count = 1;
+      if (binding_has_immutable_samplers(binding) &&
+          binding_has_combined_image_samplers(binding)) {
+         for (unsigned s = 0; s < binding->descriptorCount; ++s) {
+            VK_FROM_HANDLE(pvr_sampler,
+                           sampler,
+                           binding->pImmutableSamplers[s]);
+            layout_binding->plane_count =
+               MAX2(layout_binding->plane_count, sampler->plane_count);
+         }
+      }
+      layout_binding->stride *= layout_binding->plane_count;
+
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          layout_binding->offset = ~0;
          layout_binding->dynamic_buffer_idx = dynamic_buffer_idx;
