@@ -24,6 +24,7 @@
 #include "vk_util.h"
 #include "vk_log.h"
 #include "vk_memory.h"
+#include "vk_shader_module.h"
 
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/rogue_hw_utils.h"
@@ -207,6 +208,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_shader_fma = true,
       .KHR_shader_integer_dot_product = true,
       .KHR_shader_non_semantic_info = true,
+      .KHR_shader_maximal_reconvergence = true,
       .KHR_shader_relaxed_extended_instruction = true,
       .KHR_shader_subgroup_extended_types = true,
       .KHR_shader_subgroup_rotate = true,
@@ -282,6 +284,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_separate_stencil_usage = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_object = true,
+      .EXT_shader_module_identifier = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
       .EXT_shader_subgroup_vote = true,
@@ -494,6 +497,15 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.4 / VK_KHR_shader_subgroup_rotate */
       .shaderSubgroupRotate = true,
+
+      /* VK_KHR_shader_maximal_reconvergence */
+      .shaderMaximalReconvergence = true,
+
+      /* VK_KHR_shader_untyped_pointers */
+      .shaderUntypedPointers = true,
+
+      /* VK_EXT_shader_module_identifier */
+      .shaderModuleIdentifier = true,
       .shaderSubgroupRotateClustered = true,
 
       /* VK_KHR_shader_subgroup_uniform_control_flow */
@@ -1019,7 +1031,8 @@ static bool pvr_physical_device_get_properties(
                                      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
                                      VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
                                      VK_SUBGROUP_FEATURE_ROTATE_BIT |
-                                     VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
+                                     VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT |
+                                     VK_SUBGROUP_FEATURE_QUAD_BIT,
       .subgroupQuadOperationsInAllStages = false,
       .protectedNoFault = false,
 
@@ -1270,6 +1283,13 @@ static bool pvr_physical_device_get_properties(
       .resolveSrgbFormatAppliesTransferFunction = true,
       .resolveSrgbFormatSupportsTransferFunctionControl = false,
    };
+
+   /* VK_EXT_shader_module_identifier */
+   STATIC_ASSERT(sizeof(vk_shaderModuleIdentifierAlgorithmUUID) ==
+                 sizeof(properties->shaderModuleIdentifierAlgorithmUUID));
+   memcpy(properties->shaderModuleIdentifierAlgorithmUUID,
+          vk_shaderModuleIdentifierAlgorithmUUID,
+          sizeof(properties->shaderModuleIdentifierAlgorithmUUID));
 
    if (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) {
       snprintf(properties->deviceName,
