@@ -2483,6 +2483,72 @@ static bool pvr_pipeline_no_border_blend(const struct pvr_device *device,
    return false;
 }
 
+/* Dynamic rendering addresses colour outputs and on-chip input attachments
+ * by colour attachment; the rest of the input attachments use descriptors.
+ */
+static void
+pvr_fs_remap_local_read(nir_shader *nir,
+                        const struct vk_graphics_pipeline_state *state)
+{
+   const struct vk_color_attachment_location_state *cal = state->cal;
+   const struct vk_input_attachment_location_state *ial = state->ial;
+   bool dead = false;
+
+   if (cal && !vk_color_attachment_location_state_is_identity(cal)) {
+      NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, true);
+
+      nir_foreach_shader_out_variable_safe (var, nir) {
+         if (var->data.location < FRAG_RESULT_DATA0)
+            continue;
+
+         unsigned loc = var->data.location - FRAG_RESULT_DATA0;
+         unsigned att = ~0u;
+         for (unsigned j = 0; j < ARRAY_SIZE(cal->color_map); j++) {
+            if (cal->color_map[j] == loc)
+               att = j;
+         }
+
+         if (att == ~0u) {
+            var->data.mode = nir_var_shader_temp;
+            dead = true;
+         } else {
+            var->data.location = FRAG_RESULT_DATA0 + att;
+         }
+      }
+   }
+
+   if (ial) {
+      unsigned count = ial->color_attachment_count ==
+                             MESA_VK_COLOR_ATTACHMENT_COUNT_UNKNOWN
+                          ? ARRAY_SIZE(ial->color_map)
+                          : ial->color_attachment_count;
+
+      nir_foreach_variable_with_modes (var, nir, nir_var_image | nir_var_uniform) {
+         const struct glsl_type *type = glsl_without_array(var->type);
+         if (!glsl_type_is_image(type) ||
+             (glsl_get_sampler_dim(type) != GLSL_SAMPLER_DIM_SUBPASS &&
+              glsl_get_sampler_dim(type) != GLSL_SAMPLER_DIM_SUBPASS_MS))
+            continue;
+
+         unsigned idx = var->data.index;
+         unsigned att = NIR_VARIABLE_NO_INDEX;
+         if (idx != NIR_VARIABLE_NO_INDEX && idx != ial->depth_att &&
+             idx != ial->stencil_att && !glsl_type_is_array(var->type)) {
+            for (unsigned j = 0; j < count; j++) {
+               if (ial->color_map[j] == idx)
+                  att = j;
+            }
+         }
+         var->data.index = att;
+      }
+   }
+
+   if (dead) {
+      nir_fixup_deref_modes(nir);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_temp, NULL);
+   }
+}
+
 static void pvr_early_init_shader_data(pco_data *data,
                                        nir_shader *nir,
                                        const void *pCreateInfo,
@@ -3678,6 +3744,10 @@ static void pvr_graphics_state_hash(struct mesa_blake3 *ctx_ptr,
    _mesa_blake3_update(&ctx, state->dynamic, sizeof(state->dynamic));
    if (state->mv)
       PVR_HASH(&ctx, state->mv->view_mask);
+   if (state->cal)
+      PVR_HASH(&ctx, *state->cal);
+   if (state->ial)
+      PVR_HASH(&ctx, *state->ial);
    pvr_hash_render_pass(&ctx, info, state->rp);
 
    *ctx_ptr = ctx;
@@ -4685,6 +4755,9 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
          goto err_free_build_context;
 
    converted:
+      if (stage == MESA_SHADER_FRAGMENT && !pCreateInfo->renderPass)
+         pvr_fs_remap_local_read(nir_shaders[stage], state);
+
       pvr_early_init_shader_data(&shader_data[stage],
                                  nir_shaders[stage],
                                  pCreateInfo,
