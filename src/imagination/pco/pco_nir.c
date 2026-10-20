@@ -518,6 +518,9 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
       unsigned binding;
 
       nir_scalar scalar = nir_scalar_resolved(low->src[0].ssa, 0);
+      if (!nir_scalar_is_const(scalar))
+         return false;
+
       uint32_t packed_desc = nir_scalar_as_uint(scalar);
 
       pco_unpack_desc(packed_desc, &desc_set, &binding);
@@ -2092,6 +2095,28 @@ static bool widen_16bit_io(nir_builder *b,
    }
 }
 
+/* Before descriptor lowering; false if the index is not a direct one. */
+static bool
+ubo_desc_binding(nir_def *index, unsigned *desc_set, unsigned *binding)
+{
+   nir_scalar scalar = nir_scalar_resolved(index, 0);
+   if (!nir_scalar_is_intrinsic(scalar) ||
+       nir_scalar_intrinsic_op(scalar) != nir_intrinsic_load_vulkan_descriptor) {
+      return false;
+   }
+
+   nir_intrinsic_instr *load_vk_desc = nir_def_as_intrinsic(scalar.def);
+   nir_intrinsic_instr *vk_res_idx = nir_src_as_intrinsic(load_vk_desc->src[0]);
+   if (!vk_res_idx ||
+       vk_res_idx->intrinsic != nir_intrinsic_vulkan_resource_index) {
+      return false;
+   }
+
+   *desc_set = nir_intrinsic_desc_set(vk_res_idx);
+   *binding = nir_intrinsic_binding(vk_res_idx);
+   return true;
+}
+
 /* robustBufferAccess2: a load past the descriptor's range reads zero. */
 static bool lower_robust2_load(nir_builder *b,
                                nir_intrinsic_instr *intr,
@@ -2111,17 +2136,10 @@ static bool lower_robust2_load(nir_builder *b,
       return false;
 
    nir_def *index = intr->src[0].ssa;
-   if (ubo) {
-      nir_scalar scalar = nir_scalar_resolved(index, 0);
-      nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
-      nir_intrinsic_instr *vk_res_idx =
-         nir_src_as_intrinsic(load_vk_desc->src[0]);
-
-      if (is_inline_ubo(nir_intrinsic_desc_set(vk_res_idx),
-                        nir_intrinsic_binding(vk_res_idx),
-                        common)) {
-         return false;
-      }
+   unsigned desc_set, binding;
+   if (ubo && ubo_desc_binding(index, &desc_set, &binding) &&
+       is_inline_ubo(desc_set, binding, common)) {
+      return false;
    }
 
    b->cursor = nir_before_instr(&intr->instr);
@@ -2250,15 +2268,9 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
       if (!common->robust_buffer_access || common->robust_ubo2)
          return false;
 
-      nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
-      nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
-      assert(load_vk_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
-
-      nir_intrinsic_instr *vk_res_idx = nir_src_as_intrinsic(load_vk_desc->src[0]);
-      assert(vk_res_idx->intrinsic == nir_intrinsic_vulkan_resource_index);
-
-      unsigned desc_set = nir_intrinsic_desc_set(vk_res_idx);
-      unsigned binding = nir_intrinsic_binding(vk_res_idx);
+      unsigned desc_set, binding;
+      if (!ubo_desc_binding(intr->src[0].ssa, &desc_set, &binding))
+         return true;
 
       return !is_inline_ubo(desc_set, binding, common);
    }
