@@ -5550,6 +5550,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    state->render_pass_info.suspend = suspend;
    state->render_pass_info.resume = resume;
    state->render_pass_info.current_hw_subpass = -1;
+   state->render_pass_info.isp_userpass = 0;
+   state->dirty.isp_userpass = true;
 
    if (dr_info->hw_render.tile_buffers_count) {
       result = pvr_device_tile_buffer_ensure_cap(
@@ -13434,6 +13436,62 @@ PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cm
    return VK_SUCCESS;
 }
 
+static bool pvr_dep_writes_ds_for_ia(VkAccessFlags2 src, VkAccessFlags2 dst)
+{
+   const VkAccessFlags2 ds_write =
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+   const VkAccessFlags2 ia_read =
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+
+   return (src & ds_write) && (dst & ia_read);
+}
+
+/* A barrier inside dynamic rendering orders local reads: colour stays in the
+ * tile behind a new ISP user pass, depth/stencil is stored and reloaded.
+ */
+static void
+pvr_dynamic_render_barrier(struct pvr_cmd_buffer *cmd_buffer,
+                           const VkDependencyInfo *dep_info)
+{
+   struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
+   struct pvr_sub_cmd_gfx *const gfx = &state->current_sub_cmd->gfx;
+   const struct pvr_dynamic_render_info *dr_info = state->render_pass_info.dr_info;
+   bool ds = false;
+
+   for (uint32_t i = 0; i < dep_info->memoryBarrierCount; i++) {
+      const VkMemoryBarrier2 *b = &dep_info->pMemoryBarriers[i];
+      ds |= pvr_dep_writes_ds_for_ia(b->srcAccessMask, b->dstAccessMask);
+   }
+
+   for (uint32_t i = 0; i < dep_info->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *b = &dep_info->pImageMemoryBarriers[i];
+      if (b->subresourceRange.aspectMask &
+          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+         ds |= pvr_dep_writes_ds_for_ia(b->srcAccessMask, b->dstAccessMask);
+   }
+
+   ds &= dr_info && dr_info->hw_render.ds_attach_idx != VK_ATTACHMENT_UNUSED;
+
+   if (ds && !gfx->multiview_enabled) {
+      if (pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
+                                                       PVR_PIPELINE_STAGE_FRAG_BIT,
+                                                       PVR_PIPELINE_STAGE_FRAG_BIT) !=
+          VK_SUCCESS) {
+         mesa_loge("Failed to insert mid frag barrier event.");
+      }
+      return;
+   }
+
+   struct pvr_render_pass_info *rp_info = &state->render_pass_info;
+   if (rp_info->isp_userpass == ROGUE_CR_ISP_CTL_UPASS_START_SIZE_MAX)
+      pvr_insert_transparent_obj(cmd_buffer, gfx);
+
+   rp_info->isp_userpass =
+      (rp_info->isp_userpass + 1) & ROGUE_CR_ISP_CTL_UPASS_START_SIZE_MAX;
+   state->dirty.isp_userpass = true;
+}
+
 /* This is just enough to handle vkCmdPipelineBarrier().
  * TODO: Complete?
  */
@@ -13454,6 +13512,13 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (!render_pass && state->render_pass_info.dynamic_render &&
+       state->current_sub_cmd &&
+       state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+      pvr_dynamic_render_barrier(cmd_buffer, pDependencyInfo);
+      return;
+   }
 
    for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
       vk_src_stage_mask |= pDependencyInfo->pMemoryBarriers[i].srcStageMask;
