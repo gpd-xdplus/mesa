@@ -1601,6 +1601,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       if (onchip) {
          unsigned ia_idx = nir_src_comp_as_uint(intr->src[0], 3);
+         data->fs.uses.onchip_ia = true;
          nir_def *loaded_ia = nir_load_output(b,
                                               intr->def.num_components,
                                               intr->def.bit_size,
