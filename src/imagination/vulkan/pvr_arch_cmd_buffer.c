@@ -5993,6 +5993,13 @@ static inline void pvr_cmd_buffer_state_from_render_pass_inheritance(
    state->render_pass_info.subpass_idx = inheritance_info->subpass;
    state->render_pass_info.isp_userpass =
       pass->subpasses[inheritance_info->subpass].isp_userpass;
+
+   /* The depth bias unit follows the subpass's depth attachment. */
+   const uint32_t ds_idx =
+      pass->subpasses[inheritance_info->subpass].depth_stencil_attachment;
+   state->depth_format = ds_idx != VK_ATTACHMENT_UNUSED
+                            ? pass->attachments[ds_idx].vk_format
+                            : VK_FORMAT_UNDEFINED;
 }
 
 VkResult
