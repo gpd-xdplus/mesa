@@ -2633,6 +2633,9 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                        nir_metadata_control_flow,
                        NULL);
 
+   NIR_PASS(_, nir, pco_nir_remat_global_addresses);
+   NIR_PASS(_, nir, nir_opt_dce);
+
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, false);

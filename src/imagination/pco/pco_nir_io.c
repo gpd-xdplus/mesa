@@ -16,6 +16,7 @@
 #include "pco_builder.h"
 #include "pco_internal.h"
 #include "util/macros.h"
+#include "util/set.h"
 
 #include <assert.h>
 #include <stdbool.h>
@@ -378,6 +379,99 @@ bool pco_nir_lower_global_2x32(nir_shader *shader)
                                      lower_global_2x32,
                                      nir_metadata_control_flow,
                                      NULL);
+}
+
+/* Clones the ALU chain computing an address, up to a small budget. */
+static nir_def *clone_addr_chain(nir_builder *b, nir_def *def, unsigned depth,
+                                 unsigned *budget)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const) {
+      if (!*budget)
+         return def;
+      --*budget;
+      nir_instr *clone = nir_instr_clone(b->shader, instr);
+      nir_builder_instr_insert(b, clone);
+      return nir_instr_def(clone);
+   }
+
+   if (instr->type != nir_instr_type_alu || !depth || !*budget)
+      return def;
+
+   --*budget;
+   nir_alu_instr *alu = nir_instr_as_alu(nir_instr_clone(b->shader, instr));
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      /* Not inserted yet: its sources join the use lists on insertion. */
+      alu->src[i].src.ssa =
+         clone_addr_chain(b, alu->src[i].src.ssa, depth - 1, budget);
+   }
+
+   nir_builder_instr_insert(b, &alu->instr);
+   return &alu->def;
+}
+
+static int global_2x32_addr_src(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global_2x32:
+   case nir_intrinsic_global_atomic_2x32:
+   case nir_intrinsic_global_atomic_swap_2x32:
+      return 0;
+   case nir_intrinsic_store_global_2x32:
+      return 1;
+   default:
+      return -1;
+   }
+}
+
+/**
+ * \brief Recomputes a global address shared by several accesses next to each
+ * later access, so only its base stays live between them.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_remat_global_addresses(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl (impl, shader) {
+      struct set *seen = _mesa_pointer_set_create(NULL);
+      nir_builder b = nir_builder_create(impl);
+
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            int s = global_2x32_addr_src(intr);
+            if (s < 0)
+               continue;
+
+            nir_def *addr = intr->src[s].ssa;
+            if (nir_def_instr(addr)->type != nir_instr_type_alu ||
+                list_is_singular(&addr->uses))
+               continue;
+
+            if (!_mesa_set_search(seen, addr)) {
+               _mesa_set_add(seen, addr);
+               continue;
+            }
+
+            unsigned budget = 12;
+            b.cursor = nir_before_instr(instr);
+            nir_def *clone = clone_addr_chain(&b, addr, 5, &budget);
+            nir_src_rewrite(&intr->src[s], clone);
+            progress = true;
+         }
+      }
+
+      _mesa_set_destroy(seen, NULL);
+      nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
 }
 
 /**
