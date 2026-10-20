@@ -78,8 +78,6 @@ static const nir_shader_compiler_options nir_options = {
    .lower_extract_word = true,
    .lower_insert_byte = true,
    .lower_insert_word = true,
-   .lower_pack_64_2x32_split = true,
-   .lower_unpack_64_2x32_split = true,
 
    .lower_interpolate_at = true,
 
