@@ -946,6 +946,23 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             spill_index = ra_get_best_spill_node(ra_graph);
          }
 
+         /* Only unspillable vectors were coloured before the failure: spill
+          * the scalar that relieves the most interference instead.
+          */
+         if (spill_index == ~0 && !n) {
+            float best = 0.0f;
+            for (unsigned u = 0; u < num_ssas; ++u) {
+               if (BITSET_TEST(pinned, u) || !uses[u])
+                  continue;
+
+               float score = ra_debug_get_spill_benefit(ra_graph, u) / uses[u];
+               if (score > best) {
+                  best = score;
+                  spill_index = u;
+               }
+            }
+         }
+
          if (spill_index == ~0) {
             if (n)
                break;
