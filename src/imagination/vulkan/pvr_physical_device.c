@@ -296,6 +296,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_tooling_info = true,
       .EXT_transform_feedback = true,
       .EXT_vertex_attribute_divisor = true,
+      .EXT_vertex_input_dynamic_state = true,
       .EXT_zero_initialize_device_memory = true,
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
 #   if ANDROID_API_LEVEL >= 26
@@ -727,6 +728,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_shader_object */
       .shaderObject = true,
+
+      /* VK_EXT_vertex_input_dynamic_state */
+      .vertexInputDynamicState = true,
 
       /* VK_EXT_border_color_swizzle */
       .borderColorSwizzle = true,

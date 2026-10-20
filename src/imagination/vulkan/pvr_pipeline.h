@@ -20,6 +20,7 @@
 
 #include "pvr_common.h"
 #include "pvr_csb.h"
+#include "pvr_macros.h"
 #include "pvr_pds.h"
 #include "util/shader_stats.h"
 
@@ -177,10 +178,15 @@ struct pvr_tess_info {
    bool points;
 };
 
+struct pvr_vi_deferred;
+
 struct pvr_graphics_pipeline {
    struct pvr_pipeline base;
 
    struct vk_dynamic_graphics_state dynamic_state;
+
+   /* Dynamic vertex input: compiles nothing itself, draws bind a variant. */
+   struct pvr_vi_deferred *vi_deferred;
 
    /* Derived and other state */
    size_t stage_indices[MESA_SHADER_STAGES];
@@ -301,6 +307,19 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_pipeline,
                                base,
                                VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE)
+
+#ifdef PVR_PER_ARCH
+struct pvr_device;
+struct pvr_render_pass;
+
+/* The pipeline compiled for a dynamic vertex input pipeline's current one. */
+VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
+   struct pvr_device *device,
+   const struct pvr_graphics_pipeline *pipeline,
+   const struct vk_vertex_input_state *vi,
+   const struct pvr_render_pass *pass,
+   const struct pvr_graphics_pipeline **variant_out);
+#endif
 
 static inline struct pvr_compute_pipeline *
 to_pvr_compute_pipeline(struct pvr_pipeline *pipeline)
