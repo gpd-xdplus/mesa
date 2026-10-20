@@ -3258,6 +3258,8 @@ static void pvr_cmd_bind_graphics_pipeline(
    struct pvr_cmd_buffer *const cmd_buffer)
 {
    cmd_buffer->state.gfx_pipeline = gfx_pipeline;
+   cmd_buffer->state.gfx_vi_pipeline =
+      gfx_pipeline->vi_deferred ? gfx_pipeline : NULL;
    cmd_buffer->state.dirty.gfx_pipeline_binding = true;
 
    vk_cmd_set_dynamic_graphics_state(&cmd_buffer->vk,
@@ -3320,6 +3322,46 @@ void PVR_PER_ARCH(CmdBindShadersEXT)(VkCommandBuffer commandBuffer,
    }
 }
 
+/* A pipeline with dynamic vertex input draws through the variant compiled
+ * for the current vertex input.
+ */
+static bool pvr_cmd_flush_vi_variant(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd_buffer->vk.dynamic_graphics_state;
+   const struct pvr_graphics_pipeline *pipeline = state->gfx_vi_pipeline;
+   const struct pvr_graphics_pipeline *variant;
+
+   if (!pipeline || !state->gfx_pipeline)
+      return true;
+
+   if (state->gfx_pipeline != pipeline &&
+       !BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI))
+      return true;
+
+   const struct pvr_render_pass *pass =
+      state->render_pass_info.dynamic_render ? NULL
+                                             : state->render_pass_info.pass;
+   VkResult result =
+      PVR_PER_ARCH(graphics_pipeline_vi_variant)(cmd_buffer->device,
+                                                 pipeline,
+                                                 dyn->vi,
+                                                 pass,
+                                                 &variant);
+   if (result != VK_SUCCESS) {
+      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+      return false;
+   }
+
+   if (state->gfx_pipeline != variant) {
+      state->gfx_pipeline = variant;
+      state->dirty.gfx_pipeline_binding = true;
+   }
+
+   return true;
+}
+
 /* With shader objects bound, binds the pipeline for them and the current
  * state before a draw.
  */
@@ -3328,8 +3370,13 @@ static bool pvr_cmd_flush_shader_objects(struct pvr_cmd_buffer *cmd_buffer)
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VkPipeline handle;
 
+   /* vkCmdSetVertexInputEXT sets strides the PDS data section holds. */
+   if (BITSET_TEST(cmd_buffer->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_VI_BINDING_STRIDES))
+      state->dirty.vertex_bindings = true;
+
    if (!state->so.gfx_active)
-      return true;
+      return pvr_cmd_flush_vi_variant(cmd_buffer);
 
    VkResult result =
       PVR_PER_ARCH(cmd_shader_object_pipeline)(cmd_buffer, &handle);

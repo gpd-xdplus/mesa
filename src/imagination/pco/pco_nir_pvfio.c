@@ -1076,9 +1076,16 @@ static bool lower_pvi(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    assert(nir_src_as_uint(*offset) == 0);
 
    nir_def *attrib = state->attribs[location - VERT_ATTRIB_GENERIC0];
-   assert(attrib);
 
    b->cursor = nir_before_instr(&intr->instr);
+
+   /* An input with no attribute reads zero (defaultVertexAttributeValue). */
+   if (!attrib) {
+      nir_def_replace(&intr->def,
+                      nir_imm_zero(b, num_comps, intr->def.bit_size));
+      return true;
+   }
+
    attrib = nir_channels(b, attrib, BITFIELD_RANGE(start_comp, num_comps));
 
    /* A 16-bit load not yet widened (the tessellation VS) keeps its size. */
