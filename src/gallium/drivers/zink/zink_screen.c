@@ -791,7 +791,9 @@ zink_init_screen_caps(struct zink_screen *screen)
 #if defined(MVK_VERSION)
    caps->fbfetch = 0;
 #else
-   caps->fbfetch = screen->info.have_KHR_dynamic_rendering_local_read;
+   /* One fetched target gives GLES no fetch extension on pvr, only a slower blend. */
+   caps->fbfetch = screen->info.have_KHR_dynamic_rendering_local_read &&
+                   zink_driverid(screen) != VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA;
 #endif
    caps->fbfetch_coherent = caps->fbfetch && screen->info.have_EXT_rasterization_order_attachment_access;
    /* Advanced ops go in pipeline state; the dynamic blend equation cannot carry them. */
