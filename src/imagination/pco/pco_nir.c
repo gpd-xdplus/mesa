@@ -11,6 +11,7 @@
  */
 
 #include "nir/nir_builder.h"
+#include "nir/nir_builtin_builder.h"
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_xfb_info.h"
 #include "pco.h"
@@ -2378,6 +2379,40 @@ static bool licm_tex_state_filter(nir_instr *instr,
    return dominates_exit || is_tex_state_derived(instr, 4);
 }
 
+/* The TPU has no minimum-LOD clamp: apply it to an explicit LOD instead. */
+static bool lower_tex_min_lod(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0)
+      return false;
+
+   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+       tex->op != nir_texop_txl)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *lod;
+   if (tex->op == nir_texop_txl) {
+      lod = nir_steal_tex_src(tex, nir_tex_src_lod);
+   } else {
+      lod = nir_get_texture_lod(b, tex);
+
+      /* The query carries no comparator. */
+      nir_alu_instr *chan = nir_def_as_alu(lod);
+      nir_def_as_tex(chan->src[0].src.ssa)->is_shadow = false;
+      nir_def *bias = nir_steal_tex_src(tex, nir_tex_src_bias);
+      if (bias)
+         lod = nir_fadd(b, lod, nir_f2fN(b, bias, lod->bit_size));
+   }
+
+   nir_def *min_lod = nir_steal_tex_src(tex, nir_tex_src_min_lod);
+   lod = nir_fmax(b, lod, nir_f2fN(b, min_lod, lod->bit_size));
+
+   nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
+   tex->op = nir_texop_txl;
+   return true;
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -2555,9 +2590,16 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, pco_nir_lower_atomics, data, ctx);
    NIR_PASS(_,
             nir,
+            nir_shader_tex_pass,
+            lower_tex_min_lod,
+            nir_metadata_control_flow,
+            NULL);
+   NIR_PASS(_,
+            nir,
             nir_lower_tex,
             &(nir_lower_tex_options){
                .lower_txd_cube_map = true,
+               .lower_txd_clamp = true,
                .lower_tg4_offsets = true,
             });
    NIR_PASS(_, nir, pco_nir_lower_tex_border, data);

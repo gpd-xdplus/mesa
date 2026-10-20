@@ -363,7 +363,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderInt64 = true,
       .shaderInt16 = true,
       .shaderResourceResidency = false,
-      .shaderResourceMinLod = false,
+      .shaderResourceMinLod = true,
       .sparseBinding = false,
       .sparseResidencyBuffer = false,
       .sparseResidencyImage2D = false,
