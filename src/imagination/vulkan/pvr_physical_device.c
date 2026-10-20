@@ -224,6 +224,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_4444_formats = true,
       .EXT_blend_operation_advanced = true,
       .EXT_border_color_swizzle = true,
+      .EXT_host_image_copy = true,
       .EXT_image_robustness = true,
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
@@ -477,6 +478,9 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = true,
       .robustImageAccess2 = false,
+
+      /* Vulkan 1.4 / VK_EXT_host_image_copy */
+      .hostImageCopy = true,
 
       /* VK_EXT_image_robustness */
       .robustImageAccess = true,
@@ -1221,6 +1225,31 @@ static bool pvr_physical_device_get_properties(
                dev_info->ident.public_name);
    }
 
+   /* Layouts change nothing in memory, so every one allows host copies. */
+   static const VkImageLayout host_copy_layouts[] = {
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      VK_IMAGE_LAYOUT_PREINITIALIZED,
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+   };
+   properties->pCopySrcLayouts = (VkImageLayout *)host_copy_layouts;
+   properties->copySrcLayoutCount = ARRAY_SIZE(host_copy_layouts);
+   properties->pCopyDstLayouts = (VkImageLayout *)host_copy_layouts;
+   properties->copyDstLayoutCount = ARRAY_SIZE(host_copy_layouts);
+   properties->identicalMemoryTypeRequirements = true;
+
    return true;
 }
 
@@ -1315,6 +1344,11 @@ pvr_physical_device_setup_uuids(struct pvr_physical_device *const pdevice)
    memcpy(pdevice->vk.properties.shaderBinaryUUID,
           pdevice->cache_uuid,
           sizeof(pdevice->vk.properties.shaderBinaryUUID));
+
+   /* Twiddling follows the core, like the device UUID. */
+   memcpy(pdevice->vk.properties.optimalTilingLayoutUUID,
+          pdevice->device_uuid,
+          sizeof(pdevice->vk.properties.optimalTilingLayoutUUID));
 }
 
 static bool pvr_device_is_conformant(const struct pvr_device_info *info)

@@ -46,6 +46,7 @@ pvr_files = files(
   'pvr_dump_bo.c',
   'pvr_free_list.c',
   'pvr_formats.c',
+  'pvr_host_copy.c',
   'pvr_image.c',
   'pvr_instance.c',
   'pvr_nir_lower_ycbcr.c',

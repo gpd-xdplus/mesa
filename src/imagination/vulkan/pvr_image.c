@@ -666,6 +666,9 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       if (result != VK_SUCCESS)
          goto err_unbind;
 
+      image->host_mem = mem;
+      image->host_offset = offset + image->import_offset;
+
       pvr_set_bind_status(pBindInfos[i].pNext, VK_SUCCESS);
       continue;
 
@@ -711,6 +714,11 @@ void pvr_GetImageSubresourceLayout2(VkDevice device,
    pvr_get_image_subresource_layout(image,
                                     &pSubresource->imageSubresource,
                                     &pLayout->subresourceLayout);
+
+   VkSubresourceHostMemcpySize *memcpy_size =
+      vk_find_struct(pLayout->pNext, SUBRESOURCE_HOST_MEMCPY_SIZE);
+   if (memcpy_size)
+      memcpy_size->size = pLayout->subresourceLayout.size;
 }
 
 void pvr_GetDeviceImageSubresourceLayout(

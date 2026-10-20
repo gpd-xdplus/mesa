@@ -325,6 +325,17 @@ struct pvr_device_memory {
    pvr_dev_addr_t dev_addr;
 };
 
+VkResult pvr_device_memory_host_map(struct pvr_device *device,
+                                    struct pvr_device_memory *mem,
+                                    uint8_t **map);
+void pvr_device_memory_host_unmap(struct pvr_device *device,
+                                  struct pvr_device_memory *mem);
+void pvr_device_memory_host_sync(struct pvr_device *device,
+                                 struct pvr_device_memory *mem,
+                                 VkDeviceSize offset,
+                                 VkDeviceSize size,
+                                 bool to_cpu);
+
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
                                vk.base,
                                VkDeviceMemory,

@@ -647,6 +647,41 @@ VkResult pvr_MapMemory2(VkDevice _device,
    return VK_SUCCESS;
 }
 
+VkResult pvr_device_memory_host_map(struct pvr_device *device,
+                                    struct pvr_device_memory *mem,
+                                    uint8_t **map)
+{
+   simple_mtx_lock(&pvr_host_map_mtx);
+   VkResult result = device->ws->ops->buffer_map(mem->bo, NULL);
+   *map = mem->bo->map;
+   simple_mtx_unlock(&pvr_host_map_mtx);
+
+   return result;
+}
+
+void pvr_device_memory_host_unmap(struct pvr_device *device,
+                                  struct pvr_device_memory *mem)
+{
+   simple_mtx_lock(&pvr_host_map_mtx);
+   device->ws->ops->buffer_unmap(mem->bo, false);
+   simple_mtx_unlock(&pvr_host_map_mtx);
+}
+
+/* Only the HOST_CACHED type needs cleaning or invalidating. */
+void pvr_device_memory_host_sync(struct pvr_device *device,
+                                 struct pvr_device_memory *mem,
+                                 VkDeviceSize offset,
+                                 VkDeviceSize size,
+                                 bool to_cpu)
+{
+   const VkMemoryType *type =
+      &device->pdevice->memory.memoryTypes[mem->vk.memory_type_index];
+
+   if (device->ws->ops->buffer_sync &&
+       (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+      device->ws->ops->buffer_sync(mem->bo, offset, size, to_cpu, true);
+}
+
 VkResult pvr_UnmapMemory2(VkDevice _device,
                           const VkMemoryUnmapInfo *pMemoryUnmapInfo)
 {
