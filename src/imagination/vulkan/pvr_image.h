@@ -48,6 +48,14 @@ struct pvr_image_plane {
    VkDeviceSize offset;
 
    struct pvr_mip_level mip_levels[14];
+
+   /* A disjoint image's planes 1 and 2 are bound here; plane 0 is the image's
+    * own binding.
+    */
+   struct pvr_winsys_vma *vma;
+   pvr_dev_addr_t dev_addr;
+   struct pvr_device_memory *host_mem;
+   VkDeviceSize host_offset;
 };
 
 struct pvr_image {
@@ -80,7 +88,46 @@ struct pvr_image {
     * 16-bit depth with stencil.
     */
    bool d16s8;
+
+   /* Each plane is bound on its own, at offset 0 of its memory. */
+   bool disjoint;
 };
+
+/* The address a plane's offsets are relative to. */
+static inline pvr_dev_addr_t pvr_image_plane_base(const struct pvr_image *image,
+                                                  unsigned plane)
+{
+   return image->disjoint && plane ? image->planes[plane].dev_addr
+                                   : image->dev_addr;
+}
+
+static inline pvr_dev_addr_t pvr_image_plane_addr(const struct pvr_image *image,
+                                                  unsigned plane)
+{
+   return PVR_DEV_ADDR_OFFSET(pvr_image_plane_base(image, plane),
+                              image->planes[plane].offset);
+}
+
+/* Bytes of memory one plane of a disjoint image is bound to. */
+static inline VkDeviceSize
+pvr_image_plane_bind_size(const struct pvr_image *image, unsigned plane)
+{
+   return image->planes[plane].offset + image->planes[plane].size;
+}
+
+static inline struct pvr_device_memory *
+pvr_image_plane_host_mem(const struct pvr_image *image, unsigned plane)
+{
+   return image->disjoint && plane ? image->planes[plane].host_mem
+                                   : image->host_mem;
+}
+
+static inline VkDeviceSize
+pvr_image_plane_host_offset(const struct pvr_image *image, unsigned plane)
+{
+   return image->disjoint && plane ? image->planes[plane].host_offset
+                                   : image->host_offset;
+}
 
 /* Gets the first plane and asserts we only have one plane. For use in areas
  * where we never want to deal with multiplanar images.

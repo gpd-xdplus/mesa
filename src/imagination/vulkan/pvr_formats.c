@@ -324,7 +324,8 @@ pvr_get_ycbcr_format_features2(struct pvr_physical_device *pdevice,
             VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
 
    flags |= VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
-            VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
+            VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT |
+            VK_FORMAT_FEATURE_2_DISJOINT_BIT;
 
    if (flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
       flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
@@ -345,9 +346,12 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    if (pvr_ycbcr_format_is_sw(vk_format))
       return pvr_get_ycbcr_format_features2(pdevice, vk_format);
 
-   /* X6/X4 formats: sampled and copied, never rendered or stored to. */
+   /* X6/X4 formats: sampled and copied, never rendered or stored to. The
+    * 64-bit 4PACK16 copies wrongly.
+    */
    const VkFormat view_format = pvr_ycbcr_plane_view_format(vk_format);
-   if (view_format != vk_format && pvr_format_is_raw_copyable(vk_format)) {
+   if (view_format != vk_format && pvr_format_is_raw_copyable(vk_format) &&
+       vk_format != VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16) {
       return pvr_get_image_format_features2(pdevice, view_format, vk_tiling) &
              (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
               VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
@@ -478,6 +482,11 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    if ((flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) && !ycbcr_info &&
        !vk_format_is_compressed(vk_format))
       flags |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+
+   /* The chroma planes are sampled from absolute addresses. */
+   if ((flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) && ycbcr_info &&
+       ycbcr_info->n_planes > 1)
+      flags |= VK_FORMAT_FEATURE_2_DISJOINT_BIT;
 
    return flags;
 }
@@ -757,8 +766,7 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       goto err_unsupported_format;
    }
 
-   if (sw_ycbcr && (info->type != VK_IMAGE_TYPE_2D ||
-                    (info->flags & VK_IMAGE_CREATE_DISJOINT_BIT))) {
+   if (sw_ycbcr && info->type != VK_IMAGE_TYPE_2D) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
    }
@@ -784,7 +792,9 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
 
    tiling_features2 =
       pvr_get_image_format_features2(pdevice, info->format, tiling);
-   if (tiling_features2 == 0) {
+   if (tiling_features2 == 0 ||
+       ((info->flags & VK_IMAGE_CREATE_DISJOINT_BIT) &&
+        !(tiling_features2 & VK_FORMAT_FEATURE_2_DISJOINT_BIT))) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
    }
