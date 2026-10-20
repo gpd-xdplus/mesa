@@ -1536,6 +1536,13 @@ static bool is_64bit_subgroup_op(const nir_intrinsic_instr *intr,
    return false;
 }
 
+static bool is_int_atomic(const nir_instr *instr, UNUSED const void *data)
+{
+   nir_atomic_op op = nir_intrinsic_atomic_op(nir_instr_as_intrinsic(instr));
+   return op != nir_atomic_op_fadd && op != nir_atomic_op_fmin &&
+          op != nir_atomic_op_fmax;
+}
+
 /**
  * \brief Runs pre-processing passes on a NIR shader.
  *
@@ -2491,6 +2498,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_lower_explicit_io,
             nir_var_mem_push_const | nir_var_mem_shared,
             nir_address_format_32bit_offset);
+
+   /* Float atomics have no hardware op: compare-and-swap loops. */
+   NIR_PASS(_, nir, nir_lower_atomics, is_int_atomic);
    NIR_PASS(_,
             nir,
             nir_lower_io_to_scalar,
