@@ -59,6 +59,10 @@ struct pvr_image {
    /* Device address the image is mapped to in device virtual address space */
    pvr_dev_addr_t dev_addr;
 
+   /* The memory and offset the image is bound at, for host copies. */
+   struct pvr_device_memory *host_mem;
+   VkDeviceSize host_offset;
+
    enum pvr_memlayout memlayout;
 
    VkDeviceSize alignment;
