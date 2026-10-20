@@ -718,6 +718,13 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       }
    }
 
+   /* Host copies address arrays and 3D images wrongly: 2D, one layer. */
+   if ((usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+       info->type == VK_IMAGE_TYPE_3D) {
+      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      goto err_unsupported_format;
+   }
+
    if (info->type == VK_IMAGE_TYPE_3D) {
       const VkImageUsageFlags transfer_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -785,8 +792,10 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    }
 
-   if (usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT)
+   if (usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) {
       pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      pImageFormatProperties->maxArrayLayers = 1;
+   }
 
    switch (info->type) {
    case VK_IMAGE_TYPE_1D:
