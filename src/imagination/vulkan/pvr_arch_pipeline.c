@@ -76,6 +76,7 @@
 #include "vk_format.h"
 #include "vk_graphics_state.h"
 #include "vk_log.h"
+#include "vk_nir_convert_ycbcr.h"
 #include "vk_object.h"
 #include "vk_pipeline_cache.h"
 #include "vk_pipeline_layout.h"
@@ -589,6 +590,8 @@ static void pvr_postprocess_shader_data(pco_data *data,
 struct lower_ycbcr_state {
    uint32_t set_layout_count;
    struct vk_descriptor_set_layout *const *set_layouts;
+   /* Conversions of the formats converted in the shader, or the rest. */
+   bool sw;
 };
 
 static const struct vk_ycbcr_conversion_state *
@@ -615,9 +618,14 @@ lookup_ycbcr_conversion(const void *_state,
    const struct pvr_sampler *sampler =
       bind_layout->immutable_samplers[array_index];
 
-   return sampler && sampler->vk.ycbcr_conversion
-             ? &sampler->vk.ycbcr_conversion->state
-             : NULL;
+   if (!sampler || !sampler->vk.ycbcr_conversion)
+      return NULL;
+
+   const struct vk_ycbcr_conversion_state *conversion =
+      &sampler->vk.ycbcr_conversion->state;
+
+   return pvr_ycbcr_format_is_sw(conversion->format) == state->sw ? conversion
+                                                                  : NULL;
 }
 
 /******************************************************************************
@@ -2126,6 +2134,8 @@ static void pvr_init_descriptors(pco_data *data,
 
          binding_data->is_inline_ubo = layout_binding->type ==
                                        VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+
+         binding_data->ycbcr_planes = layout_binding->plane_count;
       }
    }
 }
@@ -2311,13 +2321,15 @@ static void pvr_setup_descriptors(pco_data *data,
          if (layout_binding->offset == ~0)
             continue;
 
+         /* Shaders index a YCbCr binding's planes as elements. */
          binding_data->range = (pco_range){
             .start = desc_set_range->start +
                      (layout_binding->offset / sizeof(uint32_t)),
             .count =
                (layout_binding->stride * layout_binding->descriptor_count) /
                sizeof(uint32_t),
-            .stride = layout_binding->stride / sizeof(uint32_t),
+            .stride = layout_binding->stride /
+                      MAX2(layout_binding->plane_count, 1) / sizeof(uint32_t),
          };
       }
    }
@@ -5050,6 +5062,16 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
          .set_layout_count = layout->set_count,
          .set_layouts = layout->set_layouts,
       };
+      const struct lower_ycbcr_state ycbcr_sw_state = {
+         .set_layout_count = layout->set_count,
+         .set_layouts = layout->set_layouts,
+         .sw = true,
+      };
+      NIR_PASS(_,
+               nir_shaders[stage],
+               nir_vk_lower_ycbcr_tex,
+               lookup_ycbcr_conversion,
+               &ycbcr_sw_state);
       NIR_PASS(_,
                nir_shaders[stage],
                nir_pvr_lower_ycbcr_tex,
@@ -5557,6 +5579,16 @@ pvr_compute_pipeline_build(struct pvr_device *const device,
       .set_layout_count = layout->set_count,
       .set_layouts = layout->set_layouts,
    };
+   const struct lower_ycbcr_state ycbcr_sw_state = {
+      .set_layout_count = layout->set_count,
+      .set_layouts = layout->set_layouts,
+      .sw = true,
+   };
+   NIR_PASS(_,
+            nir,
+            nir_vk_lower_ycbcr_tex,
+            lookup_ycbcr_conversion,
+            &ycbcr_sw_state);
    NIR_PASS(_,
             nir,
             nir_pvr_lower_ycbcr_tex,

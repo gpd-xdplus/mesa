@@ -56,6 +56,16 @@ pvr_sampler_get_hw_addr_mode_from_vk(VkSamplerAddressMode addr_mode)
    }
 }
 
+static void pvr_sampler_word0_set_filter(void *word, uint32_t filter)
+{
+   struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0;
+
+   ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(word, &word0);
+   word0.minfilter = filter;
+   word0.magfilter = filter;
+   ROGUE_TEXSTATE_SAMPLER_WORD0_pack(word, &word0);
+}
+
 VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
                                      const VkSamplerCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -79,6 +89,10 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
 
    mag_filter = pCreateInfo->magFilter;
    min_filter = pCreateInfo->minFilter;
+
+   const bool sw_ycbcr =
+      sampler->vk.ycbcr_conversion &&
+      pvr_ycbcr_format_is_sw(sampler->vk.ycbcr_conversion->state.format);
 
    /* A D16S8 view samples D24S8 texels; its border is laid out the same. */
    if (sampler->vk.format == VK_FORMAT_D16_UNORM_S8_UINT)
@@ -260,7 +274,7 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          word.non_normalized_coords = true;
 
       /* These fields overlap with plane addresses on rogue */
-      if (sampler->vk.ycbcr_conversion) {
+      if (sampler->vk.ycbcr_conversion && !sw_ycbcr) {
          word.bordercolor_index = 0;
          word.addrmode_w = ROGUE_TEXSTATE_ADDRMODE_REPEAT;
       }
@@ -276,7 +290,7 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
     * them whilst writing descriptor sets. We assert here that none of the
     * bits that overlap with plane addresses are set.
     */
-   if (sampler->vk.ycbcr_conversion) {
+   if (sampler->vk.ycbcr_conversion && !sw_ycbcr) {
       uint64_t yuv_word0_addr_mask = 0;
       pvr_csb_pack (&yuv_word0_addr_mask, TEXSTATE_SAMPLER_WORD0, word) {
          word.texaddr_plane2_lo = PVR_DEV_ADDR(~0);
@@ -358,6 +372,22 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    ROGUE_TEXSTATE_SAMPLER_WORD0_pack(&sampler->descriptor.fetch_words[0],
                                      &word0);
    sampler->descriptor.fetch_words[1] = sampler->descriptor.words[1];
+
+   sampler->plane_count = 1;
+   if (sw_ycbcr) {
+      const struct vk_ycbcr_conversion_state *conv =
+         &sampler->vk.ycbcr_conversion->state;
+      const uint32_t chroma_filter =
+         pvr_sampler_get_hw_filter_from_vk(&device->pdevice->dev_info,
+                                           conv->chroma_filter);
+      struct pvr_sampler_descriptor *chroma = &sampler->chroma_descriptor;
+
+      sampler->plane_count = vk_format_get_plane_count(conv->format);
+      *chroma = sampler->descriptor;
+      pvr_sampler_word0_set_filter(chroma->words, chroma_filter);
+      pvr_sampler_word0_set_filter(chroma->border0_words, chroma_filter);
+      pvr_sampler_word0_set_filter(chroma->lod0_words, chroma_filter);
+   }
 
    *pSampler = pvr_sampler_to_handle(sampler);
 
