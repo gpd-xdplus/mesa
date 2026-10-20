@@ -4414,6 +4414,10 @@ lowered:
             provoking_last);
    NIR_PASS(_, gs_copy, pvr_nir_outputs_to_vars, templates);
 
+   /* As a vertex shader it writes its outputs once, as stream 0 does. */
+   nir_foreach_shader_out_variable (var, gs_copy)
+      var->data.stream = 0;
+
    NIR_PASS(_,
             pre_gs,
             pvr_nir_lower_tess_sysvals,
