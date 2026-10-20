@@ -75,6 +75,11 @@ struct pvr_image {
 
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   /* D16_UNORM_S8_UINT, stored as D24_UNORM_S8_UINT: the ZLS has no packed
+    * 16-bit depth with stencil.
+    */
+   bool d16s8;
 };
 
 /* Gets the first plane and asserts we only have one plane. For use in areas

@@ -88,6 +88,16 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    image = pvr_image_view_get_image(iview);
    const struct pvr_image_plane *plane;
 
+   /* Views of an emulated D16S8 image address its D24S8 texels. */
+   if (image->d16s8) {
+      if (iview->vk.format == VK_FORMAT_D16_UNORM_S8_UINT)
+         iview->vk.format = VK_FORMAT_D24_UNORM_S8_UINT;
+      if (iview->vk.view_format == VK_FORMAT_D16_UNORM_S8_UINT)
+         iview->vk.view_format = VK_FORMAT_D24_UNORM_S8_UINT;
+      else if (iview->vk.view_format == VK_FORMAT_D16_UNORM)
+         iview->vk.view_format = VK_FORMAT_X8_D24_UNORM_PACK32;
+   }
+
    const struct vk_format_ycbcr_info *ycbcr_image =
       vk_format_get_ycbcr_info(image->vk.format);
    const struct vk_format_ycbcr_info *ycbcr_iview =
@@ -122,8 +132,9 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.addr = image->dev_addr;
 
    /* An external-format (YCbCr AHB) view is created with no format. */
-   info.format = pCreateInfo->format != VK_FORMAT_UNDEFINED ? pCreateInfo->format
-                                                           : iview->vk.format;
+   info.format = pCreateInfo->format != VK_FORMAT_UNDEFINED && !image->d16s8
+                    ? pCreateInfo->format
+                    : iview->vk.format;
    info.layer_size = plane->layer_size;
 
    /* A view of one plane starts at that plane, at its own resolution. */

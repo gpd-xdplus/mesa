@@ -531,6 +531,11 @@ void pvr_image_init(struct pvr_device *device,
 {
    unsigned pbe_stride_align = get_pbe_stride_align(&device->pdevice->dev_info);
 
+   if (image->vk.format == VK_FORMAT_D16_UNORM_S8_UINT) {
+      image->vk.format = VK_FORMAT_D24_UNORM_S8_UINT;
+      image->d16s8 = true;
+   }
+
    image->plane_count = vk_format_get_plane_count(image->vk.format);
    image->alignment = device->pdevice->ws->page_size;
 

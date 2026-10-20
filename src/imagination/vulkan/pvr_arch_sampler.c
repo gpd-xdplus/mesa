@@ -80,6 +80,10 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    mag_filter = pCreateInfo->magFilter;
    min_filter = pCreateInfo->minFilter;
 
+   /* A D16S8 view samples D24S8 texels; its border is laid out the same. */
+   if (sampler->vk.format == VK_FORMAT_D16_UNORM_S8_UINT)
+      sampler->vk.format = VK_FORMAT_D24_UNORM_S8_UINT;
+
    /* Without enhanced border colours the TPU decodes a compressed texture's
     * border as one block of its format, which cannot hold every colour. Sample
     * with the exact white and black borders instead and blend in the shader.
