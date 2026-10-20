@@ -175,6 +175,18 @@ static void pvr_host_copy_region(const struct pvr_image *image,
       vk_image_subresource_layer_count(&image->vk, &region->subres);
    const uint32_t level = region->subres.mipLevel;
 
+   /* Packed depth/stencil: an aspect is part of each texel; depth sits in
+    * the low bytes, stencil in the byte after it.
+    */
+   const bool packed_ds = vk_format_has_depth(image->vk.format) &&
+                          vk_format_has_stencil(image->vk.format);
+   const uint32_t img_bs =
+      packed_ds ? vk_format_get_blocksize(image->vk.format) : bs;
+   const bool stencil = region->subres.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT;
+   const uint32_t sub_off = packed_ds && stencil ? (img_bs == 4 ? 3 : 4) : 0;
+   const uint32_t sub_len =
+      packed_ds ? (stencil ? 1 : (img_bs == 4 ? 3 : 4)) : bs;
+
    if (flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
       const uint32_t size = plane->mip_levels[level].size;
 
@@ -211,7 +223,7 @@ static void pvr_host_copy_region(const struct pvr_image *image,
          for (uint32_t y = 0; y < h; y++) {
             uint8_t *mem_row = mem_slice + (uint64_t)y * layout->row_stride_B;
 
-            if (image->memlayout == PVR_MEMLAYOUT_LINEAR) {
+            if (image->memlayout == PVR_MEMLAYOUT_LINEAR && !packed_ds) {
                uint8_t *img = img_map + pvr_host_block_offset(image,
                                                               plane,
                                                               level,
@@ -235,11 +247,15 @@ static void pvr_host_copy_region(const struct pvr_image *image,
                                                               x0 + x,
                                                               y0 + y,
                                                               region->offset.z + z,
-                                                              bs);
-               if (to_image)
-                  memcpy(img, mem_row + (size_t)x * bs, bs);
-               else
-                  memcpy(mem_row + (size_t)x * bs, img, bs);
+                                                              img_bs) +
+                              sub_off;
+               uint8_t *texel = mem_row + (size_t)x * bs;
+               if (to_image) {
+                  memcpy(img, texel, sub_len);
+               } else {
+                  memset(texel, 0, bs);
+                  memcpy(texel, img, sub_len);
+               }
             }
          }
       }
