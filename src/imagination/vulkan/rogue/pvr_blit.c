@@ -1473,6 +1473,14 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
 
    assert((psRange->baseArrayLayer + layer_count) <= image->vk.array_layers);
 
+   /* A 64-bit channel takes its value from a pair of clear dwords, low
+    * first: clear it as two 32-bit channels.
+    */
+   if (format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT)
+      format = VK_FORMAT_R32G32_UINT;
+   else if (format == VK_FORMAT_R64G64_UINT || format == VK_FORMAT_R64G64_SINT)
+      format = VK_FORMAT_R32G32B32A32_UINT;
+
    /* Clear a raw-copied format with its packed texel as raw channels; the
     * fill writes nothing for normalized three-byte texels.
     */

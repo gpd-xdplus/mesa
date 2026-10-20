@@ -945,13 +945,13 @@ static void pvr_pbe_setup_swizzle(const struct pvr_transfer_cmd *transfer_cmd,
       if (transfer_cmd->source_count > 0 &&
           vk_format_is_alpha(dst->vk_format)) {
          if (vk_format_has_alpha(transfer_cmd->sources[0].surface.vk_format)) {
-            /* Modify the destination format swizzle to always source from
-             * src0.
+            /* The source's alpha (channel 3) is the destination's only
+             * channel.
              */
-            surf_params->swizzle[0U] = PIPE_SWIZZLE_X;
+            surf_params->swizzle[0U] = PIPE_SWIZZLE_0;
             surf_params->swizzle[1U] = PIPE_SWIZZLE_0;
             surf_params->swizzle[2U] = PIPE_SWIZZLE_0;
-            surf_params->swizzle[3U] = PIPE_SWIZZLE_1;
+            surf_params->swizzle[3U] = PIPE_SWIZZLE_X;
             break;
          }
 
