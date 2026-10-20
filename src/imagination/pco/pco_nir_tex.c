@@ -889,6 +889,27 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    bool use_int_coords = !tex_src_is_float(tex, nir_tex_src_coord) &&
                          hw_int_support;
 
+   /* robustImageAccess2: a fetch outside the level or the view reads zero. */
+   if (data->common.robust_image2 &&
+       (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) &&
+       tex->sampler_dim != GLSL_SAMPLER_DIM_BUF && int_coords) {
+      unsigned dims = glsl_get_sampler_dim_coordinate_components(tex->sampler_dim);
+      nir_def *lod = tex_srcs[nir_tex_src_lod] ? tex_srcs[nir_tex_src_lod]
+                                               : nir_imm_int(b, 0);
+      nir_def *size = usclib_tex_state_size(b,
+                                            tex_state,
+                                            nir_imm_int(b, dims),
+                                            nir_imm_int(b, tex->sampler_dim),
+                                            nir_imm_false(b),
+                                            nir_imm_false(b),
+                                            lod);
+      nir_def *ok = nir_ball(b, nir_ult(b, nir_trim_vector(b, int_coords, dims),
+                                        nir_trim_vector(b, size, dims)));
+      ok = nir_iand(b, ok, nir_ult(b, lod, usclib_tex_state_levels(b, tex_state)));
+      buf_in_bounds = buf_in_bounds ? nir_iand(b, buf_in_bounds, ok) : ok;
+      data->common.uses.usclib = true;
+   }
+
    params.int_mode = use_int_coords,
 
    assert(BITSET_TEST(tex_src_set, nir_tex_src_coord));
