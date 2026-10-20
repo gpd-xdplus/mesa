@@ -409,6 +409,7 @@ static unsigned rt_sop_lanes(const nir_lower_blend_options *opts,
       lanes = 2;
       break;
    case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_R5G6B5_UNORM:
       *has_alpha = false;
       lanes = 3;
       break;
@@ -416,6 +417,9 @@ static unsigned rt_sop_lanes(const nir_lower_blend_options *opts,
    case PIPE_FORMAT_B8G8R8A8_UNORM:
    case PIPE_FORMAT_A4R4G4B4_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_R5G5B5A1_UNORM:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
       *has_alpha = true;
       lanes = 4;
       break;
