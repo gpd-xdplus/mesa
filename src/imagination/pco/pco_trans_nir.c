@@ -3206,6 +3206,15 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
                         .mutex_op = nir_intrinsic_mutex_op_pco(intr));
       break;
 
+   /* A 32-bit timer in 80 ns ticks; the high word reads zero. */
+   case nir_intrinsic_shader_clock: {
+      pco_ref lo = pco_ref_new_ssa32(tctx->func);
+      pco_mov(&tctx->b, lo, pco_ref_hwreg(PCO_SR_TIMER_80NS, PCO_REG_CLASS_SPEC));
+      pco_ref comps[] = { lo, pco_zero };
+      instr = pco_vec(&tctx->b, dest, ARRAY_SIZE(comps), comps);
+      break;
+   }
+
    case nir_intrinsic_load_instance_num_pco:
       instr = pco_mov(&tctx->b,
                       dest,
