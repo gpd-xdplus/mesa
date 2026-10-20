@@ -30,7 +30,7 @@ static const struct spirv_to_nir_options spirv_options = {
 
    .ubo_addr_format = nir_address_format_vec2_index_32bit_offset,
    .ssbo_addr_format = nir_address_format_vec2_index_32bit_offset,
-   .phys_ssbo_addr_format = nir_address_format_2x32bit_global,
+   .phys_ssbo_addr_format = nir_address_format_64bit_global,
    .push_const_addr_format = nir_address_format_32bit_offset,
    .shared_addr_format = nir_address_format_32bit_offset,
 
@@ -2209,11 +2209,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (progress)
       NIR_PASS(_, nir, nir_opt_idiv_const, 32);
 
+   /* 64-bit addresses, so access sizes are lowered before the 2x32 split. */
    NIR_PASS(_,
             nir,
             nir_lower_explicit_io,
             nir_var_mem_global,
-            nir_address_format_2x32bit_global);
+            nir_address_format_64bit_global);
 
    nir_move_options move_options = nir_move_load_global | nir_move_load_ubo |
                                    nir_move_load_ssbo | nir_move_load_input |
