@@ -466,6 +466,33 @@ static bool lower_pfo_load(nir_builder *b,
       default:
          break;
       }
+
+      /* The tile word can hold channels the stored format lacks (A8 keeps
+       * a full RGBA8 word): those read as 0, or 1 for alpha.
+       */
+      if (mem_format != format) {
+         const struct util_format_description *desc =
+            util_format_description(mem_format);
+         nir_def *comps[4];
+         bool changed = false;
+
+         for (unsigned u = 0; u < repl->num_components; ++u) {
+            comps[u] = nir_channel(b, repl, u);
+
+            if (desc->swizzle[u] == PIPE_SWIZZLE_0) {
+               comps[u] = nir_imm_intN_t(b, 0, repl->bit_size);
+               changed = true;
+            } else if (desc->swizzle[u] == PIPE_SWIZZLE_1) {
+               comps[u] = nir_alu_type_get_base_type(dest_type) == nir_type_float
+                             ? nir_imm_floatN_t(b, 1.0, repl->bit_size)
+                             : nir_imm_intN_t(b, 1, repl->bit_size);
+               changed = true;
+            }
+         }
+
+         if (changed)
+            repl = nir_vec(b, comps, repl->num_components);
+      }
    }
 
    nir_def_rewrite_uses(&intr->def, repl);
