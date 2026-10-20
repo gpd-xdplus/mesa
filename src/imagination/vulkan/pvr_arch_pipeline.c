@@ -3781,6 +3781,8 @@ static void pvr_graphics_state_hash(struct mesa_blake3 *ctx_ptr,
       PVR_HASH(&ctx, state->ts->patch_control_points);
    if (state->rs)
       PVR_HASH(&ctx, state->rs->provoking_vertex);
+   if (state->vp)
+      PVR_HASH(&ctx, state->vp->depth_clip_negative_one_to_one);
    if (state->ms) {
       PVR_HASH(&ctx, state->ms->alpha_to_coverage_enable);
       PVR_HASH(&ctx, state->ms->sample_shading_enable);
@@ -4435,6 +4437,9 @@ lowered:
    nir_foreach_shader_out_variable (var, gs_copy)
       var->data.stream = 0;
 
+   if (state->vp && state->vp->depth_clip_negative_one_to_one)
+      NIR_PASS(_, gs_copy, nir_lower_clip_halfz);
+
    NIR_PASS(_,
             pre_gs,
             pvr_nir_lower_tess_sysvals,
@@ -4691,6 +4696,16 @@ static bool pvr_build_fs_passthrough(bool no_fragment_shader,
    return is_arch_rogue && no_fragment_shader;
 }
 
+static mesa_shader_stage
+pvr_last_vertex_stage(const struct pvr_graphics_pipeline *gfx_pipeline)
+{
+   if (gfx_pipeline->stage_indices[MESA_SHADER_GEOMETRY] != ~0)
+      return MESA_SHADER_GEOMETRY;
+   if (gfx_pipeline->stage_indices[MESA_SHADER_TESS_EVAL] != ~0)
+      return MESA_SHADER_TESS_EVAL;
+   return MESA_SHADER_VERTEX;
+}
+
 /* Compiles and uploads shaders and PDS programs. */
 /* Compiles every stage into obj; the pipeline itself only gets what
  * compilation derives for the draw path (tess and gs blocks, debug captures).
@@ -4829,6 +4844,16 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
    converted:
       if (stage == MESA_SHADER_FRAGMENT && !pCreateInfo->renderPass)
          pvr_fs_remap_local_read(nir_shaders[stage], state);
+
+      /* The viewport maps [0, w]: move a [-w, w] depth there. Captured
+       * stages are converted in their rasterization copy instead.
+       */
+      if (state->vp && state->vp->depth_clip_negative_one_to_one &&
+          stage == pvr_last_vertex_stage(gfx_pipeline) &&
+          stage != MESA_SHADER_GEOMETRY &&
+          !(stage == MESA_SHADER_VERTEX && fs_prim_id && !tess) &&
+          !pvr_pipeline_wants_xfb(device, nir_shaders[stage]))
+         NIR_PASS(_, nir_shaders[stage], nir_lower_clip_halfz);
 
       pvr_early_init_shader_data(&shader_data[stage],
                                  nir_shaders[stage],
