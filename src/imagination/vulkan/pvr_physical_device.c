@@ -284,6 +284,8 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_robustness2 = true,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
+      .EXT_shader_atomic_float = true,
+      .EXT_shader_atomic_float2 = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_object = true,
       .EXT_shader_module_identifier = true,
@@ -678,6 +680,14 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_KHR_shader_expect_assume */
       .shaderExpectAssume = true,
+
+      /* VK_EXT_shader_atomic_float(2): compare-and-swap loops */
+      .shaderBufferFloat32Atomics = true,
+      .shaderBufferFloat32AtomicAdd = true,
+      .shaderSharedFloat32Atomics = true,
+      .shaderSharedFloat32AtomicAdd = true,
+      .shaderBufferFloat32AtomicMinMax = true,
+      .shaderSharedFloat32AtomicMinMax = true,
 
       /* VK_EXT_shader_demote_to_helper_invocation */
       .shaderDemoteToHelperInvocation = true,
