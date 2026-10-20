@@ -41,9 +41,18 @@
 #define PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES \
    (VK_BORDER_COLOR_INT_OPAQUE_WHITE + 1)
 
+/* Opaque black for views whose alpha the TPU reads from another channel
+ * than the shared texture-format slot packs it in (A8, VK 4444).
+ */
+#define PVR_BORDER_COLOR_TABLE_OPAQUE_BLACK_ALT \
+   PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES
+
+#define PVR_BORDER_COLOR_TABLE_NR_FIXED_ENTRIES \
+   (PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES + 1)
+
 #define PVR_BORDER_COLOR_TABLE_NR_CUSTOM_ENTRIES \
    (PVR_BORDER_COLOR_TABLE_NR_ENTRIES -          \
-    PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES)
+    PVR_BORDER_COLOR_TABLE_NR_FIXED_ENTRIES)
 
 /* One slot per texture format, then one per compressed texture format. */
 #define PVR_BORDER_COLOR_TABLE_NR_SLOTS (2 * PVR_TEX_FORMAT_COUNT)
@@ -98,6 +107,10 @@ void PVR_PER_ARCH(border_color_table_release_entry)(
    const struct pvr_sampler *sampler);
 #   define pvr_arch_border_color_table_release_entry \
       PVR_PER_ARCH(border_color_table_release_entry)
+
+bool PVR_PER_ARCH(border_color_view_needs_alt)(VkFormat view_format);
+#   define pvr_arch_border_color_view_needs_alt \
+      PVR_PER_ARCH(border_color_view_needs_alt)
 
 #endif
 

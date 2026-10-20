@@ -116,6 +116,7 @@ static const struct pvr_tex_format_table_entry {
    /*  28 */ FORMAT(F16F16F16F16, NONE, R16G16B16A16_FLOAT),
    /*  29 */ FORMAT(U16U16U16U16, R16G16B16A16_UINT, R16G16B16A16_UNORM),
    /*  30 */ FORMAT(S16S16S16S16, R16G16B16A16_SINT, R16G16B16A16_SNORM),
+   /*  31 */ FORMAT(F16F16F16, NONE, R16G16B16_FLOAT),
    /*  32 */ FORMAT(U16U16U16, R16G16B16_UINT, R16G16B16_UNORM),
    /*  33 */ FORMAT(S16S16S16, R16G16B16_SINT, R16G16B16_SNORM),
    /*  34 */ FORMAT(F32F32, NONE, R32G32_FLOAT),
@@ -125,12 +126,14 @@ static const struct pvr_tex_format_table_entry {
    /*  38 */ FORMAT(X24X8F32, NONE, Z32_FLOAT_S8X24_UINT),
    /*  39 */ FORMAT(X24G8X32, X32_S8X24_UINT, NONE),
    /*  58 */ FORMAT(U8U8U8, R8G8B8_UINT, R8G8B8_UNORM),
+   /*  59 */ FORMAT(S8S8S8, R8G8B8_SINT, R8G8B8_SNORM),
    /*  61 */ FORMAT(F32F32F32F32, NONE, R32G32B32A32_FLOAT),
    /*  62 */ FORMAT(U32U32U32U32, R32G32B32A32_UINT, R32G32B32A32_UNORM),
    /*  63 */ FORMAT(S32S32S32S32, R32G32B32A32_SINT, R32G32B32A32_SNORM),
    /*  64 */ FORMAT(F32F32F32, NONE, R32G32B32_FLOAT),
    /*  65 */ FORMAT(U32U32U32, R32G32B32_UINT, R32G32B32_UNORM),
    /*  66 */ FORMAT(S32S32S32, R32G32B32_SINT, R32G32B32_SNORM),
+   /*  83 */ FORMAT(R5G5B5A1, NONE, A1B5G5R5_UNORM),
    /*  88 */ FORMAT(F10F11F11, NONE, R11G11B10_FLOAT),
 };
 
@@ -801,6 +804,32 @@ VkResult pvr_arch_border_color_table_init(struct pvr_device *const device)
       }
    }
 
+   /* Opaque black again, packed per view format where alpha moves. */
+   static const VkFormat alt_formats[] = {
+      VK_FORMAT_A8_UNORM,
+      VK_FORMAT_A4R4G4B4_UNORM_PACK16,
+      VK_FORMAT_A4B4G4R4_UNORM_PACK16,
+   };
+   const VkClearColorValue black =
+      vk_border_color_value(VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+
+   entries[PVR_BORDER_COLOR_TABLE_OPAQUE_BLACK_ALT] =
+      entries[VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK];
+   for (uint32_t f = 0; f < ARRAY_SIZE(alt_formats); f++) {
+      const uint32_t s = PVR_PER_ARCH(get_tex_format)(alt_formats[f]);
+      if (!pvr_border_color_slot_is_supported(s))
+         continue;
+
+      pvr_border_color_pack_slot(
+         pvr_border_color_slot(&entries[PVR_BORDER_COLOR_TABLE_OPAQUE_BLACK_ALT],
+                               s),
+         s,
+         alt_formats[f],
+         (const union pipe_color_union *)&black,
+         false,
+         dev_info);
+   }
+
    pvr_bo_cpu_unmap(device, table->table);
 
    return VK_SUCCESS;
@@ -912,7 +941,7 @@ static VkResult pvr_border_color_table_create_custom_entry(
 
    /* Prefer an entry that already holds this colour, then any that fits. */
    for (uint32_t pass = 0; pass < 2; pass++) {
-      for (uint32_t i = PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES;
+      for (uint32_t i = PVR_BORDER_COLOR_TABLE_NR_FIXED_ENTRIES;
            i < PVR_BORDER_COLOR_TABLE_NR_ENTRIES;
            i++) {
          if (pvr_border_color_entry_fits(table,
@@ -994,7 +1023,7 @@ void pvr_arch_border_color_table_release_entry(
    struct pvr_border_color_slots slots;
    uint32_t s;
 
-   if (index < PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES)
+   if (index < PVR_BORDER_COLOR_TABLE_NR_FIXED_ENTRIES)
       return;
 
    pvr_border_color_get_slots(sampler->vk.format,
@@ -1007,4 +1036,21 @@ void pvr_arch_border_color_table_release_entry(
       table->slot_refs[index][s]--;
    }
    simple_mtx_unlock(&table->mutex);
+}
+
+/* Whether the view's TPU swizzle reads alpha from another channel than its
+ * slot's packing holds it in.
+ */
+bool PVR_PER_ARCH(border_color_view_needs_alt)(VkFormat view_format)
+{
+   const uint32_t tex_format = PVR_PER_ARCH(get_tex_format)(view_format);
+   if (!tex_format_is_supported(tex_format))
+      return false;
+
+   const uint8_t a_view = pvr_get_format_swizzle_for_tpu(
+      vk_format_description(view_format))[3];
+   const uint8_t a_slot = util_format_description(
+      pvr_tex_format_table[tex_format].desc.pipe_format_float)->swizzle[3];
+
+   return a_view <= PIPE_SWIZZLE_W && a_view != a_slot;
 }

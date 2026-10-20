@@ -190,6 +190,22 @@ write_image_sampler(const struct pvr_descriptor_set *set,
                image_view->sampler_words[i];
          }
       }
+
+      /* Opaque black reads its alpha from another channel in this view. */
+      if (image_view->border_alt && !sampler->vk.ycbcr_conversion &&
+          sampler->border_alt_table_index != sampler->border_color_table_index) {
+         const uint64_t mask = BITFIELD64_RANGE(50, 6);
+         const uint64_t index = (uint64_t)sampler->border_alt_table_index << 50;
+         uint64_t *const word0[] = {
+            &image_sampler_desc.sampler.words[0],
+            &image_sampler_desc.sampler.gather_words[0],
+            &image_sampler_desc.sampler.lod0_words[0],
+            &image_sampler_desc.sampler.fetch0_words[0],
+            &image_sampler_desc.sampler.fetch_words[0],
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(word0); i++)
+            *word0[i] = (*word0[i] & ~mask) | index;
+      }
    } else {
       /* Samples need no null check: they read zeros through this state. */
       const struct pvr_device *device =
