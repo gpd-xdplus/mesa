@@ -2483,6 +2483,30 @@ static bool pvr_pipeline_no_border_blend(const struct pvr_device *device,
    return false;
 }
 
+static bool pvr_remap_tile_image_location(nir_builder *b,
+                                          nir_intrinsic_instr *intr,
+                                          void *data)
+{
+   const struct vk_color_attachment_location_state *cal = data;
+
+   if (intr->intrinsic != nir_intrinsic_load_tile_image)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location < FRAG_RESULT_DATA0)
+      return false;
+
+   for (unsigned j = 0; j < ARRAY_SIZE(cal->color_map); j++) {
+      if (cal->color_map[j] == sem.location - FRAG_RESULT_DATA0) {
+         sem.location = FRAG_RESULT_DATA0 + j;
+         nir_intrinsic_set_io_semantics(intr, sem);
+         return true;
+      }
+   }
+
+   return false;
+}
+
 /* Dynamic rendering addresses colour outputs and on-chip input attachments
  * by colour attachment; the rest of the input attachments use descriptors.
  */
@@ -2496,6 +2520,12 @@ pvr_fs_remap_local_read(nir_shader *nir,
 
    if (cal && !vk_color_attachment_location_state_is_identity(cal)) {
       NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, true);
+      NIR_PASS(_,
+               nir,
+               nir_shader_intrinsics_pass,
+               pvr_remap_tile_image_location,
+               nir_metadata_all,
+               (void *)cal);
 
       nir_foreach_shader_out_variable_safe (var, nir) {
          if (var->data.location < FRAG_RESULT_DATA0)
