@@ -1587,6 +1587,8 @@ void pvr_pds_generate_descriptor_upload_program(
       num_consts64++;
 
    info->data_size_in_dwords = (num_consts64 * 2) + (num_consts32);
+   /* Past the constant file, operands would encode temporaries. */
+   assert(info->data_size_in_dwords <= PVR_ROGUE_PDSINST_REGS32_CONST32_UPPER + 1);
 
    /* Start counting constants. */
    next_const64 = 0;
