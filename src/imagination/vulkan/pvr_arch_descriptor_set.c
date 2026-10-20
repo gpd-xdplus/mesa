@@ -206,9 +206,14 @@ write_input_attachment(const struct pvr_descriptor_set *set,
                        const struct pvr_descriptor_set_layout_binding *binding,
                        uint32_t elem)
 {
-   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
-
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
+
+   if (image_info->imageView == VK_NULL_HANDLE) {
+      desc_put(set, desc_offset, NULL, sizeof(struct pvr_image_descriptor));
+      return;
+   }
+
+   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
 
    struct pvr_image_descriptor image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT];
@@ -223,9 +228,17 @@ write_sampled_image(const struct pvr_descriptor_set *set,
                     uint32_t elem,
                     const struct pvr_device_info *dev_info)
 {
-   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
-
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
+
+   if (image_info->imageView == VK_NULL_HANDLE) {
+      const struct pvr_device *device =
+         container_of(set->base.device, struct pvr_device, vk);
+      desc_put(set, desc_offset, &device->null_state.null_image,
+               sizeof(struct pvr_image_descriptor));
+      return;
+   }
+
+   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
 
    struct pvr_image_descriptor sampled_image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
