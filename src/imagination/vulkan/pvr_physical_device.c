@@ -248,6 +248,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
       .EXT_depth_clamp_zero_one = true,
+      .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_memory_report = true,
       .EXT_display_control = PVR_USE_WSI_PLATFORM_DISPLAY,
@@ -736,6 +737,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_custom_border_color */
       .customBorderColors = true,
+
+      /* VK_EXT_depth_clip_control */
+      .depthClipControl = true,
 
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = true,
