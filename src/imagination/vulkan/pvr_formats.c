@@ -366,6 +366,16 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
       }
    }
 
+   /* One queue family: its copies handle depth and stencil (maintenance10). */
+   if (flags & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT) {
+      if (vk_format_has_depth(vk_format))
+         flags |= VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR |
+                  VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+      if (vk_format_has_stencil(vk_format))
+         flags |= VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR |
+                  VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+   }
+
    if (pvr_format->bind & PVR_BIND_DEPTH_STENCIL) {
       flags |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
                VK_FORMAT_FEATURE_2_BLIT_DST_BIT |

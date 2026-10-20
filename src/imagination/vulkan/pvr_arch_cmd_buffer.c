@@ -5774,6 +5774,13 @@ exit_teardown_render:
    pvr_cmd_buffer_attachments_free(cmd_buffer);
 }
 
+void PVR_PER_ARCH(CmdEndRendering2KHR)(
+   VkCommandBuffer commandBuffer,
+   const VkRenderingEndInfoKHR *pRenderingEndInfo)
+{
+   PVR_PER_ARCH(CmdEndRendering)(commandBuffer);
+}
+
 static void pvr_cmd_buffer_state_from_dynamic_inheritance(
    struct pvr_cmd_buffer *cmd_buffer,
    const VkCommandBufferInheritanceRenderingInfo *inheritance_info)

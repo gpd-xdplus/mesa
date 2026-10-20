@@ -183,6 +183,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_maintenance7 = true,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
+      .KHR_maintenance10 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_executable_properties = true,
@@ -455,6 +456,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_KHR_maintenance9 */
       .maintenance9 = true,
+
+      /* VK_KHR_maintenance10 */
+      .maintenance10 = true,
 
       /* VK_KHR_shader_clock */
       .shaderSubgroupClock = true,
@@ -1252,6 +1256,11 @@ static bool pvr_physical_device_get_properties(
       .image2DViewOf3DSparse = false,
       .defaultVertexAttributeValue =
          VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR,
+
+      /* VK_KHR_maintenance10 */
+      .rgba4OpaqueBlackSwizzled = false,
+      .resolveSrgbFormatAppliesTransferFunction = true,
+      .resolveSrgbFormatSupportsTransferFunctionControl = false,
    };
 
    if (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) {

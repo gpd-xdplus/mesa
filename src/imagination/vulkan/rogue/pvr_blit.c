@@ -842,6 +842,63 @@ static bool pvr_can_merge_ds_regions(const struct pvr_image *src_image,
    return true;
 }
 
+static VkResult
+pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
+                                const struct pvr_image *const image,
+                                const pvr_dev_addr_t buffer_dev_addr,
+                                const VkBufferImageCopy2 *const region);
+static VkResult
+pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
+                                const pvr_dev_addr_t buffer_dev_addr,
+                                const struct pvr_image *const image,
+                                const VkBufferImageCopy2 *const region);
+
+/* A packed depth/stencil aspect copied to or from a colour image goes
+ * through a buffer, whose layout is what such copies are defined by.
+ */
+static VkResult pvr_copy_ds_color_via_buffer(struct pvr_cmd_buffer *cmd_buffer,
+                                             const struct pvr_image *src,
+                                             const struct pvr_image *dst,
+                                             const VkImageCopy2 *region)
+{
+   const struct pvr_image *color =
+      vk_format_is_depth_or_stencil(src->vk.format) ? dst : src;
+   const uint32_t bs = vk_format_get_blocksize(color->vk.format);
+   const uint32_t layers =
+      MAX2(vk_image_subresource_layer_count(&src->vk, &region->srcSubresource),
+           region->extent.depth);
+   const uint64_t size = (uint64_t)bs * region->extent.width *
+                         region->extent.height * layers;
+   struct pvr_suballoc_bo *bo;
+
+   VkResult result =
+      pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                    cmd_buffer->device->heaps.general_heap,
+                                    size,
+                                    &bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkBufferImageCopy2 out = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .imageSubresource = region->srcSubresource,
+      .imageOffset = region->srcOffset,
+      .imageExtent = region->extent,
+   };
+   const VkBufferImageCopy2 in = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .imageSubresource = region->dstSubresource,
+      .imageOffset = region->dstOffset,
+      .imageExtent = region->extent,
+   };
+
+   result = pvr_copy_image_to_buffer_region(cmd_buffer, src, bo->dev_addr, &out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return pvr_copy_buffer_to_image_region(cmd_buffer, bo->dev_addr, dst, &in);
+}
+
 void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
                              const VkCopyImageInfo2 *pCopyImageInfo)
 {
@@ -858,6 +915,19 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {
       VkResult result;
+
+      if (pvr_vk_format_is_combined_ds(src->vk.format) !=
+             pvr_vk_format_is_combined_ds(dst->vk.format) &&
+          vk_format_is_depth_or_stencil(src->vk.format) !=
+             vk_format_is_depth_or_stencil(dst->vk.format)) {
+         result = pvr_copy_ds_color_via_buffer(cmd_buffer,
+                                               src,
+                                               dst,
+                                               &pCopyImageInfo->pRegions[i]);
+         if (result != VK_SUCCESS)
+            return;
+         continue;
+      }
 
       /* If an application has split a copy between D24S8 images into two
        * separate copy regions (one for the depth aspect and one for the
@@ -2727,6 +2797,54 @@ void pvr_rogue_CmdResolveImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   /* maintenance10: depth/stencil resolves name their modes. */
+   if (vk_format_is_depth_or_stencil(src->vk.format)) {
+      const VkResolveImageModeInfoKHR *mode_info =
+         vk_find_struct_const(pResolveImageInfo->pNext,
+                              RESOLVE_IMAGE_MODE_INFO_KHR);
+      const VkClearDepthStencilValue no_clear = { 0 };
+
+      for (uint32_t i = 0U; i < pResolveImageInfo->regionCount; i++) {
+         const VkImageResolve2 *r = &pResolveImageInfo->pRegions[i];
+
+         u_foreach_bit (a, r->srcSubresource.aspectMask) {
+            const VkImageAspectFlagBits aspect = BITFIELD_BIT(a);
+            const VkResolveModeFlagBits mode =
+               !mode_info ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+               : aspect == VK_IMAGE_ASPECT_STENCIL_BIT
+                  ? mode_info->stencilResolveMode
+                  : mode_info->resolveMode;
+            if (mode == VK_RESOLVE_MODE_NONE)
+               continue;
+
+            VkImageCopy2 region = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+               .srcSubresource = r->srcSubresource,
+               .srcOffset = r->srcOffset,
+               .dstSubresource = r->dstSubresource,
+               .dstOffset = r->dstOffset,
+               .extent = r->extent,
+            };
+            region.srcSubresource.aspectMask = aspect;
+            region.dstSubresource.aspectMask = aspect;
+
+            const int op = mode == VK_RESOLVE_MODE_AVERAGE_BIT ? PVR_RESOLVE_BLEND
+                           : mode == VK_RESOLVE_MODE_MIN_BIT   ? PVR_RESOLVE_MIN
+                           : mode == VK_RESOLVE_MODE_MAX_BIT   ? PVR_RESOLVE_MAX
+                                                               : PVR_RESOLVE_SAMPLE0;
+            if (pvr_copy_or_resolve_depth_stencil_region(cmd_buffer,
+                                                         src,
+                                                         dst,
+                                                         op,
+                                                         false,
+                                                         &no_clear,
+                                                         &region) != VK_SUCCESS)
+               return;
+         }
+      }
+      return;
+   }
 
    for (uint32_t i = 0U; i < pResolveImageInfo->regionCount; i++) {
       VkImageCopy2 region = {
