@@ -3955,9 +3955,13 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       goto fail;
    }
 
-   /* pvr predicates every buffer load under robustBufferAccess2; GL keeps v1. */
-   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA)
+   /* pvr predicates every buffer load and texel fetch under the robustness2
+    * accesses; GL keeps v1.
+    */
+   if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA) {
       screen->info.rb2_feats.robustBufferAccess2 = false;
+      screen->info.rb2_feats.robustImageAccess2 = false;
+   }
 
    /* A dynamic color write enable makes every pvr object translucent. */
    if (zink_driverid(screen) == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA)
