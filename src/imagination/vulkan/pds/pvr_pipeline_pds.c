@@ -1299,6 +1299,31 @@ void pvr_pds_generate_vertex_primary_program(
                                                                   */
                                    (const_base + 6) >> 1 /* SRC3 (REGS64C) */
                                    ));
+
+            /* An index past the range reads the default value, not vertex 0. */
+            struct pvr_const_map_entry_robustness_buffer_address *robust_entry;
+            const uint32_t robust_addr_const =
+               pvr_find_constant(const_usage, RESERVE_64BIT, "robust_addr");
+
+            robust_entry =
+               pvr_prepare_next_pds_const_map_entry(&entry_write_state,
+                                                    sizeof(*robust_entry));
+            robust_entry->type =
+               PVR_PDS_CONST_MAP_ENTRY_TYPE_ROBUSTNESS_BUFFER_ADDRESS;
+            robust_entry->const_offset = robust_addr_const;
+            robust_entry->robustness_buffer_offset =
+               vertex_dma->robustness_buffer_offset;
+
+            PVR_PDS_MODE_TOGGLE(code,
+                                instruction,
+                                pvr_pds_inst_encode_ddmad(
+                                   1, /* cc  */
+                                   0, /* END */
+                                   R32_C(const_base + 3), /* SRC0 (REGS32) */
+                                   zero_temp, /* SRC1 (REGS32T) */
+                                   R64_C(robust_addr_const >> 1), /* SRC2 */
+                                   (const_base + 6) >> 1 /* SRC3 (REGS64C) */
+                                   ));
          } else {
             PVR_PDS_MODE_TOGGLE(code,
                                 instruction,

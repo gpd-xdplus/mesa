@@ -15,6 +15,7 @@
 #include "nir/nir_xfb_info.h"
 #include "pco.h"
 #include "pco_internal.h"
+#include "pvr_iface.h"
 #include "pvr_limits.h"
 
 #include <stdio.h>
@@ -2143,9 +2144,95 @@ static bool lower_robust2_load(nir_builder *b,
    return true;
 }
 
+/* A formatless load's out-of-bounds alpha depends on the view's format,
+ * which only the descriptor knows.
+ */
+static bool robust_formatless_image_load(nir_builder *b,
+                                         nir_intrinsic_instr *intr,
+                                         void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_image_deref_load ||
+       nir_intrinsic_format(intr) != PIPE_FORMAT_NONE ||
+       intr->def.num_components < 4)
+      return false;
+
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   bool is_array = nir_intrinsic_image_array(intr);
+   unsigned num_coords = nir_image_intrinsic_coord_components(intr);
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   unsigned size_comps = num_coords;
+   if (dim == GLSL_SAMPLER_DIM_CUBE && !is_array)
+      size_comps -= 1;
+
+   nir_def *size = nir_image_deref_size(b,
+                                        size_comps,
+                                        32,
+                                        intr->src[0].ssa,
+                                        nir_imm_int(b, 0),
+                                        .image_array = is_array,
+                                        .image_dim = dim);
+   if (dim == GLSL_SAMPLER_DIM_CUBE) {
+      nir_def *z = is_array ? nir_imul_imm(b, nir_channel(b, size, 2), 6)
+                            : nir_imm_int(b, 6);
+      size = nir_vec3(b, nir_channel(b, size, 0), nir_channel(b, size, 1), z);
+   }
+
+   nir_def *coords = nir_trim_vector(b, intr->src[1].ssa, num_coords);
+   nir_def *in_bounds = nir_ball(b, nir_ult(b, coords, size));
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      nir_def *samples = nir_image_deref_samples(b,
+                                                 32,
+                                                 intr->src[0].ssa,
+                                                 .image_array = is_array,
+                                                 .image_dim = dim);
+      in_bounds =
+         nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
+   }
+
+   nir_def *elem = deref->deref_type == nir_deref_type_array
+                      ? deref->arr.index.ssa
+                      : nir_imm_int(b, 0);
+   nir_def *meta = nir_load_tex_meta_pco(b,
+                                         PCO_IMAGE_META_COUNT,
+                                         elem,
+                                         .desc_set = var->data.descriptor_set,
+                                         .binding = var->data.binding);
+   nir_def *no_alpha = nir_test_mask(b,
+                                     nir_channel(b, meta, PCO_IMAGE_META_PCK_INFO),
+                                     PVR_PCK_INFO_NO_ALPHA_BIT);
+   unsigned bit_size = intr->def.bit_size;
+   nir_def *zero = nir_imm_zero(b, 1, bit_size);
+   nir_def *one = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) ==
+                        nir_type_float
+                     ? nir_imm_floatN_t(b, 1.0, bit_size)
+                     : nir_imm_intN_t(b, 1, bit_size);
+   nir_def *oob = nir_vec4(b, zero, zero, zero, nir_bcsel(b, no_alpha, one, zero));
+   oob = nir_pad_vector_imm_int(b, oob, 0, intr->def.num_components);
+
+   nir_push_if(b, in_bounds);
+   nir_instr *load = nir_instr_clone(b->shader, &intr->instr);
+   nir_builder_instr_insert(b, load);
+   nir_pop_if(b, NULL);
+
+   nir_def *res = nir_if_phi(b, &nir_instr_as_intrinsic(load)->def, oob);
+   nir_def_rewrite_uses(&intr->def, res);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    const pco_common_data *common = data;
+
+   /* Wrapped already, with the view's out-of-bounds value. */
+   if (intr->intrinsic == nir_intrinsic_image_deref_load &&
+       nir_intrinsic_format(intr) == PIPE_FORMAT_NONE &&
+       intr->def.num_components >= 4)
+      return false;
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_ssbo:
@@ -2371,6 +2458,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                lower_robust2_load,
                nir_metadata_none,
                &data->common);
+   }
+
+   if (data->common.robust_image_access) {
+      NIR_PASS(_,
+               nir,
+               nir_shader_intrinsics_pass,
+               robust_formatless_image_load,
+               nir_metadata_none,
+               NULL);
    }
 
    if (data->common.robust_buffer_access || data->common.robust_image_access) {

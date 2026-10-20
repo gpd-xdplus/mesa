@@ -6150,6 +6150,22 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
          break;
       }
 
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_ROBUSTNESS_BUFFER_ADDRESS: {
+         const struct pvr_const_map_entry_robustness_buffer_address *const robust =
+            (struct pvr_const_map_entry_robustness_buffer_address *)entries;
+         const pvr_dev_addr_t addr =
+            PVR_DEV_ADDR_OFFSET(cmd_buffer->device->robustness_buffer->vma->dev_addr,
+                                robust->robustness_buffer_offset);
+
+         PVR_WRITE(qword_buffer,
+                   addr.addr,
+                   robust->const_offset,
+                   pds_info->data_size_in_dwords);
+
+         entries += sizeof(*robust);
+         break;
+      }
+
       case PVR_PDS_CONST_MAP_ENTRY_TYPE_DRAW_INDEX: {
          const struct pvr_const_map_entry_draw_index *const draw_index =
             (struct pvr_const_map_entry_draw_index *)entries;
@@ -6252,9 +6268,10 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
             &cmd_buffer->vk.dynamic_graphics_state;
          uint32_t stride =
             dynamic_state->vi_binding_strides[ddmadt_src3->binding_index];
+         /* The bound range, not the whole buffer, bounds the fetches. */
          uint32_t valid_buffer_size =
-            binding->buffer
-               ? binding->buffer->vk.size - binding->offset - ddmadt_src3->offset
+            binding->buffer && binding->size > ddmadt_src3->offset
+               ? binding->size - ddmadt_src3->offset
                : 0;
          uint32_t attrib_size = ddmadt_src3->attrib_size_in_bytes;
          uint32_t dma_size = ddmadt_src3->size_in_dwords * 4;
@@ -6318,8 +6335,7 @@ pvr_setup_vertex_buffers(struct pvr_cmd_buffer *cmd_buffer,
             (struct pvr_const_map_entry_vertex_attribute_max_index *)entries;
          const struct pvr_vertex_binding *const binding =
             &state->vertex_bindings[attribute->binding_index];
-         const uint64_t bound_size =
-            binding->buffer ? binding->buffer->vk.size - binding->offset : 0;
+         const uint64_t bound_size = binding->buffer ? binding->size : 0;
          const uint32_t attribute_end =
             attribute->offset + attribute->attrib_size_in_bytes;
          const struct vk_dynamic_graphics_state *dynamic_state =

@@ -294,6 +294,8 @@ typedef struct _pco_common_data {
     */
    bool coherent_memory;
    bool robust_image_access;
+   /* robustImageAccess2: out-of-bounds texel fetches read zero too. */
+   bool robust_image2;
    bool robust_vertex_input;
    bool null_descriptor;
    /* Null uniform buffer descriptors address readable zeros. */
