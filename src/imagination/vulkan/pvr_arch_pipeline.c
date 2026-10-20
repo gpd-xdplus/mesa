@@ -6209,6 +6209,39 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
    if (state.rs && state.rs->rasterization_stream != 0 && !gfx_pipeline->gs.api)
       dynamic_state->rs.rasterizer_discard_enable = true;
 
+   /* A linked pipeline's vertex input lives in its library's state. */
+   VkVertexInputBindingDescription vi_bindings[MESA_VK_MAX_VERTEX_BINDINGS];
+   VkVertexInputAttributeDescription vi_attribs[MESA_VK_MAX_VERTEX_ATTRIBUTES];
+   VkPipelineVertexInputStateCreateInfo vi_info;
+   if (pCreateInfo == &linked && !linked.pVertexInputState && state.vi) {
+      vi_info = (VkPipelineVertexInputStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         .pVertexBindingDescriptions = vi_bindings,
+         .pVertexAttributeDescriptions = vi_attribs,
+      };
+
+      u_foreach_bit (b, state.vi->bindings_valid) {
+         vi_bindings[vi_info.vertexBindingDescriptionCount++] =
+            (VkVertexInputBindingDescription){
+               .binding = b,
+               .stride = state.vi->bindings[b].stride,
+               .inputRate = state.vi->bindings[b].input_rate,
+            };
+      }
+
+      u_foreach_bit (a, state.vi->attributes_valid) {
+         vi_attribs[vi_info.vertexAttributeDescriptionCount++] =
+            (VkVertexInputAttributeDescription){
+               .location = a,
+               .binding = state.vi->attributes[a].binding,
+               .format = state.vi->attributes[a].format,
+               .offset = state.vi->attributes[a].offset,
+            };
+      }
+
+      linked.pVertexInputState = &vi_info;
+   }
+
    /* Compiles and uploads shaders and PDS programs. */
    result = pvr_graphics_pipeline_compile(device,
                                           cache,
