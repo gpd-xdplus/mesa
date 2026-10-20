@@ -57,8 +57,10 @@ static void pvr_image_init_memlayout(struct pvr_image *image)
    default:
       UNREACHABLE("bad VkImageTiling");
    case VK_IMAGE_TILING_OPTIMAL:
+      /* Planes sampled in the shader twiddle like their plane formats. */
       if (image->vk.wsi_legacy_scanout ||
-          vk_format_get_ycbcr_info(image->vk.format))
+          (vk_format_get_ycbcr_info(image->vk.format) &&
+           !pvr_ycbcr_format_is_sw(image->vk.format)))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (image->vk.image_type == VK_IMAGE_TYPE_3D)
          image->memlayout = PVR_MEMLAYOUT_3DTWIDDLED;
@@ -237,7 +239,7 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
       pvr_image_plane_setup_mip_levels(image, plane);
 
       offset = align(offset, image->alignment);
-      image->planes[plane].offset = offset;
+      image->planes[plane].offset = image->disjoint ? 0 : offset;
       offset += image->planes[plane].size;
    }
 
@@ -292,7 +294,8 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
 
          /* The texture unit addresses memory in 32-bit units. */
          if (layout->offset % 4 != 0 ||
-             (p > 0 && layout->offset < explicit_mod->pPlaneLayouts[0].offset))
+             (p > 0 && !(pCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT) &&
+              layout->offset < explicit_mod->pPlaneLayouts[0].offset))
             return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
       }
    }
@@ -538,6 +541,8 @@ void pvr_image_init(struct pvr_device *device,
 
    image->plane_count = vk_format_get_plane_count(image->vk.format);
    image->alignment = device->pdevice->ws->page_size;
+   image->disjoint = (pCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT) &&
+                     image->plane_count > 1;
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       VkResult res = pvr_pick_modifier(pCreateInfo,
@@ -558,7 +563,13 @@ void pvr_image_init(struct pvr_device *device,
       vk_find_struct_const(pCreateInfo->pNext,
                            IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
    if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-       explicit_mod && image->plane_count > 1) {
+       explicit_mod && image->disjoint) {
+      /* Each plane's layout offset is into its own memory. */
+      image->import_offset = 0;
+      for (uint8_t plane = 0; plane < image->plane_count; plane++)
+         image->planes[plane].offset = explicit_mod->pPlaneLayouts[plane].offset;
+   } else if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+              explicit_mod && image->plane_count > 1) {
       image->total_size = 0;
       for (uint8_t plane = 0; plane < image->plane_count; plane++) {
          image->planes[plane].offset = explicit_mod->pPlaneLayouts[plane].offset -
@@ -574,6 +585,11 @@ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
    if (image->vma)
       pvr_unbind_memory(device, image->vma);
+
+   for (uint8_t plane = 1; plane < image->plane_count; plane++) {
+      if (image->planes[plane].vma)
+         pvr_unbind_memory(device, image->planes[plane].vma);
+   }
 }
 
 /* clang-format off */
@@ -661,6 +677,37 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       }
 #endif
 
+      const VkBindImagePlaneMemoryInfo *plane_info =
+         vk_find_struct_const(pBindInfos[i].pNext,
+                              BIND_IMAGE_PLANE_MEMORY_INFO);
+      if (image->disjoint && plane_info) {
+         const unsigned p =
+            pvr_plane_from_aspect(image, plane_info->planeAspect) -
+            image->planes;
+         struct pvr_image_plane *plane = &image->planes[p];
+
+         result = pvr_bind_memory(device,
+                                  mem,
+                                  offset,
+                                  pvr_image_plane_bind_size(image, p),
+                                  image->alignment,
+                                  p ? &plane->vma : &image->vma,
+                                  p ? &plane->dev_addr : &image->dev_addr);
+         if (result != VK_SUCCESS)
+            goto err_unbind;
+
+         if (p) {
+            plane->host_mem = mem;
+            plane->host_offset = offset;
+         } else {
+            image->host_mem = mem;
+            image->host_offset = offset;
+         }
+
+         pvr_set_bind_status(pBindInfos[i].pNext, VK_SUCCESS);
+         continue;
+      }
+
       result = pvr_bind_memory(device,
                                mem,
                                offset + image->import_offset,
@@ -681,8 +728,20 @@ err_unbind:
       pvr_set_bind_status(pBindInfos[i].pNext, result);
       while (i--) {
          VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
+         const VkBindImagePlaneMemoryInfo *plane_info =
+            vk_find_struct_const(pBindInfos[i].pNext,
+                                 BIND_IMAGE_PLANE_MEMORY_INFO);
+         struct pvr_winsys_vma **vma = &image->vma;
 
-         pvr_unbind_memory(device, image->vma);
+         if (image->disjoint && plane_info) {
+            struct pvr_image_plane *plane =
+               pvr_plane_from_aspect(image, plane_info->planeAspect);
+            if (plane != image->planes)
+               vma = &plane->vma;
+         }
+
+         pvr_unbind_memory(device, *vma);
+         *vma = NULL;
       }
 
       return result;

@@ -215,7 +215,8 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
 
    pvr_get_image_subresource_layout(image, &sub_resource, &info);
 
-   surface->dev_addr = PVR_DEV_ADDR_OFFSET(image->dev_addr, info.offset);
+   surface->dev_addr =
+      PVR_DEV_ADDR_OFFSET(pvr_image_plane_base(image, plane), info.offset);
    surface->width = width;
    surface->height = height;
    surface->depth = depth;

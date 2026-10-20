@@ -1402,8 +1402,13 @@ void pvr_GetDeviceImageMemoryRequirements(
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
    pvr_image_init(device, pInfo->pCreateInfo, &image);
 
+   VkImagePlaneMemoryRequirementsInfo plane_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO,
+      .planeAspect = pInfo->planeAspect,
+   };
    VkImageMemoryRequirementsInfo2 image_info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+      .pNext = image.disjoint ? &plane_info : NULL,
       .image = pvr_image_to_handle(&image),
    };
 
@@ -1454,9 +1459,19 @@ void pvr_GetImageMemoryRequirements2(VkDevice _device,
     * driver setting RGX_CR_TPU_TAG_CEM_4K_FACE_PACKING_EN when setting up
     * render and compute jobs.
     */
+   const VkImagePlaneMemoryRequirementsInfo *plane_info =
+      vk_find_struct_const(pInfo->pNext, IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO);
+   VkDeviceSize size = image->total_size;
+
+   if (image->disjoint && plane_info) {
+      const unsigned p =
+         pvr_plane_from_aspect(image, plane_info->planeAspect) - image->planes;
+      size = pvr_image_plane_bind_size(image, p);
+   }
+
    pMemoryRequirements->memoryRequirements.alignment = image->alignment;
    pMemoryRequirements->memoryRequirements.size =
-      align64(image->total_size, image->alignment);
+      align64(size, image->alignment);
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
 
    vk_foreach_struct (sType, ext, pMemoryRequirements->pNext) {

@@ -115,22 +115,74 @@ static uint64_t pvr_host_block_offset(const struct pvr_image *image,
    }
 }
 
+/* Each plane's map points where its offsets are relative to. */
+struct pvr_image_host_map {
+   uint8_t *planes[PVR_MAX_PLANE_COUNT];
+};
+
+/* The planes of a non-disjoint image share plane 0's binding. */
+static unsigned pvr_image_host_binding_count(const struct pvr_image *image)
+{
+   return image->disjoint ? image->plane_count : 1;
+}
+
+static VkDeviceSize pvr_image_host_binding_size(const struct pvr_image *image,
+                                                unsigned plane)
+{
+   return image->disjoint ? pvr_image_plane_bind_size(image, plane)
+                          : image->total_size;
+}
+
+static void pvr_image_host_unmap_planes(struct pvr_device *device,
+                                        const struct pvr_image *image,
+                                        unsigned count,
+                                        bool written)
+{
+   for (unsigned p = 0; p < count; p++) {
+      struct pvr_device_memory *mem = pvr_image_plane_host_mem(image, p);
+
+      if (written) {
+         pvr_device_memory_host_sync(device,
+                                     mem,
+                                     pvr_image_plane_host_offset(image, p),
+                                     pvr_image_host_binding_size(image, p),
+                                     false);
+      }
+
+      pvr_device_memory_host_unmap(device, mem);
+   }
+}
+
 static VkResult pvr_image_host_map(struct pvr_device *device,
                                    const struct pvr_image *image,
-                                   uint8_t **map)
+                                   struct pvr_image_host_map *map)
 {
-   VkResult result = pvr_device_memory_host_map(device, image->host_mem, map);
-   if (result != VK_SUCCESS)
-      return result;
+   const unsigned count = pvr_image_host_binding_count(image);
 
-   /* Partial writes flush whole lines: drop stale ones first. */
-   pvr_device_memory_host_sync(device,
-                               image->host_mem,
-                               image->host_offset,
-                               image->total_size,
-                               true);
+   for (unsigned p = 0; p < count; p++) {
+      struct pvr_device_memory *mem = pvr_image_plane_host_mem(image, p);
+      const VkDeviceSize offset = pvr_image_plane_host_offset(image, p);
+      uint8_t *ptr;
 
-   *map += image->host_offset;
+      VkResult result = pvr_device_memory_host_map(device, mem, &ptr);
+      if (result != VK_SUCCESS) {
+         pvr_image_host_unmap_planes(device, image, p, false);
+         return result;
+      }
+
+      /* Partial writes flush whole lines: drop stale ones first. */
+      pvr_device_memory_host_sync(device,
+                                  mem,
+                                  offset,
+                                  pvr_image_host_binding_size(image, p),
+                                  true);
+
+      map->planes[p] = ptr + offset;
+   }
+
+   for (unsigned p = count; p < PVR_MAX_PLANE_COUNT; p++)
+      map->planes[p] = map->planes[0];
+
    return VK_SUCCESS;
 }
 
@@ -138,15 +190,10 @@ static void pvr_image_host_unmap(struct pvr_device *device,
                                  const struct pvr_image *image,
                                  bool written)
 {
-   if (written) {
-      pvr_device_memory_host_sync(device,
-                                  image->host_mem,
-                                  image->host_offset,
-                                  image->total_size,
-                                  false);
-   }
-
-   pvr_device_memory_host_unmap(device, image->host_mem);
+   pvr_image_host_unmap_planes(device,
+                               image,
+                               pvr_image_host_binding_count(image),
+                               written);
 }
 
 struct pvr_host_region {
@@ -157,7 +204,7 @@ struct pvr_host_region {
 
 /* Copies between an image region and host memory laid out by layout. */
 static void pvr_host_copy_region(const struct pvr_image *image,
-                                 uint8_t *img_map,
+                                 const struct pvr_image_host_map *map,
                                  uint8_t *mem,
                                  const struct vk_image_buffer_layout *layout,
                                  const struct pvr_host_region *region,
@@ -166,6 +213,7 @@ static void pvr_host_copy_region(const struct pvr_image *image,
 {
    const struct pvr_image_plane *plane =
       pvr_plane_from_aspect_const(image, region->subres.aspectMask);
+   uint8_t *img_map = map->planes[plane - image->planes];
    const VkFormat format =
       vk_format_get_aspect_format(image->vk.format, region->subres.aspectMask);
    const uint32_t bw = vk_format_get_blockwidth(format);
@@ -267,7 +315,7 @@ pvr_CopyMemoryToImage(VkDevice _device, const VkCopyMemoryToImageInfo *info)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_image, image, info->dstImage);
-   uint8_t *map;
+   struct pvr_image_host_map map;
 
    VkResult result = pvr_image_host_map(device, image, &map);
    if (result != VK_SUCCESS)
@@ -284,7 +332,7 @@ pvr_CopyMemoryToImage(VkDevice _device, const VkCopyMemoryToImageInfo *info)
       };
 
       pvr_host_copy_region(image,
-                           map,
+                           &map,
                            (uint8_t *)r->pHostPointer,
                            &layout,
                            &region,
@@ -301,7 +349,7 @@ pvr_CopyImageToMemory(VkDevice _device, const VkCopyImageToMemoryInfo *info)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_image, image, info->srcImage);
-   uint8_t *map;
+   struct pvr_image_host_map map;
 
    VkResult result = pvr_image_host_map(device, image, &map);
    if (result != VK_SUCCESS)
@@ -318,7 +366,7 @@ pvr_CopyImageToMemory(VkDevice _device, const VkCopyImageToMemoryInfo *info)
       };
 
       pvr_host_copy_region(image,
-                           map,
+                           &map,
                            r->pHostPointer,
                            &layout,
                            &region,
@@ -337,7 +385,7 @@ pvr_CopyImageToImage(VkDevice _device, const VkCopyImageToImageInfo *info)
    VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_image, src, info->srcImage);
    VK_FROM_HANDLE(pvr_image, dst, info->dstImage);
-   uint8_t *src_map, *dst_map;
+   struct pvr_image_host_map src_map, dst_map;
    VkResult result;
 
    result = pvr_image_host_map(device, src, &src_map);
@@ -401,14 +449,14 @@ pvr_CopyImageToImage(VkDevice _device, const VkCopyImageToImageInfo *info)
          };
 
          pvr_host_copy_region(src,
-                              src_map,
+                              &src_map,
                               staging,
                               &layout,
                               &src_region,
                               info->flags,
                               false);
          pvr_host_copy_region(dst,
-                              dst_map,
+                              &dst_map,
                               staging,
                               &layout,
                               &dst_region,

@@ -80,6 +80,7 @@ pvr_ycbcr_view_pack_planes(struct pvr_device *device,
 
       info.format = pvr_ycbcr_plane_view_format(ycbcr->planes[p].format);
       info.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+      info.addr = pvr_image_plane_base(image, p);
       info.offset =
          plane->offset + iview->vk.base_array_layer * plane->layer_size;
       info.layer_size = plane->layer_size;
@@ -167,7 +168,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.mem_layout = image->memlayout;
    info.flags = 0;
    info.sample_count = image->vk.samples;
-   info.addr = image->dev_addr;
+   info.addr = pvr_image_plane_base(image, plane - image->planes);
 
    /* An external-format (YCbCr AHB) view is created with no format. */
    info.format = pvr_ycbcr_plane_view_format(
@@ -238,14 +239,13 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       info.csc_coeff_index = pvr_ycbcr_csc_index(conversion);
 
       pvr_csb_pack (&iview->sampler_words[0], TEXSTATE_SAMPLER_WORD0, cfg) {
-         cfg.texaddr_plane2_lo =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
+         cfg.texaddr_plane2_lo = pvr_image_plane_addr(image, 1);
       }
       pvr_csb_pack (&iview->sampler_words[1], TEXSTATE_SAMPLER_WORD1, cfg) {
-         cfg.texaddr_plane2_hi =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
-         cfg.texaddr_plane3 =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[2].offset);
+         cfg.texaddr_plane2_hi = pvr_image_plane_addr(image, 1);
+         cfg.texaddr_plane3 = image->plane_count > 2
+                                 ? pvr_image_plane_addr(image, 2)
+                                 : image->dev_addr;
       }
    } else {
       vk_component_mapping_to_pipe_swizzle(iview->vk.swizzle, input_swizzle);
