@@ -229,7 +229,12 @@ pvr_pbe_src_format_ds(const struct pvr_transfer_cmd_surface *src,
          break;
 
       case 24:
-         if (src_format == VK_FORMAT_X8_D24_UNORM_PACK32 &&
+         /* Averaging needs the depth bits alone, normalised: the PBE would
+          * average whole words, stencil byte included.
+          */
+         if (down_scale && dst_format == VK_FORMAT_X8_D24_UNORM_PACK32) {
+            *src_format_out = PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8;
+         } else if (src_format == VK_FORMAT_X8_D24_UNORM_PACK32 &&
              dst_format == VK_FORMAT_D24_UNORM_S8_UINT) {
             *src_format_out = PVR_TRANSFER_PBE_PIXEL_SRC_CONV_S8D24_D24S8;
          } else if (filter == PVR_FILTER_LINEAR) {
@@ -1851,6 +1856,8 @@ static bool pvr_int_pbe_pixel_requires_usc_filter(
    switch (pixel_format) {
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
+   /* Sampled as R32G32_UINT: a PBE downscale would average the float bits. */
+   case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32S8_D32S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_U16NORM:
    case PVR_TRANSFER_PBE_PIXEL_SRC_S16NORM:
    case PVR_TRANSFER_PBE_PIXEL_SRC_F32:
@@ -1934,10 +1941,13 @@ static VkResult pvr_msaa_state(const struct pvr_device_info *dev_info,
          case VK_FORMAT_D24_UNORM_S8_UINT:
          case VK_FORMAT_D32_SFLOAT_S8_UINT:
          case VK_FORMAT_X8_D24_UNORM_PACK32:
-            /* A merge reads one aspect into a combined destination. */
+            /* A merge reads one aspect into a combined destination; a
+             * stencil-only destination takes a combined source's stencil.
+             */
             if (!(transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) &&
                 transfer_cmd->sources[source].surface.vk_format !=
-                   transfer_cmd->dst.vk_format) {
+                   transfer_cmd->dst.vk_format &&
+                transfer_cmd->dst.vk_format != VK_FORMAT_S8_UINT) {
                return vk_error(transfer_cmd->cmd_buffer,
                                VK_ERROR_FORMAT_NOT_SUPPORTED);
             }
