@@ -378,6 +378,13 @@ uint32_t pvr_arch_get_tex_format(VkFormat vk_format)
    return ROGUE_TEXSTATE_FORMAT_INVALID;
 }
 
+bool pvr_arch_format_is_sampled(VkFormat vk_format)
+{
+   const struct pvr_format *pvr_format = get_format(vk_format);
+
+   return pvr_format && (pvr_format->bind & PVR_BIND_SAMPLER_VIEW);
+}
+
 uint32_t pvr_arch_get_tex_format_aspect(VkFormat vk_format,
                                         VkImageAspectFlags aspect_mask)
 {

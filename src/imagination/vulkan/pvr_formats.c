@@ -294,14 +294,23 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
 {
    VkFormatFeatureFlags2 flags = 0;
 
+   /* Formats the texture unit cannot read copy through a raw format. */
+   const VkFormatFeatureFlags2 raw_copy =
+      VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+      VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+
    const struct pvr_format *pvr_format = pvr_get_format(pdevice, vk_format);
    if (!pvr_format)
-      return 0;
+      return pvr_format_is_raw_copyable(vk_format) ? raw_copy : 0;
 
    assert(pvr_format->bind != 0);
 
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(vk_format);
+
+   if (!(pvr_format->bind & PVR_BIND_SAMPLER_VIEW) &&
+       pvr_format_is_raw_copyable(vk_format))
+      flags |= raw_copy;
 
    if (pvr_format->bind & PVR_BIND_SAMPLER_VIEW) {
       const uint32_t first_component_size =
@@ -655,7 +664,7 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    VkImageTiling tiling = info->tiling;
    VkResult result;
 
-   if (!pvr_format) {
+   if (!pvr_format && !pvr_format_is_raw_copyable(info->format)) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
    }
@@ -693,7 +702,7 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       if (usage & (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
           !vk_format_is_depth_or_stencil(info->format) &&
-          !(pvr_format->bind & PVR_BIND_RENDER_TARGET)) {
+          !(pvr_format && (pvr_format->bind & PVR_BIND_RENDER_TARGET))) {
 
          result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
          goto err_unsupported_format;
