@@ -261,6 +261,10 @@ struct pvr_device {
     * past scache_max (gscache: a quarter of it) entries; scache_verify
     * compiles anyway and compares.
     */
+   /* Shader-object graphics pipelines, by bound shaders and baked state. */
+   simple_mtx_t so_cache_mtx;
+   struct hash_table *so_cache;
+
    simple_mtx_t scache_mtx;
    struct hash_table *scache;
    struct hash_table *gscache;

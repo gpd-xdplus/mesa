@@ -276,6 +276,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_demote_to_helper_invocation = true,
+      .EXT_shader_object = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
       .EXT_shader_subgroup_vote = true,
@@ -689,6 +690,9 @@ static void pvr_physical_device_get_supported_features(
       /* VK_EXT_blend_operation_advanced */
       .advancedBlendCoherentOperations = true,
 
+      /* VK_EXT_shader_object */
+      .shaderObject = true,
+
       /* VK_EXT_border_color_swizzle */
       .borderColorSwizzle = true,
       .borderColorSwizzleFromImage = true,
@@ -1075,6 +1079,9 @@ static bool pvr_physical_device_get_properties(
       .shaderTileImageCoherentReadAccelerated = true,
       .shaderTileImageReadSampleFromPixelRateInvocation = false,
       .shaderTileImageReadFromHelperInvocation = false,
+
+      /* VK_EXT_shader_object */
+      .shaderBinaryVersion = 1,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,

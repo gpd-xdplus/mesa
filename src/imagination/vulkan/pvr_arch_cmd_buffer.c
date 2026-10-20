@@ -62,6 +62,7 @@
 #include "pvr_nir_lower_tess.h"
 #include "pvr_precomp.h"
 #include "pvr_query.h"
+#include "pvr_shader_object.h"
 #include "pvr_tess.h"
 #include "pvr_rt_dataset.h"
 #include "pvr_tex_state.h"
@@ -348,6 +349,7 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
    }
 
    cmd_buffer->device = device;
+   cmd_buffer->vk.dynamic_graphics_state.vi = &cmd_buffer->state.dynamic_vi;
 
    /* Initialize tracing for this command buffer */
    pvr_cmd_buffer_utrace_init(cmd_buffer);
@@ -3263,6 +3265,7 @@ void PVR_PER_ARCH(CmdBindPipeline)(VkCommandBuffer commandBuffer,
       break;
 
    case VK_PIPELINE_BIND_POINT_GRAPHICS:
+      cmd_buffer->state.so.gfx_active = false;
       pvr_cmd_bind_graphics_pipeline(to_pvr_graphics_pipeline(pipeline),
                                      cmd_buffer);
       break;
@@ -3271,6 +3274,65 @@ void PVR_PER_ARCH(CmdBindPipeline)(VkCommandBuffer commandBuffer,
       UNREACHABLE("Invalid bind point.");
       break;
    }
+}
+
+void PVR_PER_ARCH(CmdBindShadersEXT)(VkCommandBuffer commandBuffer,
+                                     uint32_t stageCount,
+                                     const VkShaderStageFlagBits *pStages,
+                                     const VkShaderEXT *pShaders)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   for (uint32_t i = 0; i < stageCount; i++) {
+      VK_FROM_HANDLE(pvr_shader_object, so, pShaders ? pShaders[i] : VK_NULL_HANDLE);
+      const mesa_shader_stage stage = vk_to_mesa_shader_stage(pStages[i]);
+
+      if (stage == MESA_SHADER_COMPUTE) {
+         if (so) {
+            VK_FROM_HANDLE(pvr_pipeline, pipeline, so->compute_pipeline);
+            pvr_cmd_bind_compute_pipeline(to_pvr_compute_pipeline(pipeline),
+                                          cmd_buffer);
+         }
+         continue;
+      }
+
+      if (stage > MESA_SHADER_FRAGMENT)
+         continue;
+
+      state->so.gfx[stage] = so;
+      state->so.gfx_active = true;
+   }
+}
+
+/* With shader objects bound, binds the pipeline for them and the current
+ * state before a draw.
+ */
+static bool pvr_cmd_flush_shader_objects(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   VkPipeline handle;
+
+   if (!state->so.gfx_active)
+      return true;
+
+   VkResult result =
+      PVR_PER_ARCH(cmd_shader_object_pipeline)(cmd_buffer, &handle);
+   if (result != VK_SUCCESS) {
+      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+      return false;
+   }
+
+   VK_FROM_HANDLE(pvr_pipeline, pipeline, handle);
+   const struct pvr_graphics_pipeline *gfx = to_pvr_graphics_pipeline(pipeline);
+   if (state->gfx_pipeline != gfx) {
+      state->gfx_pipeline = gfx;
+      state->dirty.gfx_pipeline_binding = true;
+   }
+
+   return true;
 }
 
 #if MESA_DEBUG
@@ -5498,6 +5560,49 @@ static inline uint64_t pvr_render_pass_info_get_scratch_buffer_size(
       info->rstate->height);
 }
 
+/* The formats a shader-object pipeline renders to. */
+static void pvr_so_record_rendering(struct pvr_cmd_buffer *cmd_buffer,
+                                    const VkRenderingInfo *info)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   memset(&state->so_rp, 0, sizeof(state->so_rp));
+   state->so_rp.color_count =
+      MIN2(info->colorAttachmentCount, PVR_MAX_COLOR_ATTACHMENTS);
+   state->so_rp.view_mask = info->viewMask;
+
+   for (uint32_t i = 0; i < state->so_rp.color_count; i++) {
+      VK_FROM_HANDLE(pvr_image_view, iview, info->pColorAttachments[i].imageView);
+      state->so_rp.color_formats[i] = iview ? iview->vk.format : VK_FORMAT_UNDEFINED;
+   }
+
+   if (info->pDepthAttachment && info->pDepthAttachment->imageView) {
+      VK_FROM_HANDLE(pvr_image_view, iview, info->pDepthAttachment->imageView);
+      state->so_rp.depth_format = iview->vk.format;
+   }
+
+   if (info->pStencilAttachment && info->pStencilAttachment->imageView) {
+      VK_FROM_HANDLE(pvr_image_view, iview, info->pStencilAttachment->imageView);
+      state->so_rp.stencil_format = iview->vk.format;
+   }
+}
+
+static void
+pvr_so_record_inheritance(struct pvr_cmd_buffer *cmd_buffer,
+                          const VkCommandBufferInheritanceRenderingInfo *info)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   memset(&state->so_rp, 0, sizeof(state->so_rp));
+   state->so_rp.color_count =
+      MIN2(info->colorAttachmentCount, PVR_MAX_COLOR_ATTACHMENTS);
+   state->so_rp.view_mask = info->viewMask;
+   for (uint32_t i = 0; i < state->so_rp.color_count; i++)
+      state->so_rp.color_formats[i] = info->pColorAttachmentFormats[i];
+   state->so_rp.depth_format = info->depthAttachmentFormat;
+   state->so_rp.stencil_format = info->stencilAttachmentFormat;
+}
+
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                      const VkRenderingInfo *pRenderingInfo)
 {
@@ -5510,6 +5615,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   pvr_so_record_rendering(cmd_buffer, pRenderingInfo);
 
    /* TODO: Check not in renderpass? */
 
@@ -5911,6 +6018,7 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
             assert(dyn_inheritance_info);
             pvr_cmd_buffer_state_from_dynamic_inheritance(cmd_buffer,
                                                           dyn_inheritance_info);
+            pvr_so_record_inheritance(cmd_buffer, dyn_inheritance_info);
          } else {
             pvr_cmd_buffer_state_from_render_pass_inheritance(
                state,
@@ -11976,6 +12084,8 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
                            uint32_t firstInstance)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pvr_cmd_flush_shader_objects(cmd_buffer))
+      return;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
@@ -11995,6 +12105,8 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
                                   uint32_t firstInstance)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pvr_cmd_flush_shader_objects(cmd_buffer))
+      return;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
@@ -12015,6 +12127,8 @@ void PVR_PER_ARCH(CmdDrawMultiEXT)(VkCommandBuffer commandBuffer,
                                    uint32_t stride)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pvr_cmd_flush_shader_objects(cmd_buffer))
+      return;
    unsigned i = 0;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
@@ -12039,6 +12153,8 @@ void PVR_PER_ARCH(CmdDrawMultiIndexedEXT)(
    const int32_t *pVertexOffset)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pvr_cmd_flush_shader_objects(cmd_buffer))
+      return;
    unsigned i = 0;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
@@ -12066,6 +12182,8 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    };
 
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pvr_cmd_flush_shader_objects(cmd_buffer))
+      return;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct vk_dynamic_graphics_state *const dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
@@ -12128,6 +12246,8 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    };
 
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pvr_cmd_flush_shader_objects(cmd_buffer))
+      return;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
    struct vk_dynamic_graphics_state *const dynamic_state =
@@ -12477,6 +12597,8 @@ void PVR_PER_ARCH(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer,
                                         uint32_t stride)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pvr_cmd_flush_shader_objects(cmd_buffer))
+      return;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
@@ -12499,6 +12621,8 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer,
                                                uint32_t stride)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pvr_cmd_flush_shader_objects(cmd_buffer))
+      return;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
@@ -12660,6 +12784,8 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
                                      const VkSubpassEndInfo *pSubpassEndInfo)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   if (!pvr_cmd_flush_shader_objects(cmd_buffer))
+      return;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const struct pvr_render_pass *const pass = state->render_pass_info.pass;
    struct pvr_image_view **attachments;
