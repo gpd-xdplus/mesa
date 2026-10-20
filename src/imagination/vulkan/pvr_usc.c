@@ -616,18 +616,21 @@ static void prepare_samples_for_resolve(nir_builder *b,
    switch (format) {
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SWAP_LMSB:
-      /* Mask out depth and convert to f32 */
+      /* Mask out depth and convert to normalised f32 */
       for (unsigned i = 0; i < num_samples; i++) {
-         samples[i] = nir_ushr_imm(b, samples[i], 24);
-         samples[i] = nir_u2f32(b, nir_channel(b, samples[i], 0));
+         const unsigned bits = 8;
+         samples[i] = nir_ushr_imm(b, nir_channel(b, samples[i], 0), 24);
+         samples[i] = nir_format_unorm_to_float(b, samples[i], &bits);
       }
       return;
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
-      /* Mask out stencil and convert to f32 */
+      /* Mask out stencil and convert to normalised f32 */
       for (unsigned i = 0; i < num_samples; i++) {
-         samples[i] = nir_iand_imm(b, samples[i], ~BITFIELD_RANGE(24, 8));
-         samples[i] = nir_u2f32(b, nir_channel(b, samples[i], 0));
+         const unsigned bits = 24;
+         samples[i] = nir_iand_imm(b, nir_channel(b, samples[i], 0),
+                                   BITFIELD_MASK(24));
+         samples[i] = nir_format_unorm_to_float(b, samples[i], &bits);
       }
       return;
 
