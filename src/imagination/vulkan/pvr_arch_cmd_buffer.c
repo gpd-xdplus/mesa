@@ -13673,6 +13673,20 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   /* A feedback loop samples attachments the render wrote: store and reload. */
+   if ((pDependencyInfo->dependencyFlags & VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT) &&
+       state->current_sub_cmd &&
+       state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+       !state->current_sub_cmd->gfx.multiview_enabled) {
+      result = pvr_cmd_buffer_insert_mid_frag_barrier_event(
+         cmd_buffer,
+         PVR_PIPELINE_STAGE_FRAG_BIT,
+         PVR_PIPELINE_STAGE_FRAG_BIT);
+      if (result != VK_SUCCESS)
+         vk_command_buffer_set_error(&cmd_buffer->vk, result);
+      return;
+   }
+
    if (!render_pass && state->render_pass_info.dynamic_render &&
        state->current_sub_cmd &&
        state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {

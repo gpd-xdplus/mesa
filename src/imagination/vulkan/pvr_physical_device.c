@@ -238,6 +238,8 @@ static void pvr_physical_device_get_supported_extensions(
       /* Its dynamic state makes every fragment shader read the tile, so no
        * object is opaque to hidden surface removal.
        */
+      .EXT_attachment_feedback_loop_dynamic_state = true,
+      .EXT_attachment_feedback_loop_layout = true,
       .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
@@ -544,6 +546,12 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_color_write_enable */
       .colorWriteEnable = true,
+
+      /* VK_EXT_attachment_feedback_loop_layout */
+      .attachmentFeedbackLoopLayout = true,
+
+      /* VK_EXT_attachment_feedback_loop_dynamic_state */
+      .attachmentFeedbackLoopDynamicState = true,
 
       /* VK_EXT_4444_formats */
       .formatA4R4G4B4 = true,
@@ -1302,6 +1310,7 @@ static bool pvr_physical_device_get_properties(
       VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
       VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
       VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+      VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
    };
    properties->pCopySrcLayouts = (VkImageLayout *)host_copy_layouts;
    properties->copySrcLayoutCount = ARRAY_SIZE(host_copy_layouts);
