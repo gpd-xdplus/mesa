@@ -271,6 +271,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
+      .EXT_rasterization_order_attachment_access = true,
       .EXT_robustness2 = true,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
@@ -492,6 +493,11 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_image_robustness */
       .robustImageAccess = true,
+
+      /* VK_EXT_rasterization_order_attachment_access */
+      .rasterizationOrderColorAttachmentAccess = true,
+      .rasterizationOrderDepthAttachmentAccess = false,
+      .rasterizationOrderStencilAttachmentAccess = false,
 
       /* VK_EXT_shader_tile_image */
       .shaderTileImageColorReadAccess = true,

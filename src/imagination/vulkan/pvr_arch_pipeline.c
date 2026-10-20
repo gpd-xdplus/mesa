@@ -914,7 +914,8 @@ static void pvr_vertex_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
 }
 
 static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
-                                    const pco_data *shader_data)
+                                    const pco_data *shader_data,
+                                    bool raster_order_color)
 {
    struct pvr_fragment_shader_state *fragment_state =
       &gfx_pipeline->shader_state.fragment;
@@ -927,7 +928,8 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_DEPTH_FEEDBACK;
    else if (shader_data->fs.uses.discard)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
-   else if (shader_data->fs.uses.fbfetch)
+   /* Ordered attachment reads need every earlier fragment shaded. */
+   else if (shader_data->fs.uses.fbfetch || raster_order_color)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_TRANSLUCENT;
    else
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
@@ -5268,7 +5270,10 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
       goto err_free_vertex_bo;
 
    if (fs) {
-      pvr_fragment_state_save(gfx_pipeline, &fs->data);
+      pvr_fragment_state_save(gfx_pipeline,
+                              &fs->data,
+                              state->rasterization_order_access &
+                                 VK_IMAGE_ASPECT_COLOR_BIT);
       fragment_state->is_passthrough = obj->fs_passthrough;
 
       pvr_graphics_pipeline_setup_fragment_coeff_program(gfx_pipeline,
