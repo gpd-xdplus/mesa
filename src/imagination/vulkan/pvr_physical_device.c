@@ -277,6 +277,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
       .EXT_shader_subgroup_vote = true,
+      .EXT_shader_tile_image = true,
       .EXT_subgroup_size_control = true,
       .EXT_texel_buffer_alignment = true,
       .EXT_tooling_info = true,
@@ -486,6 +487,11 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_image_robustness */
       .robustImageAccess = true,
+
+      /* VK_EXT_shader_tile_image */
+      .shaderTileImageColorReadAccess = true,
+      .shaderTileImageDepthReadAccess = false,
+      .shaderTileImageStencilReadAccess = false,
 
       /* Vulkan 1.4 / VK_EXT_pipeline_protected_access */
       .pipelineProtectedAccess = true,
@@ -1054,6 +1060,11 @@ static bool pvr_physical_device_get_properties(
 
       /* VK_EXT_multi_draw */
       .maxMultiDrawCount = 2048,
+
+      /* VK_EXT_shader_tile_image */
+      .shaderTileImageCoherentReadAccelerated = true,
+      .shaderTileImageReadSampleFromPixelRateInvocation = false,
+      .shaderTileImageReadFromHelperInvocation = false,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,

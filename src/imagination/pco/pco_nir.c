@@ -1326,6 +1326,74 @@ static bool check_mem_writes(nir_builder *b,
    return false;
 }
 
+static nir_def *
+load_tile_colour(nir_builder *b, unsigned rt, nir_alu_type type)
+{
+   gl_frag_result location = FRAG_RESULT_DATA0 + rt;
+   nir_io_semantics sem = {
+      .location = location,
+      .num_slots = 1,
+      .fb_fetch_output = true,
+   };
+
+   b->shader->info.outputs_read |= BITFIELD64_BIT(location);
+   return nir_load_output(b,
+                          4,
+                          32,
+                          nir_imm_int(b, 0),
+                          .dest_type = nir_alu_type_get_base_type(type) | 32,
+                          .io_semantics = sem);
+}
+
+/* Tile image colour reads are framebuffer fetches of the attachment. */
+static bool lower_tile_image(nir_builder *b,
+                             nir_intrinsic_instr *intr,
+                             void *cb_data)
+{
+   pco_fs_data *fs = cb_data;
+
+   if (intr->intrinsic != nir_intrinsic_load_tile_image)
+      return false;
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   assert(sem.location >= FRAG_RESULT_DATA0);
+   const unsigned base_rt = sem.location - FRAG_RESULT_DATA0;
+   nir_alu_type type = nir_intrinsic_dest_type(intr);
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *res;
+   if (nir_src_is_const(intr->src[0])) {
+      res = load_tile_colour(b, base_rt + nir_src_as_uint(intr->src[0]), type);
+   } else {
+      nir_def *rt = nir_iadd_imm(b, intr->src[0].ssa, base_rt);
+      res = nir_undef(b, 4, 32);
+      for (unsigned u = base_rt; u < PVR_MAX_COLOR_ATTACHMENTS; ++u) {
+         if (fs->output_formats[FRAG_RESULT_DATA0 + u] == PIPE_FORMAT_NONE)
+            continue;
+
+         res = nir_bcsel(b,
+                         nir_ieq_imm(b, rt, u),
+                         load_tile_colour(b, u, type),
+                         res);
+      }
+   }
+
+   res = nir_trim_vector(b, res, intr->def.num_components);
+   if (intr->def.bit_size != 32) {
+      res = nir_type_convert(b,
+                             res,
+                             nir_alu_type_get_base_type(type) | 32,
+                             type,
+                             nir_rounding_mode_undef);
+   }
+
+   b->shader->info.fs.uses_fbfetch_output = true;
+   fs->uses.fbfetch = true;
+   nir_def_replace(&intr->def, res);
+   return true;
+}
+
 /* Rewrites the tile's value of each colour output the shader never writes. */
 static bool pco_nir_write_back_outputs(nir_shader *nir, pco_fs_data *fs)
 {
@@ -2351,6 +2419,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       if (!internal && data->fs.uses.alpha_to_coverage)
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+
+      NIR_PASS(_,
+               nir,
+               nir_shader_intrinsics_pass,
+               lower_tile_image,
+               nir_metadata_control_flow,
+               &data->fs);
 
       if (!internal && data->fs.unwritten_outputs)
          NIR_PASS(_, nir, pco_nir_write_back_outputs, &data->fs);
