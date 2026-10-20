@@ -563,6 +563,8 @@ struct pvr_cmd_buffer_state {
    struct {
       struct pvr_buffer *buffer;
       VkDeviceSize offset;
+      /* Bytes bound from offset. */
+      VkDeviceSize size;
       VkIndexType type;
    } index_buffer_binding;
 

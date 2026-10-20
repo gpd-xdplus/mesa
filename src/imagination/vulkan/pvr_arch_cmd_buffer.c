@@ -3634,7 +3634,7 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
 void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
                                        VkBuffer buffer,
                                        VkDeviceSize offset,
-                                       ASSERTED VkDeviceSize size,
+                                       VkDeviceSize size,
                                        VkIndexType indexType)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
@@ -3657,6 +3657,8 @@ void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
 
    state->index_buffer_binding.buffer = index_buffer;
    state->index_buffer_binding.offset = offset;
+   state->index_buffer_binding.size =
+      vk_buffer_range(&index_buffer->vk, offset, size);
    state->index_buffer_binding.type = indexType;
    state->dirty.index_buffer_binding = true;
 }
@@ -10194,7 +10196,8 @@ static void pvr_emit_vdm_index_list(struct pvr_cmd_buffer *cmd_buffer,
 
       index_buffer_addr = PVR_DEV_ADDR_OFFSET(
          state->index_buffer_binding.buffer->dev_addr,
-         state->index_buffer_binding.offset + first_index * index_stride);
+         state->index_buffer_binding.offset +
+            (uint64_t)first_index * index_stride);
 
       list_hdr.index_addr_present = true;
       list_hdr.index_base_addrmsb = index_buffer_addr;
@@ -10702,6 +10705,16 @@ struct pvr_sw_vs_input {
    pvr_dev_addr_t vb_table;
 };
 
+/* Where the bound index range ends, as a byte offset into its buffer. */
+static uint64_t pvr_index_buffer_end(const struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   return MIN2(state->index_buffer_binding.offset +
+                  state->index_buffer_binding.size,
+               state->index_buffer_binding.buffer->vk.size);
+}
+
 static VkResult pvr_sw_vs_input(struct pvr_cmd_buffer *cmd_buffer,
                                 const struct pvr_tess_draw *draw,
                                 struct pvr_sw_vs_input *in)
@@ -10723,9 +10736,9 @@ static VkResult pvr_sw_vs_input(struct pvr_cmd_buffer *cmd_buffer,
          offset += (uint64_t)draw->first * index_size_B;
 
       index_buffer = ib->dev_addr.addr + offset;
-      if (ib->vk.size > offset) {
-         index_range_el =
-            MIN2((ib->vk.size - offset) / index_size_B, UINT32_MAX);
+      const uint64_t ib_end = pvr_index_buffer_end(cmd_buffer);
+      if (ib_end > offset) {
+         index_range_el = MIN2((ib_end - offset) / index_size_B, UINT32_MAX);
       }
    }
 
@@ -11569,9 +11582,10 @@ static VkResult pvr_gs_setup_unroll(struct pvr_cmd_buffer *cmd_buffer,
             ? vk_index_to_restart(type)
             : UINT32_MAX;
 
-      if (ib->vk.size > offset) {
+      const uint64_t ib_end = pvr_index_buffer_end(cmd_buffer);
+      if (ib_end > offset) {
          unroll->index_range_el =
-            MIN2((ib->vk.size - offset) / unroll->index_size_B, UINT32_MAX);
+            MIN2((ib_end - offset) / unroll->index_size_B, UINT32_MAX);
       }
    }
 
@@ -11925,8 +11939,10 @@ static void pvr_cmd_count_draw_prims(struct pvr_cmd_buffer *cmd_buffer,
          .index_buffer = ib->dev_addr.addr + offset,
          .index_size_B = index_size_B,
          .index_range_el =
-            ib->vk.size > offset
-               ? MIN2((ib->vk.size - offset) / index_size_B, UINT32_MAX)
+            pvr_index_buffer_end(cmd_buffer) > offset
+               ? MIN2((pvr_index_buffer_end(cmd_buffer) - offset) /
+                         index_size_B,
+                      UINT32_MAX)
                : 0,
          .index_count = draw->count,
          .first_index = draw->first,
@@ -12046,6 +12062,46 @@ static void pvr_cmd_draw_indexed(struct pvr_cmd_buffer *cmd_buffer,
 
    if (!indexCount || !instanceCount)
       return;
+
+   /* Indices past the bound range read as zero: draw them from the zero
+    * buffer. Exact when the whole draw is past it.
+    */
+   if (state->index_buffer_binding.buffer != null_ib) {
+      const uint32_t el_B =
+         vk_index_type_to_bytes(state->index_buffer_binding.type);
+      const uint64_t range_el = state->index_buffer_binding.size / el_B;
+
+      if ((uint64_t)firstIndex + indexCount > range_el) {
+         const uint32_t in = firstIndex < range_el ? range_el - firstIndex : 0;
+         const __typeof__(state->index_buffer_binding) saved =
+            state->index_buffer_binding;
+
+         if (in) {
+            pvr_cmd_draw_indexed(cmd_buffer,
+                                 in,
+                                 instanceCount,
+                                 firstIndex,
+                                 vertexOffset,
+                                 firstInstance,
+                                 draw_id);
+         }
+
+         state->index_buffer_binding.buffer = (struct pvr_buffer *)null_ib;
+         state->index_buffer_binding.offset = 0;
+         state->index_buffer_binding.size = null_ib->vk.size;
+         state->dirty.index_buffer_binding = true;
+         pvr_cmd_draw_indexed(cmd_buffer,
+                              indexCount - in,
+                              instanceCount,
+                              0,
+                              vertexOffset,
+                              firstInstance,
+                              draw_id);
+         state->index_buffer_binding = saved;
+         state->dirty.index_buffer_binding = true;
+         return;
+      }
+   }
 
    /* Every index of a null buffer is zero: draw it in pieces that fit. */
    if (state->index_buffer_binding.buffer == null_ib) {
