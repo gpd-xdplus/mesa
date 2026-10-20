@@ -1080,6 +1080,16 @@ static bool lower_pvi(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    b->cursor = nir_before_instr(&intr->instr);
    attrib = nir_channels(b, attrib, BITFIELD_RANGE(start_comp, num_comps));
+
+   /* A 16-bit load not yet widened (the tessellation VS) keeps its size. */
+   if (intr->def.bit_size != attrib->bit_size) {
+      nir_alu_type base =
+         nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+      attrib = base == nir_type_float ? nir_f2fN(b, attrib, intr->def.bit_size)
+               : base == nir_type_int ? nir_i2iN(b, attrib, intr->def.bit_size)
+                                      : nir_u2uN(b, attrib, intr->def.bit_size);
+   }
+
    nir_def_rewrite_uses(&intr->def, attrib);
    nir_instr_remove(&intr->instr);
    return true;
