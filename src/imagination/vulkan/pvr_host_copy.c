@@ -93,8 +93,16 @@ static uint64_t pvr_host_block_offset(const struct pvr_image *image,
       return offset + (uint64_t)z * mip->pitch * h +
              (uint64_t)y * mip->pitch + (uint64_t)x * block_size;
 
-   case PVR_MEMLAYOUT_TWIDDLED:
-      return offset + (uint64_t)pvr_twiddle2d(x, y, w, h) * block_size;
+   case PVR_MEMLAYOUT_TWIDDLED: {
+      /* A level twiddles at its own extent, not the padded one. */
+      const uint32_t bw = vk_format_get_blockwidth(image->vk.format);
+      const uint32_t bh = vk_format_get_blockheight(image->vk.format);
+      const uint32_t tw =
+         DIV_ROUND_UP(u_minify(image->vk.extent.width, level), bw);
+      const uint32_t th =
+         DIV_ROUND_UP(u_minify(image->vk.extent.height, level), bh);
+      return offset + (uint64_t)pvr_twiddle2d(x, y, tw, th) * block_size;
+   }
 
    case PVR_MEMLAYOUT_3DTWIDDLED: {
       const uint32_t d =
@@ -114,6 +122,13 @@ static VkResult pvr_image_host_map(struct pvr_device *device,
    VkResult result = pvr_device_memory_host_map(device, image->host_mem, map);
    if (result != VK_SUCCESS)
       return result;
+
+   /* Partial writes flush whole lines: drop stale ones first. */
+   pvr_device_memory_host_sync(device,
+                               image->host_mem,
+                               image->host_offset,
+                               image->total_size,
+                               true);
 
    *map += image->host_offset;
    return VK_SUCCESS;
@@ -276,12 +291,6 @@ pvr_CopyImageToMemory(VkDevice _device, const VkCopyImageToMemoryInfo *info)
    if (result != VK_SUCCESS)
       return result;
 
-   pvr_device_memory_host_sync(device,
-                               image->host_mem,
-                               image->host_offset,
-                               image->total_size,
-                               true);
-
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageToMemoryCopy *r = &info->pRegions[i];
       const struct vk_image_buffer_layout layout =
@@ -324,12 +333,6 @@ pvr_CopyImageToImage(VkDevice _device, const VkCopyImageToImageInfo *info)
       pvr_image_host_unmap(device, src, false);
       return result;
    }
-
-   pvr_device_memory_host_sync(device,
-                               src->host_mem,
-                               src->host_offset,
-                               src->total_size,
-                               true);
 
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageCopy2 *r = &info->pRegions[i];
