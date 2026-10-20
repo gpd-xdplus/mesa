@@ -664,7 +664,6 @@ pvr_compute_pipeline_init(struct pvr_device *device,
 
 /* Only a hit in the application's own cache counts as one. */
 static void pvr_pipeline_creation_feedback(const void *pnext,
-                                           const struct vk_pipeline_cache *cache,
                                            bool cache_hit,
                                            int64_t start)
 {
@@ -675,7 +674,7 @@ static void pvr_pipeline_creation_feedback(const void *pnext,
 
    const VkPipelineCreationFeedbackFlags flags =
       VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
-      (cache && cache_hit
+      (cache_hit
           ? VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT
           : 0);
 
@@ -729,8 +728,7 @@ pvr_compute_pipeline_create(struct pvr_device *device,
    }
 
    pvr_pipeline_creation_feedback(pCreateInfo->pNext,
-                                  cache,
-                                  compute_pipeline->base.cache_hit,
+                                  compute_pipeline->base.app_cache_hit,
                                   start);
 
    *pipeline_out = pvr_pipeline_to_handle(&compute_pipeline->base);
@@ -5302,6 +5300,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    blake3_hash key;
    VkResult result;
 
+   const bool app_cache = cache != NULL;
    if (!cache)
       cache = device->vk.mem_cache;
    const VkPipelineCreateFlags2KHR capture2 =
@@ -5327,6 +5326,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
       if (object) {
          obj = container_of(object, struct pvr_pcache_obj, base);
          gfx_pipeline->base.cache_hit = true;
+         gfx_pipeline->base.app_cache_hit = app_cache;
       }
    }
 
@@ -5560,6 +5560,7 @@ pvr_compute_pipeline_compile(struct pvr_device *const device,
    blake3_hash key;
    VkResult result;
 
+   const bool app_cache = cache != NULL;
    if (!cache)
       cache = device->vk.mem_cache;
    const VkPipelineCreateFlags2KHR capture2 =
@@ -5585,6 +5586,7 @@ pvr_compute_pipeline_compile(struct pvr_device *const device,
       if (object) {
          obj = container_of(object, struct pvr_pcache_obj, base);
          compute_pipeline->base.cache_hit = true;
+         compute_pipeline->base.app_cache_hit = app_cache;
       }
    }
 
@@ -6034,7 +6036,7 @@ pvr_graphics_library_create(struct pvr_device *device,
       }
    }
 
-   pvr_pipeline_creation_feedback(info->pNext, NULL, false, start);
+   pvr_pipeline_creation_feedback(info->pNext, false, start);
 
    *pipeline_out = pvr_pipeline_to_handle(&lib->base);
    return VK_SUCCESS;
@@ -6303,8 +6305,7 @@ pvr_graphics_pipeline_create(struct pvr_device *device,
    }
 
    pvr_pipeline_creation_feedback(pCreateInfo->pNext,
-                                  cache,
-                                  gfx_pipeline->base.cache_hit,
+                                  gfx_pipeline->base.app_cache_hit,
                                   start);
 
    *pipeline_out = pvr_pipeline_to_handle(&gfx_pipeline->base);

@@ -128,6 +128,8 @@ struct pvr_pipeline {
 
    /* The compiled shaders came from a pipeline cache. */
    bool cache_hit;
+   /* Found in the application's own cache. */
+   bool app_cache_hit;
    uint32_t cache_key_prefix;
 };
 
