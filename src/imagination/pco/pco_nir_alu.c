@@ -91,24 +91,31 @@ lower_small_conversion(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
    if (src_bits == 64 || dst_bits == 64)
       return false;
 
+   const bool to_f16 = dt == nir_type_float && dst_bits == 16 &&
+                       st != nir_type_float;
+   const bool from_f16 = st == nir_type_float && src_bits == 16 &&
+                         (dt == nir_type_int || dt == nir_type_uint);
+   const bool to_small = st == nir_type_float && src_bits == 32 &&
+                         dst_bits < 32 &&
+                         (dt == nir_type_int || dt == nir_type_uint);
+   if (!to_f16 && !from_f16 && !to_small)
+      return false;
+
+   /* Copy the source only when lowering: a dead copy restarts the opt loop. */
    b->cursor = nir_before_instr(&alu->instr);
    nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
    nir_def *res;
 
-   if (dt == nir_type_float && dst_bits == 16 && st != nir_type_float) {
+   if (to_f16) {
       nir_def *f = st == nir_type_bool  ? nir_b2f32(b, src)
                    : st == nir_type_int ? nir_i2f32(b, src)
                                         : nir_u2f32(b, src);
       res = nir_f2f16(b, f);
-   } else if (st == nir_type_float && src_bits == 16 &&
-              (dt == nir_type_int || dt == nir_type_uint)) {
+   } else if (from_f16) {
       res = nir_build_alu1(b, alu->op, nir_f2f32(b, src));
-   } else if (st == nir_type_float && src_bits == 32 && dst_bits < 32 &&
-              (dt == nir_type_int || dt == nir_type_uint)) {
+   } else {
       res = dt == nir_type_int ? nir_i2iN(b, nir_f2i32(b, src), dst_bits)
                                : nir_u2uN(b, nir_f2u32(b, src), dst_bits);
-   } else {
-      return false;
    }
 
    nir_def_replace(&alu->def, res);
