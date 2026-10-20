@@ -141,29 +141,24 @@ write_sampler(const struct pvr_descriptor_set *set,
 }
 
 static void
-write_image_sampler(const struct pvr_descriptor_set *set,
-                    const VkDescriptorImageInfo *image_info,
-                    const struct pvr_descriptor_set_layout_binding *binding,
-                    uint32_t elem)
+write_image_sampler_plane(const struct pvr_descriptor_set *set,
+                          const VkDescriptorImageInfo *image_info,
+                          struct pvr_sampler *sampler,
+                          unsigned plane,
+                          unsigned desc_offset)
 {
-   const unsigned desc_offset = binding->offset + (elem * binding->stride);
-
    struct pvr_combined_image_sampler_descriptor image_sampler_desc = { 0 };
 
-   struct pvr_sampler *sampler;
-   if (binding->immutable_sampler_count) {
-      sampler = binding->immutable_samplers[elem];
-   } else {
-      VK_FROM_HANDLE(pvr_sampler, info_sampler, image_info->sampler);
-      sampler = info_sampler;
-   }
-
-   image_sampler_desc.sampler = sampler->descriptor;
+   image_sampler_desc.sampler = plane && sampler->plane_count > 1
+                                   ? sampler->chroma_descriptor
+                                   : sampler->descriptor;
 
    if (image_info->imageView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
       image_sampler_desc.image =
-         image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
+         image_view->plane_count
+            ? image_view->plane_state[MIN2(plane, image_view->plane_count - 1)]
+            : image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
 
       bool sampler_words_present = false;
       for (unsigned i = 0; i < ROGUE_NUM_TEXSTATE_SAMPLER_WORDS; i++) {
@@ -214,6 +209,33 @@ write_image_sampler(const struct pvr_descriptor_set *set,
    }
 
    desc_put(set, desc_offset, &image_sampler_desc, sizeof(image_sampler_desc));
+}
+
+static void
+write_image_sampler(const struct pvr_descriptor_set *set,
+                    const VkDescriptorImageInfo *image_info,
+                    const struct pvr_descriptor_set_layout_binding *binding,
+                    uint32_t elem)
+{
+   const unsigned desc_offset = binding->offset + (elem * binding->stride);
+
+   struct pvr_sampler *sampler;
+   if (binding->immutable_sampler_count) {
+      sampler = binding->immutable_samplers[elem];
+   } else {
+      VK_FROM_HANDLE(pvr_sampler, info_sampler, image_info->sampler);
+      sampler = info_sampler;
+   }
+
+   for (unsigned p = 0; p < MAX2(binding->plane_count, 1); p++) {
+      write_image_sampler_plane(
+         set,
+         image_info,
+         sampler,
+         p,
+         desc_offset +
+            p * sizeof(struct pvr_combined_image_sampler_descriptor));
+   }
 }
 
 static void

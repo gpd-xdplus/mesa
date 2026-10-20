@@ -103,9 +103,35 @@ static inline bool is_comb_img_smp(unsigned desc_set,
    return binding_data->is_img_smp;
 }
 
+/* An element of a binding of shader-converted YCbCr samplers holds one
+ * combined image sampler per plane.
+ */
+static nir_def *ycbcr_plane_elem(nir_builder *b,
+                                 const pco_common_data *common,
+                                 unsigned desc_set,
+                                 unsigned binding,
+                                 nir_def *elem,
+                                 nir_def *plane)
+{
+   if (desc_set >= ARRAY_SIZE(common->desc_sets))
+      return elem;
+
+   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   if (!desc_set_data->bindings || binding >= desc_set_data->binding_count)
+      return elem;
+
+   unsigned planes = desc_set_data->bindings[binding].ycbcr_planes;
+   if (planes < 2)
+      return elem;
+
+   elem = nir_imul_imm(b, elem, planes);
+   return plane ? nir_iadd(b, elem, plane) : elem;
+}
+
 static bool lower_tex_deref_to_binding(nir_builder *b,
                                        nir_tex_instr *tex,
                                        unsigned deref_index,
+                                       nir_def *plane,
                                        pco_common_data *common)
 {
    nir_tex_src *deref_src = &tex->src[deref_index];
@@ -118,6 +144,7 @@ static bool lower_tex_deref_to_binding(nir_builder *b,
    unsigned desc_set = var->data.descriptor_set;
    unsigned binding = var->data.binding;
    nir_def *elem = array_elem_from_deref(b, deref);
+   elem = ycbcr_plane_elem(b, common, desc_set, binding, elem, plane);
 
    set_resource_used(common, desc_set, binding);
 
@@ -169,13 +196,26 @@ lower_tex_derefs(nir_builder *b, nir_tex_instr *tex, pco_common_data *common)
    int deref_index;
    bool progress = false;
 
+   nir_def *plane = nir_steal_tex_src(tex, nir_tex_src_plane);
+   progress |= plane != NULL;
+
+   /* The YCbCr lowering queries sizes with no LOD. */
+   if (tex->op == nir_texop_txs && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
+       nir_tex_instr_src_index(tex, nir_tex_src_lod) < 0) {
+      b->cursor = nir_before_instr(&tex->instr);
+      nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_int(b, 0));
+      progress = true;
+   }
+
    deref_index = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
    if (deref_index >= 0)
-      progress |= lower_tex_deref_to_binding(b, tex, deref_index, common);
+      progress |=
+         lower_tex_deref_to_binding(b, tex, deref_index, plane, common);
 
    deref_index = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    if (deref_index >= 0)
-      progress |= lower_tex_deref_to_binding(b, tex, deref_index, common);
+      progress |=
+         lower_tex_deref_to_binding(b, tex, deref_index, plane, common);
    else if (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)
       progress |= add_txf_sampler(b, tex, common);
 
@@ -254,7 +294,9 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
    return true;
 }
 
-static bool lower_is_null_descriptor(nir_builder *b, nir_intrinsic_instr *intr)
+static bool lower_is_null_descriptor(nir_builder *b,
+                                     nir_intrinsic_instr *intr,
+                                     const pco_common_data *common)
 {
    nir_src *deref_src = &intr->src[0];
    nir_deref_instr *deref = nir_src_as_deref(*deref_src);
@@ -270,6 +312,7 @@ static bool lower_is_null_descriptor(nir_builder *b, nir_intrinsic_instr *intr)
    unsigned desc_set = var->data.descriptor_set;
    unsigned binding = var->data.binding;
    nir_def *elem = array_elem_from_deref(b, deref);
+   elem = ycbcr_plane_elem(b, common, desc_set, binding, elem, NULL);
 
    uint32_t desc_set_binding = pco_pack_desc(desc_set, binding);
    nir_def *index = nir_vec2(b, nir_imm_int(b, desc_set_binding), elem);
@@ -334,7 +377,7 @@ lower_vk_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       return lower_image_derefs(b, intr, data);
 
    case nir_intrinsic_is_null_descriptor:
-      return lower_is_null_descriptor(b, intr);
+      return lower_is_null_descriptor(b, intr, common);
 
    default:
       break;

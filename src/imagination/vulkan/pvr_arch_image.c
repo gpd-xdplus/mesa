@@ -66,6 +66,43 @@ static unsigned int pvr_ycbcr_csc_index(struct vk_ycbcr_conversion *conversion)
 #undef MAPPING
 }
 
+/* A YCbCr view converted in the shader samples each plane on its own. */
+static VkResult
+pvr_ycbcr_view_pack_planes(struct pvr_device *device,
+                           struct pvr_image_view *iview,
+                           const struct pvr_image *image,
+                           const struct vk_format_ycbcr_info *ycbcr,
+                           const struct pvr_texture_state_info *view_info)
+{
+   for (unsigned p = 0; p < ycbcr->n_planes; p++) {
+      const struct pvr_image_plane *plane = &image->planes[p];
+      struct pvr_texture_state_info info = *view_info;
+
+      info.format = pvr_ycbcr_plane_view_format(ycbcr->planes[p].format);
+      info.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+      info.offset =
+         plane->offset + iview->vk.base_array_layer * plane->layer_size;
+      info.layer_size = plane->layer_size;
+      info.stride = plane->physical_extent.width;
+      info.extent.width /= ycbcr->planes[p].denominator_scales[0];
+      info.extent.height /= ycbcr->planes[p].denominator_scales[1];
+      info.level_offset = plane->mip_levels[info.base_level].offset;
+      memcpy(info.swizzle,
+             pvr_get_format_swizzle(info.format),
+             sizeof(info.swizzle));
+
+      VkResult result =
+         pvr_arch_pack_tex_state(device, &info, &iview->plane_state[p]);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   iview->plane_count = ycbcr->n_planes;
+   iview->image_state[PVR_TEXTURE_STATE_SAMPLE] = iview->plane_state[0];
+
+   return VK_SUCCESS;
+}
+
 VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
                                        const VkImageViewCreateInfo *pCreateInfo,
                                        const VkAllocationCallbacks *pAllocator,
@@ -133,9 +170,10 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.addr = image->dev_addr;
 
    /* An external-format (YCbCr AHB) view is created with no format. */
-   info.format = pCreateInfo->format != VK_FORMAT_UNDEFINED && !image->d16s8
-                    ? pCreateInfo->format
-                    : iview->vk.format;
+   info.format = pvr_ycbcr_plane_view_format(
+      pCreateInfo->format != VK_FORMAT_UNDEFINED && !image->d16s8
+         ? pCreateInfo->format
+         : iview->vk.format);
    info.layer_size = plane->layer_size;
 
    /* A view of one plane starts at that plane, at its own resolution. */
@@ -166,6 +204,17 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
    pvr_adjust_non_compressed_view(image, plane, &info);
    info.level_offset = plane->mip_levels[info.base_level].offset;
+
+   if (ycbcr_iview && pvr_ycbcr_format_is_sw(iview->vk.format)) {
+      result =
+         pvr_ycbcr_view_pack_planes(device, iview, image, ycbcr_iview, &info);
+      if (result != VK_SUCCESS)
+         goto err_vk_image_view_destroy;
+
+      *pView = pvr_image_view_to_handle(iview);
+
+      return VK_SUCCESS;
+   }
 
    if (ycbcr_iview) {
       const VkSamplerYcbcrConversionInfo *pConversion =
@@ -202,8 +251,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       vk_component_mapping_to_pipe_swizzle(iview->vk.swizzle, input_swizzle);
    }
 
-   enum pipe_format pipe_format =
-      vk_format_to_pipe_format(iview->vk.view_format);
+   enum pipe_format pipe_format = vk_format_to_pipe_format(
+      pvr_ycbcr_plane_view_format(iview->vk.view_format));
    if (util_format_is_depth_or_stencil(pipe_format)) {
       switch (pipe_format) {
       case PIPE_FORMAT_S8_UINT:

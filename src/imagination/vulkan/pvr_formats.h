@@ -344,6 +344,49 @@ static inline bool pvr_format_is_raw_copyable(VkFormat vk_format)
    }
 }
 
+/* YCbCr formats the texture unit converts itself. */
+static inline bool pvr_ycbcr_format_is_hw(VkFormat vk_format)
+{
+   return vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+          vk_format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
+}
+
+/* Multi-planar formats sampled per plane and converted in the shader. */
+static inline bool pvr_ycbcr_format_is_sw(VkFormat vk_format)
+{
+   const struct vk_format_ycbcr_info *ycbcr_info =
+      vk_format_get_ycbcr_info(vk_format);
+
+   return ycbcr_info && ycbcr_info->n_planes > 1 &&
+          !pvr_ycbcr_format_is_hw(vk_format);
+}
+
+/* Combined image sampler descriptors one element of this format takes. */
+static inline unsigned pvr_ycbcr_descriptor_count(VkFormat vk_format)
+{
+   return pvr_ycbcr_format_is_sw(vk_format)
+             ? vk_format_get_plane_count(vk_format)
+             : 1;
+}
+
+/* X6/X4 formats sample as 16-bit UNORM: u_format puts their padding first. */
+static inline VkFormat pvr_ycbcr_plane_view_format(VkFormat vk_format)
+{
+   switch (vk_format) {
+   case VK_FORMAT_R10X6_UNORM_PACK16:
+   case VK_FORMAT_R12X4_UNORM_PACK16:
+      return VK_FORMAT_R16_UNORM;
+   case VK_FORMAT_R10X6G10X6_UNORM_2PACK16:
+   case VK_FORMAT_R12X4G12X4_UNORM_2PACK16:
+      return VK_FORMAT_R16G16_UNORM;
+   case VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16:
+   case VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16:
+      return VK_FORMAT_R16G16B16A16_UNORM;
+   default:
+      return vk_format;
+   }
+}
+
 #ifdef PVR_PER_ARCH
 
 struct pvr_format_table PVR_PER_ARCH(get_format_table)(void);

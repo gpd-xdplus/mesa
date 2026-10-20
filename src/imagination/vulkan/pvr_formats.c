@@ -290,9 +290,72 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
 static VkFormatFeatureFlags2
 pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                                VkFormat vk_format,
+                               VkImageTiling vk_tiling);
+
+/* What every plane supports, as a format converted in the shader. */
+static VkFormatFeatureFlags2
+pvr_get_ycbcr_format_features2(struct pvr_physical_device *pdevice,
+                               VkFormat vk_format)
+{
+   const struct vk_format_ycbcr_info *ycbcr_info =
+      vk_format_get_ycbcr_info(vk_format);
+   VkFormatFeatureFlags2 flags = ~(VkFormatFeatureFlags2)0;
+   bool subsampled = false;
+
+   /* YCbCr images are linear whatever the tiling: sample as optimal. */
+   for (unsigned p = 0; p < ycbcr_info->n_planes; p++) {
+      const struct vk_format_ycbcr_plane *plane = &ycbcr_info->planes[p];
+
+      flags &= pvr_get_image_format_features2(
+         pdevice,
+         pvr_ycbcr_plane_view_format(plane->format),
+         VK_IMAGE_TILING_OPTIMAL);
+      subsampled |= plane->denominator_scales[0] > 1 ||
+                    plane->denominator_scales[1] > 1;
+   }
+
+   if (!(flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
+      return 0;
+
+   flags &= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+
+   flags |= VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
+            VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
+
+   if (flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+      flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+
+   if (subsampled)
+      flags |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT;
+
+   return flags;
+}
+
+static VkFormatFeatureFlags2
+pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
+                               VkFormat vk_format,
                                VkImageTiling vk_tiling)
 {
    VkFormatFeatureFlags2 flags = 0;
+
+   if (pvr_ycbcr_format_is_sw(vk_format))
+      return pvr_get_ycbcr_format_features2(pdevice, vk_format);
+
+   /* X6/X4 formats: sampled and copied, never rendered or stored to. */
+   const VkFormat view_format = pvr_ycbcr_plane_view_format(vk_format);
+   if (view_format != vk_format && pvr_format_is_raw_copyable(vk_format)) {
+      return pvr_get_image_format_features2(pdevice, view_format, vk_tiling) &
+             (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+              VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+              VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_2D_BIT_IMG |
+              VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+              VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+              VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
+   }
 
    /* D16S8 images are D24S8 underneath; host copies would see the layout. */
    if (vk_format == VK_FORMAT_D16_UNORM_S8_UINT) {
@@ -564,7 +627,8 @@ static void pvr_get_drm_format_modifier_properties_list(
 
       vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out, mp) {
          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
-         mp->drmFormatModifierPlaneCount = 1;
+         mp->drmFormatModifierPlaneCount =
+            vk_format_get_plane_count(vk_format);
          mp->drmFormatModifierTilingFeatures =
             vk_format_features2_to_features(linear_features);
       }
@@ -579,7 +643,8 @@ static void pvr_get_drm_format_modifier_properties_list(
 
       vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out, mp) {
          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
-         mp->drmFormatModifierPlaneCount = 1;
+         mp->drmFormatModifierPlaneCount =
+            vk_format_get_plane_count(vk_format);
          mp->drmFormatModifierTilingFeatures = linear_features;
       }
       break;
@@ -684,7 +749,16 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    VkImageTiling tiling = info->tiling;
    VkResult result;
 
-   if (!pvr_format && !pvr_format_is_raw_copyable(info->format)) {
+   const bool sw_ycbcr = pvr_ycbcr_format_is_sw(info->format);
+
+   if (!pvr_format && !pvr_format_is_raw_copyable(info->format) &&
+       !sw_ycbcr) {
+      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      goto err_unsupported_format;
+   }
+
+   if (sw_ycbcr && (info->type != VK_IMAGE_TYPE_2D ||
+                    (info->flags & VK_IMAGE_CREATE_DISJOINT_BIT))) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
    }
@@ -859,6 +933,12 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       pImageFormatProperties->maxMipLevels = util_logbase2(max_size) + 1U;
    }
 
+   if (sw_ycbcr) {
+      pImageFormatProperties->maxMipLevels = 1;
+      pImageFormatProperties->maxArrayLayers = 1;
+      pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   }
+
    /* Return 2GB (minimum required from spec).
     *
     * From the Vulkan spec:
@@ -934,7 +1014,8 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
          break;
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {
          VkSamplerYcbcrConversionImageFormatProperties *ycbcr_props = ext;
-         ycbcr_props->combinedImageSamplerDescriptorCount = 1;
+         ycbcr_props->combinedImageSamplerDescriptorCount =
+            pvr_ycbcr_descriptor_count(pImageFormatInfo->format);
          break;
       }
       case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID:

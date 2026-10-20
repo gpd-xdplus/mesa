@@ -161,6 +161,10 @@ struct pvr_image_view {
 
    /* Opaque black borders take the alternate border table entry. */
    bool border_alt;
+
+   /* Per-plane sample states of a YCbCr view converted in the shader. */
+   uint8_t plane_count;
+   struct pvr_image_descriptor plane_state[PVR_MAX_PLANE_COUNT];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
