@@ -915,7 +915,8 @@ static void pvr_vertex_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
 
 static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
                                     const pco_data *shader_data,
-                                    bool raster_order_color)
+                                    bool raster_order_color,
+                                    bool dynamic_rendering)
 {
    struct pvr_fragment_shader_state *fragment_state =
       &gfx_pipeline->shader_state.fragment;
@@ -930,6 +931,9 @@ static void pvr_fragment_state_save(struct pvr_graphics_pipeline *gfx_pipeline,
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_PUNCH_THROUGH;
    /* Ordered attachment reads need every earlier fragment shaded. */
    else if (shader_data->fs.uses.fbfetch || raster_order_color)
+      fragment_state->pass_type = ROGUE_TA_PASSTYPE_TRANSLUCENT;
+   /* A local read sees the tile's loaded contents only in a translucent pass. */
+   else if (dynamic_rendering && shader_data->fs.uses.onchip_ia)
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_TRANSLUCENT;
    else
       fragment_state->pass_type = ROGUE_TA_PASSTYPE_OPAQUE;
@@ -5288,7 +5292,8 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
       pvr_fragment_state_save(gfx_pipeline,
                               &fs->data,
                               state->rasterization_order_access &
-                                 VK_IMAGE_ASPECT_COLOR_BIT);
+                                 VK_IMAGE_ASPECT_COLOR_BIT,
+                              pCreateInfo->renderPass == VK_NULL_HANDLE);
       fragment_state->is_passthrough = obj->fs_passthrough;
 
       pvr_graphics_pipeline_setup_fragment_coeff_program(gfx_pipeline,
