@@ -25,6 +25,7 @@
 #include "util/perf/u_trace.h"
 
 struct pvr_pds_upload;
+struct pvr_shader_object;
 struct pvr_private_compute_pipeline;
 struct pvr_query_info;
 
@@ -526,6 +527,26 @@ struct pvr_cmd_buffer_xfb_state {
 struct pvr_cmd_buffer_state {
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
+
+   /* Bound graphics shader objects, by stage; active until a pipeline is
+    * bound. The pipeline for them is looked up at each draw.
+    */
+   struct {
+      struct pvr_shader_object *gfx[MESA_SHADER_FRAGMENT + 1];
+      bool gfx_active;
+   } so;
+
+   /* Storage for vkCmdSetVertexInputEXT. */
+   struct vk_vertex_input_state dynamic_vi;
+
+   /* The dynamic rendering formats, for shader-object pipelines. */
+   struct {
+      uint32_t color_count;
+      VkFormat color_formats[PVR_MAX_COLOR_ATTACHMENTS];
+      VkFormat depth_format;
+      VkFormat stencil_format;
+      uint32_t view_mask;
+   } so_rp;
 
    const struct pvr_compute_pipeline *compute_pipeline;
 

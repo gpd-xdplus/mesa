@@ -105,6 +105,7 @@ common_per_arch_files += files(
   'pvr_arch_hw_pass.c',
   'pvr_arch_pass.c',
   'pvr_arch_pipeline.c',
+  'pvr_arch_shader_object.c',
   'pvr_arch_image.c',
   'pvr_arch_job_common.c',
   'pvr_arch_job_compute.c',

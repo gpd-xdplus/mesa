@@ -11,6 +11,7 @@
  */
 
 #include "pvr_device.h"
+#include "pvr_shader_object.h"
 #include "pvr_tess.h"
 #include "util/hash_table.h"
 #include "util/os_misc.h"
@@ -979,6 +980,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->pcache_shared_max =
       debug_get_num_option("PVR_PCACHE_SHARED_MAX", 4096);
 
+   PVR_PER_ARCH(shader_object_cache_init)(device);
    simple_mtx_init(&device->scache_mtx, mtx_plain);
    device->scache = NULL;
    device->gscache = NULL;
@@ -1119,6 +1121,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);
+   PVR_PER_ARCH(shader_object_cache_finish)(device);
    /* The shared cache's objects may be weakly owned by the memory cache,
     * which their last unref looks up: it has to outlive them.
     */
