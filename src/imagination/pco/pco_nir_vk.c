@@ -34,7 +34,7 @@ set_resource_used(pco_common_data *common, unsigned desc_set, unsigned binding)
 }
 
 /**
- * \brief Lowers load_vulkan_descriptor.
+ * \brief Lowers vulkan_resource_index.
  *
  * Packs the descriptor set, binding, and array element.
  *
@@ -43,28 +43,37 @@ set_resource_used(pco_common_data *common, unsigned desc_set, unsigned binding)
  * \param[in] common Shader common data.
  * \return True if progress was made.
  */
-static bool lower_load_vulkan_descriptor(nir_builder *b,
-                                         nir_intrinsic_instr *intr,
-                                         pco_common_data *common)
+static bool lower_vulkan_resource_index(nir_builder *b,
+                                        nir_intrinsic_instr *intr,
+                                        pco_common_data *common)
 {
-   nir_intrinsic_instr *vk_res_idx = nir_src_as_intrinsic(intr->src[0]);
-   assert(vk_res_idx->intrinsic == nir_intrinsic_vulkan_resource_index);
-
-   assert(nir_intrinsic_desc_type(intr) == nir_intrinsic_desc_type(vk_res_idx));
-
-   unsigned desc_set = nir_intrinsic_desc_set(vk_res_idx);
-   unsigned binding = nir_intrinsic_binding(vk_res_idx);
-   nir_def *elem = vk_res_idx->src[0].ssa;
+   unsigned desc_set = nir_intrinsic_desc_set(intr);
+   unsigned binding = nir_intrinsic_binding(intr);
+   nir_def *elem = intr->src[0].ssa;
 
    set_resource_used(common, desc_set, binding);
-
-   b->cursor = nir_before_instr(&intr->instr);
 
    uint32_t desc_set_binding = pco_pack_desc(desc_set, binding);
    nir_def *desc_ref =
       nir_vec3(b, nir_imm_int(b, desc_set_binding), elem, nir_imm_int(b, 0));
-   nir_def_rewrite_uses(&intr->def, desc_ref);
-   nir_instr_remove(&intr->instr);
+   nir_def_replace(&intr->def, desc_ref);
+   return true;
+}
+
+static bool lower_vulkan_resource_reindex(nir_builder *b,
+                                          nir_intrinsic_instr *intr)
+{
+   nir_def *index = intr->src[0].ssa;
+   nir_def *elem = nir_iadd(b, nir_channel(b, index, 1), intr->src[1].ssa);
+   nir_def *desc_ref = nir_vector_insert_imm(b, index, elem, 1);
+   nir_def_replace(&intr->def, desc_ref);
+   return true;
+}
+
+/* The packed index is the descriptor reference itself. */
+static bool lower_load_vulkan_descriptor(nir_intrinsic_instr *intr)
+{
+   nir_def_replace(&intr->def, intr->src[0].ssa);
    return true;
 }
 
@@ -305,8 +314,14 @@ lower_vk_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
+   case nir_intrinsic_vulkan_resource_index:
+      return lower_vulkan_resource_index(b, intr, common);
+
+   case nir_intrinsic_vulkan_resource_reindex:
+      return lower_vulkan_resource_reindex(b, intr);
+
    case nir_intrinsic_load_vulkan_descriptor:
-      return lower_load_vulkan_descriptor(b, intr, common);
+      return lower_load_vulkan_descriptor(intr);
 
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_input_attachment_load:
@@ -325,6 +340,192 @@ lower_vk_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       break;
    }
    return false;
+}
+
+#define PCO_MAX_DYN_DESCS 16U
+
+struct dyn_desc_leaves {
+   const pco_common_data *common;
+   uint32_t descs[PCO_MAX_DYN_DESCS];
+   unsigned count;
+   nir_phi_instr *phis[PCO_MAX_DYN_DESCS];
+   unsigned phi_count;
+};
+
+static nir_src *buffer_index_src(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_load_ssbo_address:
+   case nir_intrinsic_is_null_descriptor:
+      return &intr->src[0];
+
+   case nir_intrinsic_store_ssbo:
+      return &intr->src[1];
+
+   default:
+      break;
+   }
+
+   return NULL;
+}
+
+static bool is_used_binding(const pco_common_data *common, uint32_t packed)
+{
+   unsigned desc_set, binding;
+   pco_unpack_desc(packed, &desc_set, &binding);
+
+   if (desc_set >= ARRAY_SIZE(common->desc_sets))
+      return false;
+
+   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   return desc_set_data->bindings && binding < desc_set_data->binding_count &&
+          desc_set_data->bindings[binding].used;
+}
+
+/* Gathers the constant descriptors a variable pointer can select between;
+ * the null pointer and unused bindings are dropped.
+ */
+static bool gather_desc_leaves(nir_scalar s, struct dyn_desc_leaves *leaves)
+{
+   s = nir_scalar_chase_movs(s);
+
+   if (nir_scalar_is_const(s)) {
+      uint32_t packed = nir_scalar_as_uint(s);
+      if (!is_used_binding(leaves->common, packed))
+         return true;
+
+      for (unsigned u = 0; u < leaves->count; ++u) {
+         if (leaves->descs[u] == packed)
+            return true;
+      }
+
+      if (leaves->count == PCO_MAX_DYN_DESCS)
+         return false;
+
+      leaves->descs[leaves->count++] = packed;
+      return true;
+   }
+
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      for (unsigned u = 0; u < leaves->phi_count; ++u) {
+         if (leaves->phis[u] == phi)
+            return true;
+      }
+
+      if (leaves->phi_count == PCO_MAX_DYN_DESCS)
+         return false;
+
+      leaves->phis[leaves->phi_count++] = phi;
+
+      nir_foreach_phi_src (phi_src, phi) {
+         if (!gather_desc_leaves(nir_get_scalar(phi_src->src.ssa, s.comp),
+                                 leaves)) {
+            return false;
+         }
+      }
+
+      return true;
+   }
+
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel) {
+      return gather_desc_leaves(nir_scalar_chase_alu_src(s, 1), leaves) &&
+             gather_desc_leaves(nir_scalar_chase_alu_src(s, 2), leaves);
+   }
+
+   return false;
+}
+
+static nir_def *emit_desc_clone(nir_builder *b,
+                                nir_intrinsic_instr *intr,
+                                unsigned index_src,
+                                uint32_t packed,
+                                nir_def *elem)
+{
+   nir_def *index = nir_vec2(b, nir_imm_int(b, packed), elem);
+
+   nir_intrinsic_instr *clone =
+      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+   nir_builder_instr_insert(b, &clone->instr);
+   nir_src_rewrite(&clone->src[index_src], index);
+
+   return nir_intrinsic_infos[intr->intrinsic].has_dest ? &clone->def : NULL;
+}
+
+/* Selects between the candidate descriptors with an if-ladder; the last one
+ * is the fallback.
+ */
+static nir_def *emit_desc_ladder(nir_builder *b,
+                                 nir_intrinsic_instr *intr,
+                                 unsigned index_src,
+                                 const struct dyn_desc_leaves *leaves,
+                                 unsigned leaf,
+                                 nir_def *desc,
+                                 nir_def *elem)
+{
+   uint32_t packed = leaves->descs[leaf];
+   if (leaf == leaves->count - 1)
+      return emit_desc_clone(b, intr, index_src, packed, elem);
+
+   nir_if *nif = nir_push_if(b, nir_ieq_imm(b, desc, packed));
+   nir_def *then_def = emit_desc_clone(b, intr, index_src, packed, elem);
+   nir_push_else(b, nif);
+   nir_def *else_def =
+      emit_desc_ladder(b, intr, index_src, leaves, leaf + 1, desc, elem);
+   nir_pop_if(b, nif);
+
+   return then_def ? nir_if_phi(b, then_def, else_def) : NULL;
+}
+
+/**
+ * \brief Lowers buffer accesses through variable pointers.
+ *
+ * The backend needs a constant descriptor set and binding; only the array
+ * element may be dynamic.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] intr NIR intrinsic instruction.
+ * \param[in] cb_data User callback data.
+ * \return True if progress was made.
+ */
+static bool
+lower_dyn_buffer_desc(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   nir_src *src = buffer_index_src(intr);
+   if (!src)
+      return false;
+
+   nir_scalar desc = nir_scalar_resolved(src->ssa, 0);
+   if (nir_scalar_is_const(desc))
+      return false;
+
+   struct dyn_desc_leaves leaves = { .common = cb_data };
+   if (!gather_desc_leaves(desc, &leaves) || !leaves.count)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *desc_def = nir_channel(b, src->ssa, 0);
+   nir_def *elem = nir_channel(b, src->ssa, 1);
+   unsigned index_src = src - intr->src;
+
+   if (leaves.count == 1) {
+      nir_src_rewrite(src, nir_vec2(b, nir_imm_int(b, leaves.descs[0]), elem));
+      return true;
+   }
+
+   nir_def *def =
+      emit_desc_ladder(b, intr, index_src, &leaves, 0, desc_def, elem);
+   if (def)
+      nir_def_rewrite_uses(&intr->def, def);
+
+   nir_instr_remove(&intr->instr);
+   return true;
 }
 
 /**
@@ -346,6 +547,10 @@ bool pco_nir_lower_vk(nir_shader *shader, pco_data *data)
                                    lower_vk_tex,
                                    nir_metadata_control_flow,
                                    data);
+   progress |= nir_shader_intrinsics_pass(shader,
+                                          lower_dyn_buffer_desc,
+                                          nir_metadata_none,
+                                          &data->common);
 
    return progress;
 }
