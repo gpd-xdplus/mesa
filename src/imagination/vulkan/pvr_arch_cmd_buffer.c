@@ -6411,10 +6411,13 @@ static VkResult pvr_setup_descriptor_mappings_for(
          }
       }
 
-      /* Clamp the burst to the bound range; never DMA past its end. */
+      /* Clamp the burst to the bound range; a range ending mid-dword
+       * still takes that dword, which 8- and 16-bit members live in.
+       */
       uint32_t offset = PVR_DW_TO_BYTES(ubo->offset);
       uint32_t avail_dwords =
-         desc.size > offset ? (desc.size - offset) / sizeof(uint32_t) : 0;
+         desc.size > offset ? DIV_ROUND_UP(desc.size - offset, sizeof(uint32_t))
+                            : 0;
       uint32_t bsize = MIN2(ubo->count, avail_dwords);
       uint64_t addr = desc.addr + desc.offset + offset;
 
