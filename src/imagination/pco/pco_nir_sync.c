@@ -452,16 +452,23 @@ subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
 
 /* A common store write can become visible to the other instances after
  * their next reads, so a writer spins until it reads its own value back.
- * The instances leave the loop together.
+ * The instances leave the loop together; bounded, as lanes racing on one
+ * word with different values never all see their own.
  */
 static void sg_store(nir_builder *b, nir_deref_instr *deref, nir_def *value)
 {
    nir_store_deref_with_access(b, deref, value, 1, ACCESS_VOLATILE);
 
+   nir_variable *tries =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "sg_store_tries");
+   nir_store_var(b, tries, nir_imm_int(b, 0), 0x1);
+
    nir_loop *loop = nir_push_loop(b);
    {
+      nir_def *n = nir_load_var(b, tries);
       nir_def *seen = nir_load_deref_with_access(b, deref, ACCESS_VOLATILE);
-      nir_break_if(b, nir_ieq(b, seen, value));
+      nir_break_if(b, nir_ior(b, nir_ieq(b, seen, value), nir_uge_imm(b, n, 64)));
+      nir_store_var(b, tries, nir_iadd_imm(b, n, 1), 0x1);
    }
    nir_pop_loop(b, loop);
 }
