@@ -903,8 +903,11 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                             nir_imm_false(b),
                                             nir_imm_false(b),
                                             lod);
-      nir_def *ok = nir_ball(b, nir_ult(b, nir_trim_vector(b, int_coords, dims),
-                                        nir_trim_vector(b, size, dims)));
+      nir_def *fetch = nir_trim_vector(b, int_coords, dims);
+      if (tex_srcs[nir_tex_src_offset])
+         fetch = nir_iadd(b, fetch,
+                          nir_trim_vector(b, tex_srcs[nir_tex_src_offset], dims));
+      nir_def *ok = nir_ball(b, nir_ult(b, fetch, nir_trim_vector(b, size, dims)));
       ok = nir_iand(b, ok, nir_ult(b, lod, usclib_tex_state_levels(b, tex_state)));
       buf_in_bounds = buf_in_bounds ? nir_iand(b, buf_in_bounds, ok) : ok;
       data->common.uses.usclib = true;
