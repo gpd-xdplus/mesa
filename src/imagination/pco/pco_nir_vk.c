@@ -203,6 +203,13 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
       is_stencil &= glsl_get_sampler_result_type(glsl_without_array_or_matrix(
                        var->type)) != GLSL_TYPE_FLOAT;
       onchip &= !is_stencil;
+      /* Tile reads return the invocation's own sample: any other goes through
+       * the image the render stored.
+       */
+      if (image_dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+         nir_intrinsic_instr *sample = nir_src_as_intrinsic(intr->src[2]);
+         onchip &= sample && sample->intrinsic == nir_intrinsic_load_sample_id;
+      }
 
       if (onchip) {
          nir_def *elem = array_elem_from_deref(b, deref);

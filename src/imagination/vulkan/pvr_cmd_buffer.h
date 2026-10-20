@@ -143,6 +143,10 @@ struct pvr_dynamic_render_info {
    struct usc_mrt_setup *mrt_setup;
 
    struct pvr_renderpass_hwsetup_render hw_render;
+
+   /* Colour barriers end the render through the images (MS local read). */
+   bool split_on_barrier;
+   struct pvr_load_op_state *reload_op_state;
 };
 
 struct pvr_captured_ranges {
@@ -207,6 +211,9 @@ struct pvr_sub_cmd_gfx {
     * current render.
     */
    bool barrier_load;
+   /* The barrier store/load goes through the attachment images. */
+   bool barrier_to_images;
+   bool barrier_from_images;
 
    const struct pvr_query_pool *query_pool;
    struct util_dynarray sec_query_indices;
