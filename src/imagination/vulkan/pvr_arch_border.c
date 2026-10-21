@@ -804,7 +804,9 @@ VkResult pvr_arch_border_color_table_init(struct pvr_device *const device)
       }
    }
 
-   /* Opaque black again, packed per view format where alpha moves. */
+   /* Opaque black again, in a shared entry, for the formats where alpha
+    * moves; those slots stay referenced.
+    */
    static const VkFormat alt_formats[] = {
       VK_FORMAT_A8_UNORM,
       VK_FORMAT_A4R4G4B4_UNORM_PACK16,
@@ -812,23 +814,34 @@ VkResult pvr_arch_border_color_table_init(struct pvr_device *const device)
    };
    const VkClearColorValue black =
       vk_border_color_value(VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+   struct pvr_border_color_table_value alt_values[PVR_BORDER_COLOR_TABLE_NR_SLOTS];
+   struct pvr_border_color_slots alt_slots;
 
-   entries[PVR_BORDER_COLOR_TABLE_OPAQUE_BLACK_ALT] =
-      entries[VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK];
+   BITSET_ZERO(alt_slots.bits);
    for (uint32_t f = 0; f < ARRAY_SIZE(alt_formats); f++) {
       const uint32_t s = PVR_PER_ARCH(get_tex_format)(alt_formats[f]);
       if (!pvr_border_color_slot_is_supported(s))
          continue;
 
-      pvr_border_color_pack_slot(
-         pvr_border_color_slot(&entries[PVR_BORDER_COLOR_TABLE_OPAQUE_BLACK_ALT],
-                               s),
-         s,
-         alt_formats[f],
-         (const union pipe_color_union *)&black,
-         false,
-         dev_info);
+      BITSET_SET(alt_slots.bits, s);
+      pvr_border_color_pack_slot(&alt_values[s],
+                                 s,
+                                 alt_formats[f],
+                                 (const union pipe_color_union *)&black,
+                                 false,
+                                 dev_info);
    }
+
+   const uint32_t alt = PVR_BORDER_COLOR_TABLE_NR_FIXED_ENTRIES;
+   uint32_t s;
+   BITSET_FOREACH_SET (s, alt_slots.bits, PVR_BORDER_COLOR_TABLE_NR_SLOTS) {
+      memcpy(pvr_border_color_slot(&entries[alt], s),
+             &alt_values[s],
+             sizeof(alt_values[s]));
+      memcpy(table->host_values[alt][s], &alt_values[s], sizeof(alt_values[s]));
+      table->slot_refs[alt][s]++;
+   }
+   table->opaque_black_alt = alt;
 
    pvr_bo_cpu_unmap(device, table->table);
 

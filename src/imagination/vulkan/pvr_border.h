@@ -41,14 +41,8 @@
 #define PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES \
    (VK_BORDER_COLOR_INT_OPAQUE_WHITE + 1)
 
-/* Opaque black for views whose alpha the TPU reads from another channel
- * than the shared texture-format slot packs it in (A8, VK 4444).
- */
-#define PVR_BORDER_COLOR_TABLE_OPAQUE_BLACK_ALT \
-   PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES
-
 #define PVR_BORDER_COLOR_TABLE_NR_FIXED_ENTRIES \
-   (PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES + 1)
+   PVR_BORDER_COLOR_TABLE_NR_BUILTIN_ENTRIES
 
 #define PVR_BORDER_COLOR_TABLE_NR_CUSTOM_ENTRIES \
    (PVR_BORDER_COLOR_TABLE_NR_ENTRIES -          \
@@ -77,6 +71,11 @@ struct pvr_border_color_table {
    /* CPU copy of the custom slots: reading the table mapping is slow. */
    uint8_t host_values[PVR_BORDER_COLOR_TABLE_NR_ENTRIES]
                       [PVR_BORDER_COLOR_TABLE_NR_SLOTS][16];
+
+   /* Opaque black packed for views whose alpha the TPU reads from another
+    * channel than the shared slot holds it in (A8, VK 4444): those slots only.
+    */
+   uint32_t opaque_black_alt;
 
    /* Contains an array of:
     * PVR_BORDER_COLOR_TABLE_NR_ENTRIES x struct pvr_border_color_table_entry
