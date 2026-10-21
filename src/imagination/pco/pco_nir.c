@@ -615,8 +615,14 @@ static unsigned lower_bit_size_cb(const nir_instr *instr, UNUSED void *data)
       case nir_intrinsic_quad_swap_diagonal:
       case nir_intrinsic_reduce:
       case nir_intrinsic_inclusive_scan:
-      case nir_intrinsic_exclusive_scan:
+      case nir_intrinsic_exclusive_scan: {
+         /* F16 sums and products round per step in the emulation. */
+         nir_op op = nir_intrinsic_reduction_op(intr);
+         if (intr->def.bit_size == 16 &&
+             (op == nir_op_fadd || op == nir_op_fmul))
+            return 0;
          return is_small_int(intr->def.bit_size) ? 32 : 0;
+      }
 
       case nir_intrinsic_vote_feq:
       case nir_intrinsic_vote_ieq:
@@ -1503,15 +1509,11 @@ static bool is_64bit_subgroup_op(const nir_intrinsic_instr *intr,
    if (!nir_intrinsic_infos[intr->intrinsic].has_dest)
       return false;
 
-   /* F16 sums and products round at each step: build them from shuffles.
-    * Other reductions, 64-bit ones too, keep the single-loop emulation. */
+   /* Reductions, 64-bit ones too, keep the single-loop emulation. */
    if (intr->intrinsic == nir_intrinsic_reduce ||
        intr->intrinsic == nir_intrinsic_inclusive_scan ||
-       intr->intrinsic == nir_intrinsic_exclusive_scan) {
-      nir_op op = nir_intrinsic_reduction_op(intr);
-      return intr->def.bit_size == 16 &&
-             (op == nir_op_fadd || op == nir_op_fmul);
-   }
+       intr->intrinsic == nir_intrinsic_exclusive_scan)
+      return false;
 
    if (intr->def.bit_size == 64)
       return true;
