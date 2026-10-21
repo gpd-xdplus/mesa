@@ -1003,6 +1003,7 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
          external_info = ext;
          break;
       case VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO:
+      case VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT:
          break;
       case VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO:
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT:
@@ -1031,6 +1032,13 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
       case VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID:
          /* Filled below, with the external properties. */
          break;
+      case VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT: {
+         VkImageCompressionPropertiesEXT *compression = ext;
+         compression->imageCompressionFlags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+         compression->imageCompressionFixedRateFlags =
+            VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+         break;
+      }
       case VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY: {
          /* Host transfer usage changes nothing in the layout. */
          VkHostImageCopyDevicePerformanceQuery *query = ext;

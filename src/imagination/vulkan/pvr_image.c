@@ -783,6 +783,14 @@ void pvr_GetImageSubresourceLayout2(VkDevice device,
       vk_find_struct(pLayout->pNext, SUBRESOURCE_HOST_MEMCPY_SIZE);
    if (memcpy_size)
       memcpy_size->size = pLayout->subresourceLayout.size;
+
+   VkImageCompressionPropertiesEXT *compression =
+      vk_find_struct(pLayout->pNext, IMAGE_COMPRESSION_PROPERTIES_EXT);
+   if (compression) {
+      compression->imageCompressionFlags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+      compression->imageCompressionFixedRateFlags =
+         VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+   }
 }
 
 void pvr_GetDeviceImageSubresourceLayout(

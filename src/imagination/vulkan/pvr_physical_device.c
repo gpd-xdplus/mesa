@@ -266,6 +266,8 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_drm_format_modifier = true,
       .EXT_image_sliced_view_of_3d = true,
+      .EXT_image_compression_control = true,
+      .EXT_image_compression_control_swapchain = PVR_USE_WSI_PLATFORM,
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
       .EXT_line_rasterization = true,
@@ -646,6 +648,10 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_image_sliced_view_of_3d */
       .imageSlicedViewOf3D = true,
+
+      /* VK_EXT_image_compression_control(_swapchain): nothing is compressed. */
+      .imageCompressionControl = true,
+      .imageCompressionControlSwapchain = PVR_USE_WSI_PLATFORM,
 
       /* VK_EXT_map_memory_placed */
       .memoryMapPlaced = true,
