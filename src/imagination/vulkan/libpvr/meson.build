@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 libpvr_shader_files = files(
+  'pvr_copy.cl',
   'pvr_query.cl',
   'pvr_tess.cl',
   'pvr_xfb.cl',

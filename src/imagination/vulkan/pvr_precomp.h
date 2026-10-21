@@ -84,6 +84,17 @@ void PVR_PER_ARCH(cmd_precomp_standalone)(struct pvr_cmd_buffer *cmd_buffer,
 
 #   define pvr_arch_cmd_precomp_standalone PVR_PER_ARCH(cmd_precomp_standalone)
 
+/* The same over a grid of workgroups. */
+void PVR_PER_ARCH(cmd_precomp_standalone_grid)(
+   struct pvr_cmd_buffer *cmd_buffer,
+   enum pvr_libpoly_program program,
+   const void *args,
+   size_t args_size,
+   const uint32_t grid[static 3]);
+
+#   define pvr_arch_cmd_precomp_standalone_grid \
+      PVR_PER_ARCH(cmd_precomp_standalone_grid)
+
 #endif
 
 const pco_precomp_data *

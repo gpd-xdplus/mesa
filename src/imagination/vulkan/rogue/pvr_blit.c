@@ -30,6 +30,7 @@
 #include "pvr_blit.h"
 #include "pvr_buffer.h"
 #include "pvr_clear.h"
+#include "pvr_copy.h"
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
@@ -1900,6 +1901,41 @@ void pvr_rogue_CmdFillBuffer(VkCommandBuffer commandBuffer,
                               true);
 
    PVR_TRACE_END_TRANSFER(cmd_buffer);
+}
+
+void pvr_rogue_CmdCopyMemoryIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryIndirectInfoKHR *pCopyMemoryIndirectInfo)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   const VkCopyMemoryIndirectInfoKHR *info = pCopyMemoryIndirectInfo;
+   const uint32_t max_rows = 64U * 1024U - 1U;
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   for (uint32_t first = 0; first < info->copyCount; first += max_rows) {
+      const struct cs_copy_memory_indirect_args args = {
+         .records = info->copyAddressRange.address,
+         .stride_B = info->copyAddressRange.stride,
+         .first = first,
+      };
+      const uint32_t rows = MIN2(info->copyCount - first, max_rows);
+
+      pvr_arch_cmd_precomp_standalone_grid(
+         cmd_buffer,
+         CS_COPY_MEMORY_INDIRECT,
+         &args,
+         sizeof(args),
+         (uint32_t[]){ PVR_COPY_GROUPS, rows, 1 });
+   }
+}
+
+void pvr_rogue_CmdCopyMemoryToImageIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryToImageIndirectInfoKHR *pCopyMemoryToImageIndirectInfo)
+{
+   /* Not reachable: indirectMemoryToImageCopy is not advertised. */
+   UNREACHABLE("vkCmdCopyMemoryToImageIndirectKHR");
 }
 
 /**

@@ -150,6 +150,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = true,
       .KHR_copy_commands2 = true,
+      .KHR_copy_memory_indirect = pvr_precomp_supported(dev_info),
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_draw_indirect_count = true,
@@ -572,6 +573,10 @@ static void pvr_physical_device_get_supported_features(
        */
       .conditionalRendering = pvr_precomp_supported(dev_info),
       .inheritedConditionalRendering = false,
+
+      /* VK_KHR_copy_memory_indirect: memory copies run as a compute kernel. */
+      .indirectMemoryCopy = pvr_precomp_supported(dev_info),
+      .indirectMemoryToImageCopy = false,
 
       /* VK_EXT_attachment_feedback_loop_layout */
       .attachmentFeedbackLoopLayout = true,
@@ -1138,6 +1143,9 @@ static bool pvr_physical_device_get_properties(
 
       /* VK_EXT_multi_draw */
       .maxMultiDrawCount = 2048,
+
+      /* VK_KHR_copy_memory_indirect */
+      .supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
 
       /* VK_EXT_shader_tile_image */
       .shaderTileImageCoherentReadAccelerated = true,

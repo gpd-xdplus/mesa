@@ -10723,6 +10723,20 @@ void PVR_PER_ARCH(cmd_precomp_standalone)(struct pvr_cmd_buffer *cmd_buffer,
                                           const void *args,
                                           size_t args_size)
 {
+   pvr_arch_cmd_precomp_standalone_grid(cmd_buffer,
+                                        program,
+                                        args,
+                                        args_size,
+                                        (uint32_t[]){ 1, 1, 1 });
+}
+
+void PVR_PER_ARCH(cmd_precomp_standalone_grid)(
+   struct pvr_cmd_buffer *cmd_buffer,
+   enum pvr_libpoly_program program,
+   const void *args,
+   size_t args_size,
+   const uint32_t grid[static 3])
+{
    const uint32_t all_stages =
       PVR_PIPELINE_STAGE_ALL_BITS | PVR_PIPELINE_STAGE_QUERY_BIT;
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
@@ -10757,7 +10771,7 @@ void PVR_PER_ARCH(cmd_precomp_standalone)(struct pvr_cmd_buffer *cmd_buffer,
                                  program,
                                  args,
                                  args_size,
-                                 (uint32_t[]){ 1, 1, 1 },
+                                 grid,
                                  PVR_DEV_ADDR_INVALID);
 
    result =
