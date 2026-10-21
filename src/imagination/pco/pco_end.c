@@ -98,6 +98,9 @@ bool pco_end(pco_shader *shader)
 {
    bool progress = false;
 
+   if (shader->stage == MESA_SHADER_FRAGMENT && shader->data.fs.prologue)
+      return false;
+
    pco_foreach_func_in_shader(func, shader) {
       pco_block *last_block = pco_func_last_block(func);
       pco_instr *last_instr = pco_last_instr(last_block);

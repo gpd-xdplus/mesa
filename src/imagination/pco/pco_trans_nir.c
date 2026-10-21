@@ -2897,6 +2897,17 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       instr = trans_blend_load(tctx, intr, dest);
       break;
 
+   case nir_intrinsic_load_fs_stats_addr_pco:
+      assert(tctx->stage == MESA_SHADER_FRAGMENT);
+      instr = trans_load_common_store(tctx,
+                                      intr,
+                                      dest,
+                                      pco_ref_null(),
+                                      0u,
+                                      false,
+                                      &tctx->shader->data.fs.stats_addr);
+      break;
+
    case nir_intrinsic_load_packed_sample_location_pco:
       assert(tctx->stage == MESA_SHADER_FRAGMENT);
       instr = trans_load_packed_sample_location(tctx, intr, dest, src[0]);
