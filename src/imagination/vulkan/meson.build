@@ -49,6 +49,7 @@ pvr_files = files(
   'pvr_host_copy.c',
   'pvr_image.c',
   'pvr_instance.c',
+  'pvr_nir_lower_bary.c',
   'pvr_nir_lower_ycbcr.c',
   'pvr_nir_lower_tess.c',
   'pvr_physical_device.c',
