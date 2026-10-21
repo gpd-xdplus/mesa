@@ -2525,6 +2525,59 @@ static bool lower_tex_min_lod(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+
+/* Output stores carry no interpolation: rebuilt output variables take back
+ * the qualifiers reverse linking gave them, by slot and component.
+ */
+static void save_output_interp(nir_shader *nir,
+                               uint8_t interp[VARYING_SLOT_MAX][4])
+{
+   memset(interp, INTERP_MODE_NONE, VARYING_SLOT_MAX * 4);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      return;
+
+   nir_foreach_shader_out_variable (var, nir) {
+      if (var->data.location < 0 || var->data.compact)
+         continue;
+
+      const struct glsl_type *type = var->type;
+      if (nir_is_arrayed_io(var, nir->info.stage))
+         type = glsl_get_array_element(type);
+
+      const unsigned slots = glsl_count_attribute_slots(type, false);
+      const struct glsl_type *elem = glsl_without_array(type);
+      const unsigned comps =
+         glsl_get_components(elem) * (glsl_type_is_64bit(elem) ? 2 : 1);
+      for (unsigned s = 0; s < slots; s++) {
+         const unsigned slot = var->data.location + s;
+         if (slot >= VARYING_SLOT_MAX)
+            break;
+
+         for (unsigned c = var->data.location_frac;
+              c < MIN2(var->data.location_frac + MAX2(comps, 1), 4); c++)
+            interp[slot][c] = var->data.interpolation;
+      }
+   }
+}
+
+static void restore_output_interp(nir_shader *nir,
+                                  const uint8_t interp[VARYING_SLOT_MAX][4])
+{
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      return;
+
+   nir_foreach_shader_out_variable (var, nir) {
+      const int slot = var->data.location;
+
+      if (slot < 0 || slot >= VARYING_SLOT_MAX || var->data.compact ||
+          var->data.interpolation != INTERP_MODE_NONE)
+         continue;
+
+      var->data.interpolation = interp[slot][var->data.location_frac];
+   }
+}
+
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -2703,8 +2756,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_lower_helper_writes, true);
 
    /* Internal shaders will be using invalid32 types at this stage. */
-   if (!internal)
+   if (!internal) {
+      uint8_t interp[VARYING_SLOT_MAX][4];
+
+      save_output_interp(nir, interp);
       NIR_PASS(_, nir, nir_unlower_io_to_vars, true);
+      restore_output_interp(nir, interp);
+   }
 
    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
       pco_nir_lower_clip_cull_vars(nir);
