@@ -202,20 +202,6 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
 }
 
 /**
- * \brief Checks whether two varying variables are the same.
- *
- * \param[in] out_var The first varying being compared.
- * \param[in] in_var The second varying being compared.
- * \return True if the varyings match.
- */
-static bool varyings_match(nir_variable *out_var, nir_variable *in_var)
-{
-   return in_var->data.location == out_var->data.location &&
-          in_var->data.location_frac == out_var->data.location_frac &&
-          in_var->type == out_var->type;
-}
-
-/**
  * \brief Gather fragment shader data pass.
  *
  * \param[in] b NIR builder.
@@ -1836,12 +1822,18 @@ void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer)
          in_var->data.interpolation = INTERP_MODE_SMOOTH;
       }
 
+      /* By slot: either side may hold a slot as part of a larger type. */
+      const unsigned in_slots =
+         glsl_count_attribute_slots(in_var->type, false);
       nir_foreach_shader_out_variable (out_var, producer) {
-         if (!varyings_match(out_var, in_var))
+         const unsigned out_slots =
+            glsl_count_attribute_slots(out_var->type, false);
+         if (out_var->data.compact || in_var->data.compact ||
+             out_var->data.location + out_slots <= in_var->data.location ||
+             out_var->data.location >= in_var->data.location + in_slots)
             continue;
 
          out_var->data.interpolation = in_var->data.interpolation;
-         break;
       }
    }
 
