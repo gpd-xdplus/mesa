@@ -45,6 +45,8 @@ struct pvr_eot_props {
 
 nir_shader *pvr_usc_fs_pfo_passthrough_nir (pco_ctx *ctx);
 
+pco_shader *pvr_usc_fs_count_prologue(pco_ctx *ctx, unsigned addr_shared);
+
 pco_shader *pvr_usc_eot(pco_ctx *ctx,
                         struct pvr_eot_props *props,
                         const struct pvr_device_info *dev_info);

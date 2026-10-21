@@ -962,6 +962,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rt_submit_mtx, mtx_plain);
    simple_mtx_init(&device->tess_heap_pool_mtx, mtx_plain);
    simple_mtx_init(&device->precomp.mtx, mtx_plain);
+   simple_mtx_init(&device->fs_prologues.mtx, mtx_plain);
+   util_dynarray_init(&device->fs_prologues.progs, NULL);
    memset(device->precomp.kernels, 0, sizeof(device->precomp.kernels));
    list_inithead(&device->render_states);
 
@@ -1104,6 +1106,13 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_device_finish_compute_idfwdf_state(device);
    pvr_arch_device_destroy_compute_query_programs(device);
    pvr_arch_precomp_finish(device);
+   util_dynarray_foreach (&device->fs_prologues.progs,
+                          struct pvr_fs_prologue *,
+                          prog) {
+      vk_free(&device->vk.alloc, *prog);
+   }
+   util_dynarray_fini(&device->fs_prologues.progs);
+   simple_mtx_destroy(&device->fs_prologues.mtx);
    pvr_bo_suballoc_free(device->pds_compute_fence_program.pvr_bo);
    pvr_bo_suballoc_free(device->nop_program.pds.pvr_bo);
    pvr_bo_suballoc_free(device->nop_program.usc);

@@ -260,9 +260,13 @@ static bool lower_tess_sysval(nir_builder *b,
       break;
    }
 
-   /* No pipeline statistics: their counters go to scratch. */
    case nir_intrinsic_load_stat_query_address_poly:
-      repl = nir_iadd_imm(b, TESS_PUSH(b, sink), PVR_SINK_RW_OFFSET);
+      repl = nir_load_global_constant(
+         b,
+         1,
+         64,
+         nir_iadd_imm(b, TESS_PUSH(b, stats), nir_intrinsic_base(intr) * 8),
+         .align_mul = 8);
       break;
 
    case nir_intrinsic_load_provoking_last:
