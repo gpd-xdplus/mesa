@@ -1072,10 +1072,11 @@ static bool lower_pvi(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    assert(location >= VERT_ATTRIB_GENERIC0 &&
           location <= VERT_ATTRIB_GENERIC15);
 
-   ASSERTED nir_src *offset = &intr->src[0];
-   assert(nir_src_as_uint(*offset) == 0);
-
-   nir_def *attrib = state->attribs[location - VERT_ATTRIB_GENERIC0];
+   /* The upper half of a dual-slot 64-bit input is one slot on. */
+   const unsigned slot =
+      location - VERT_ATTRIB_GENERIC0 + nir_src_as_uint(intr->src[0]);
+   nir_def *attrib = slot < ARRAY_SIZE(state->attribs) ? state->attribs[slot]
+                                                        : NULL;
 
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -1100,6 +1101,62 @@ static bool lower_pvi(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    nir_def_rewrite_uses(&intr->def, attrib);
    nir_instr_remove(&intr->instr);
    return true;
+}
+
+/* 64-bit channels arrive raw as dword pairs, the attribute's upper half (past
+ * 4 dwords) read through its next slot; missing channels default to (0, 0, 0, 1).
+ */
+static void load_attrib_64(nir_builder *b,
+                           struct pvi_state *state,
+                           nir_variable *var,
+                           unsigned u,
+                           gl_vert_attrib location,
+                           enum pipe_format format,
+                           nir_alu_type base_type,
+                           unsigned format_dwords)
+{
+   const unsigned nr_channels = util_format_get_nr_components(format);
+   const bool is_float = nir_alu_type_get_base_type(base_type) == nir_type_float;
+   nir_def *dwords[8];
+
+   var->type = format_dwords > 4
+                  ? glsl_array_type(glsl_uint_type(), format_dwords, 0)
+                  : glsl_uvec_type(format_dwords);
+
+   for (unsigned c = 0; c < ARRAY_SIZE(dwords); ++c) {
+      const unsigned chan = c / 2;
+
+      if (chan < nr_channels) {
+         dwords[c] = nir_load_input(b,
+                                    1,
+                                    32,
+                                    nir_imm_int(b, 0),
+                                    .range = 1,
+                                    .component = c % 4,
+                                    .dest_type = nir_type_invalid | 32,
+                                    .io_semantics = (nir_io_semantics){
+                                       .location = location + c / 4,
+                                       .num_slots = 1,
+                                    });
+      } else if (chan == 3) {
+         dwords[c] = nir_imm_int(b, c % 2 ? (is_float ? 0x3ff00000 : 0)
+                                          : (is_float ? 0 : 1));
+      } else {
+         dwords[c] = nir_imm_int(b, 0);
+      }
+   }
+
+   state->attribs[u] = nir_vec(b, dwords, 4);
+   if (u + 1 < ARRAY_SIZE(state->attribs))
+      state->attribs[u + 1] = nir_vec(b, &dwords[4], 4);
+
+   /* The next slot is this attribute's: no vtxin range of its own. */
+   if (format_dwords > 4) {
+      nir_foreach_variable_with_modes_safe (v, b->shader, nir_var_shader_in) {
+         if (v->data.location == location + 1)
+            exec_node_remove(&v->node);
+      }
+   }
 }
 
 /**
@@ -1159,6 +1216,13 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs)
 
       unsigned format_dwords =
          DIV_ROUND_UP(util_format_get_blocksize(format), sizeof(uint32_t));
+
+      if (util_format_get_max_channel_size(format) == 64) {
+         load_attrib_64(&b, &state, var, u, location, format, base_type,
+                        format_dwords);
+         continue;
+      }
+
       var->type = glsl_uvec_type(format_dwords);
 
       nir_def *packed_comps[4];
