@@ -80,6 +80,9 @@ pvr_nir_passthrough_gs_key(void *mem_ctx,
                            const nir_shader *vs,
                            enum mesa_prim prim);
 
+const struct glsl_type *pvr_glsl_slot_type(const struct glsl_type *type,
+                                           unsigned slot);
+
 bool pvr_nir_outputs_to_vars(nir_shader *nir, const nir_shader *templates);
 bool pvr_nir_lower_clip_halfz_io(nir_shader *nir);
 bool pvr_nir_lower_clip_halfz_deref(nir_shader *nir);
