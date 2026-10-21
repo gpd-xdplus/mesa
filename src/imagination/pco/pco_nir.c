@@ -1506,12 +1506,14 @@ static bool is_64bit_subgroup_op(const nir_intrinsic_instr *intr,
    if (intr->def.bit_size == 64)
       return true;
 
-   /* F16 reductions round at each step: build them from shuffles. */
+   /* F16 sums and products round at each step: build them from shuffles.
+    * Min and max are exact in F32 and keep the single-loop emulation. */
    if (intr->def.bit_size == 16 &&
        (intr->intrinsic == nir_intrinsic_reduce ||
         intr->intrinsic == nir_intrinsic_inclusive_scan ||
         intr->intrinsic == nir_intrinsic_exclusive_scan) &&
-       nir_op_infos[nir_intrinsic_reduction_op(intr)].output_type == nir_type_float)
+       (nir_intrinsic_reduction_op(intr) == nir_op_fadd ||
+        nir_intrinsic_reduction_op(intr) == nir_op_fmul))
       return true;
 
    for (unsigned s = 0; s < nir_intrinsic_infos[intr->intrinsic].num_srcs; s++) {
