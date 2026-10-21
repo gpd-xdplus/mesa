@@ -2295,6 +2295,81 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    return false;
 }
 
+/* 64-bit atomic loads and stores become atomics, so they take the lock the
+ * other 64-bit atomics on their address take.
+ */
+static bool
+lower_int64_atomic_load_store(nir_builder *b, nir_intrinsic_instr *intr,
+                              UNUSED void *cb_data)
+{
+   if (!nir_intrinsic_has_access(intr) ||
+       !(nir_intrinsic_access(intr) & ACCESS_ATOMIC))
+      return false;
+
+   const bool store = intr->intrinsic == nir_intrinsic_store_ssbo ||
+                      intr->intrinsic == nir_intrinsic_store_global ||
+                      intr->intrinsic == nir_intrinsic_store_shared;
+   if (!store && intr->intrinsic != nir_intrinsic_load_ssbo &&
+       intr->intrinsic != nir_intrinsic_load_global &&
+       intr->intrinsic != nir_intrinsic_load_shared)
+      return false;
+
+   nir_def *value = store ? intr->src[0].ssa : &intr->def;
+   if (value->bit_size != 64)
+      return false;
+
+   assert(value->num_components == 1);
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   /* A load adds zero: the word is read under the lock and not written. */
+   nir_atomic_op op = store ? nir_atomic_op_xchg : nir_atomic_op_iadd;
+   nir_def *data = store ? value : nir_imm_int64(b, 0);
+   enum gl_access_qualifier access =
+      nir_intrinsic_access(intr) | ACCESS_COHERENT;
+
+   nir_def *res;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+      res = nir_ssbo_atomic(b,
+                            64,
+                            intr->src[store].ssa,
+                            intr->src[store + 1].ssa,
+                            data,
+                            .atomic_op = op,
+                            .access = access);
+      break;
+
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_store_global:
+      res = nir_global_atomic(b,
+                              64,
+                              intr->src[store].ssa,
+                              data,
+                              .atomic_op = op,
+                              .access = access);
+      break;
+
+   default:
+      res = nir_shared_atomic(b,
+                              64,
+                              intr->src[store].ssa,
+                              data,
+                              .base = nir_intrinsic_base(intr),
+                              .atomic_op = op,
+                              .access = access);
+      break;
+   }
+
+   if (store)
+      nir_instr_remove(&intr->instr);
+   else
+      nir_def_replace(&intr->def, res);
+
+   return true;
+}
+
 /* 64-bit shared atomics take the global lock words: shmem goes global. */
 static bool has_int64_shared_atomics(nir_shader *nir)
 {
@@ -2519,6 +2594,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_lower_explicit_io,
             nir_var_mem_push_const | nir_var_mem_shared,
             nir_address_format_32bit_offset);
+
+   NIR_PASS(_,
+            nir,
+            nir_shader_intrinsics_pass,
+            lower_int64_atomic_load_store,
+            nir_metadata_control_flow,
+            NULL);
 
    /* Float atomics have no hardware op: compare-and-swap loops. */
    NIR_PASS(_, nir, nir_lower_atomics, is_int_atomic);
