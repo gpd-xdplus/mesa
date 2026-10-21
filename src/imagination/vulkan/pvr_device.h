@@ -64,6 +64,12 @@ struct pvr_compute_query_shader {
 
 #define PVR_TESS_HEAP_POOL_MAX 4
 
+struct pvr_fs_prologue {
+   uint32_t size;
+   uint32_t temps;
+   uint8_t code[];
+};
+
 struct pvr_device {
    struct vk_device vk;
    struct pvr_instance *instance;
@@ -303,6 +309,14 @@ struct pvr_device {
    simple_mtx_t rt_submit_mtx;
 
    struct pvr_precomp_state precomp;
+
+   /* Fragment invocation-counting prologues, by the shared holding the
+    * counter address; struct pvr_fs_prologue *, built on first use.
+    */
+   struct {
+      simple_mtx_t mtx;
+      struct util_dynarray progs;
+   } fs_prologues;
 
    /* Bytes of the emulated-geometry heap given to each command buffer; grows
     * when a completed command buffer is found to have needed more.

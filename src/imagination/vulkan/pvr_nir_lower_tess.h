@@ -26,6 +26,9 @@ struct pvr_tess_push {
    /* PVR_SINK_SIZE bytes: zeros to read, then scratch to write. */
    uint64_t sink;
 
+   /* Where poly's pre_gs adds each statistic, by PIPE_STAT_QUERY index. */
+   uint64_t stats;
+
    uint32_t index_size_B;
    uint32_t draw_id;
 };

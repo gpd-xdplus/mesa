@@ -21,6 +21,8 @@
 #include "pvr_job_render.h"
 #include "pvr_hw_pass.h"
 #include "pvr_types.h"
+#include "util/bitscan.h"
+#include "util/u_math.h"
 
 #include "util/perf/u_trace.h"
 
@@ -217,6 +219,11 @@ struct pvr_sub_cmd_gfx {
 
    const struct pvr_query_pool *query_pool;
    struct util_dynarray sec_query_indices;
+
+   /* Availability words of statistics queries counting fragment shader
+    * invocations, written once the fragment job is done.
+    */
+   struct util_dynarray stats_availability;
 
    /* Control stream builder object */
    struct pvr_csb control_stream;
@@ -490,9 +497,12 @@ struct pvr_cmd_buffer_draw_state {
    bool draw_indexed;
 };
 
+/* Pipeline statistics the driver counts. */
+#define PVR_STAT_COUNT 11U
+
 struct pvr_push_constants {
    /* Room after the application's range for emulated tessellation. */
-   uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE + 64];
+   uint8_t data[PVR_MAX_PUSH_CONSTANTS_SIZE + 80];
    unsigned bytes_updated;
    pvr_dev_addr_t dev_addr;
    bool dirty;
@@ -620,6 +630,9 @@ struct pvr_cmd_buffer_state {
       bool draw_variant : 1;
 
       bool vis_test;
+
+      /* The fragment shader invocation counter started or stopped. */
+      bool fs_stats : 1;
    } dirty;
 
    struct pvr_cmd_buffer_draw_state draw_state;
@@ -646,6 +659,16 @@ struct pvr_cmd_buffer_state {
    struct {
       pvr_dev_addr_t prims_generated[PVR_MAX_XFB_STREAMS];
       pvr_dev_addr_t xfb[PVR_MAX_XFB_STREAMS];
+
+      /* The active pipeline statistics query's first counter, its
+       * statistics, and what draws and dispatches add to each, by bit.
+       */
+      pvr_dev_addr_t stats;
+      VkQueryPipelineStatisticFlags stats_flags;
+      uint32_t stats_host[PVR_STAT_COUNT];
+
+      /* Holds the fragment shader invocation counter's address, or zero. */
+      pvr_dev_addr_t fs_stats_src;
    } counted_queries;
 
    uint32_t max_shared_regs;
@@ -673,6 +696,9 @@ struct pvr_cmd_buffer_state {
 
       /* PVR_SINK_SIZE bytes for poly's read-only zeros and scratch. */
       pvr_dev_addr_t sink;
+
+      /* pre_gs's statistics counters while no statistics query is active. */
+      pvr_dev_addr_t null_stats;
    } xfb;
 
    /* The active conditional rendering predicate, a u32; invalid when none. */
@@ -771,6 +797,38 @@ pvr_cmd_buffer_set_error_unwarned(struct pvr_cmd_buffer *cmd_buffer,
       cmd_buffer->vk.record_result = error;
 
    return error;
+}
+
+/* The active statistics query's counter for one statistic, or invalid. */
+static inline pvr_dev_addr_t
+pvr_stat_addr(const struct pvr_cmd_buffer_state *state,
+              VkQueryPipelineStatisticFlagBits stat)
+{
+   const VkQueryPipelineStatisticFlags flags =
+      state->counted_queries.stats_flags;
+
+   if (!(flags & stat))
+      return PVR_DEV_ADDR_INVALID;
+
+   return PVR_DEV_ADDR_OFFSET(state->counted_queries.stats,
+                              util_bitcount(flags & (stat - 1)) *
+                                 sizeof(uint32_t));
+}
+
+static inline bool
+pvr_cmd_counts_fs_invocations(const struct pvr_cmd_buffer_state *state)
+{
+   return state->counted_queries.stats_flags &
+          VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+}
+
+/* Adds a count known when recording to an active statistic. */
+static inline void pvr_stat_add_host(struct pvr_cmd_buffer_state *state,
+                                     VkQueryPipelineStatisticFlagBits stat,
+                                     uint32_t value)
+{
+   if (state->counted_queries.stats_flags & stat)
+      state->counted_queries.stats_host[util_logbase2(stat)] += value;
 }
 
 static inline bool pvr_sub_cmd_gfx_requires_split_submit(

@@ -179,6 +179,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                            VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT);
 
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
+         util_dynarray_fini(&sub_cmd->gfx.stats_availability);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
          util_dynarray_foreach (&sub_cmd->gfx.geom_splits,
                                 struct pvr_geom_split,
@@ -2924,6 +2925,27 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
          return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
    }
 
+   if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+       !(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+         cmd_buffer->usage_flags &
+            VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
+      util_dynarray_foreach (&sub_cmd->gfx.stats_availability,
+                             uint64_t,
+                             addr) {
+         const struct cs_write_u32_args args = {
+            .address = *addr,
+            .value = 1,
+         };
+
+         pvr_arch_cmd_precomp_standalone(cmd_buffer,
+                                         CS_WRITE_U32,
+                                         &args,
+                                         sizeof(args));
+      }
+
+      util_dynarray_clear(&sub_cmd->gfx.stats_availability);
+   }
+
    if (query_pool) {
       struct pvr_query_info query_info;
 
@@ -3193,6 +3215,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       }
 
       sub_cmd->gfx.sec_query_indices = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.stats_availability = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.unbound_deferred_clears = UTIL_DYNARRAY_INIT;
       break;
 
@@ -6583,6 +6606,8 @@ static VkResult pvr_flush_push_descriptors(
    return VK_SUCCESS;
 }
 
+static bool pvr_cmd_fs_counts(const struct pvr_cmd_buffer_state *state);
+
 static VkResult pvr_setup_descriptor_mappings_for(
    struct pvr_cmd_buffer *const cmd_buffer,
    enum pvr_stage_allocation stage,
@@ -6960,6 +6985,38 @@ static VkResult pvr_setup_descriptor_mappings_for(
       args.buffer[buffer].addr = tile_buffer_bo->dev_addr.addr;
       args.buffer[buffer].start = data->fs.tile_buffers.start;
       args.buffer[buffer].count = data->fs.tile_buffers.count;
+      buffer++;
+   }
+
+   /* While counting, the counter address follows the shader's shareds. */
+   if (stage == PVR_STAGE_ALLOCATION_FRAGMENT && pvr_cmd_fs_counts(state)) {
+      const struct pvr_fragment_shader_state *fs_state =
+         &state->gfx_pipeline->shader_state.fragment;
+
+      if (!state->counted_queries.fs_stats_src.addr) {
+         const uint64_t counter =
+            pvr_stat_addr(
+               state,
+               VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)
+               .addr;
+         struct pvr_suballoc_bo *src_bo;
+
+         /* The shader tests the high word only. */
+         assert(!counter || counter >> 32);
+
+         result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                     &counter,
+                                                     sizeof(counter),
+                                                     &src_bo);
+         if (result != VK_SUCCESS)
+            return result;
+
+         state->counted_queries.fs_stats_src = src_bo->dev_addr;
+      }
+
+      args.buffer[buffer].addr = state->counted_queries.fs_stats_src.addr;
+      args.buffer[buffer].start = fs_state->count.shareds - 2;
+      args.buffer[buffer].count = 2;
       buffer++;
    }
 
@@ -7776,6 +7833,13 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    if (!groupCountX || !groupCountY || !groupCountZ)
       return;
 
+   const unsigned *local = cmd_buffer->state.compute_pipeline->cs_data.cs
+                              .workgroup_size;
+   pvr_stat_add_host(&cmd_buffer->state,
+                     VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT,
+                     groupCountX * groupCountY * groupCountZ * local[0] *
+                        local[1] * local[2]);
+
    if (cmd_buffer->state.cond.pred.addr) {
       pvr_cmd_cond_dispatch(
          cmd_buffer,
@@ -7799,6 +7863,24 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   const pvr_dev_addr_t invocations = pvr_stat_addr(
+      &cmd_buffer->state,
+      VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT);
+   if (invocations.addr) {
+      const unsigned *local = cmd_buffer->state.compute_pipeline->cs_data.cs
+                                 .workgroup_size;
+      const struct cs_count_dispatch_args args = {
+         .counter = invocations.addr,
+         .groups = buffer->dev_addr.addr + offset,
+         .local_size = local[0] * local[1] * local[2],
+      };
+
+      pvr_arch_cmd_precomp_standalone(cmd_buffer,
+                                      CS_COUNT_DISPATCH,
+                                      &args,
+                                      sizeof(args));
+   }
 
    if (cmd_buffer->state.cond.pred.addr) {
       pvr_cmd_cond_dispatch(cmd_buffer,
@@ -8007,6 +8089,13 @@ pvr_needs_fs_passthrough(const struct vk_dynamic_graphics_state *dynamic_state)
    return partial_sample_mask;
 }
 
+/* Fragment shaders enter at their counting prologue. */
+static bool pvr_cmd_fs_counts(const struct pvr_cmd_buffer_state *state)
+{
+   return pvr_cmd_counts_fs_invocations(state) &&
+          state->gfx_pipeline->shader_state.fragment.count.size;
+}
+
 static void
 pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
                                 struct ROGUE_TA_STATE_ISPA *const ispa_out)
@@ -8021,6 +8110,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
    struct pvr_ppp_state *const ppp_state = &cmd_buffer->state.ppp_state;
    bool skip_fs = fragment_shader_state->is_passthrough &&
                   !pvr_needs_fs_passthrough(dynamic_state);
+   const bool count_fs = pvr_cmd_fs_counts(&cmd_buffer->state);
 
    const bool rasterizer_discard = dynamic_state->rs.rasterizer_discard_enable;
    const uint32_t subpass_idx = pass_info->subpass_idx;
@@ -8108,7 +8198,8 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
 
       ispa.passtype = fragment_shader_state->pass_type;
 
-      if (dynamic_state->cb.logic_op_enable &&
+      /* Hidden surface removal would skip counted invocations. */
+      if ((dynamic_state->cb.logic_op_enable || count_fs) &&
           fragment_shader_state->pass_type == ROGUE_TA_PASSTYPE_OPAQUE)
          ispa.passtype = ROGUE_TA_PASSTYPE_TRANSLUCENT;
 
@@ -8234,6 +8325,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
       ispctl.tagwritedisable =
          rasterizer_discard || !fragment_shader_state->shader_bo || skip_fs ||
          (fragment_shader_state->pass_type == ROGUE_TA_PASSTYPE_OPAQUE &&
+          !count_fs &&
           !cmd_buffer->state.gfx_pipeline->fs_data.fs.uses.visible_output);
 
       ispctl.two_sided = is_two_sided;
@@ -8679,6 +8771,11 @@ setup_pds_fragment_program(struct pvr_cmd_buffer *const cmd_buffer,
    };
    VkResult result;
 
+   if (pvr_cmd_fs_counts(state)) {
+      doutu.exe_off -= fragment_state->count.size;
+      doutu.temps = fragment_state->count.temps;
+   }
+
    unsigned code_offset = ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_CODE_OFFSET;
    result = pvr_arch_cmd_buffer_upload_pds(
       cmd_buffer,
@@ -8765,6 +8862,9 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    const pco_data *const fs_data = &state->gfx_pipeline->fs_data;
 
+   const struct pvr_fragment_shader_state *const fragment_shader_state =
+      &state->gfx_pipeline->shader_state.fragment;
+   const bool counts = pvr_cmd_fs_counts(state);
    struct pvr_pds_upload pds_fragment_program;
    struct pvr_pds_upload pds_coeff_program;
    VkResult result;
@@ -8801,7 +8901,8 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
                    ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEMPSIZE_UNIT_SIZE);
 
    const uint32_t usc_shared_size =
-      DIV_ROUND_UP(fs_data->common.shareds,
+      DIV_ROUND_UP(counts ? fragment_shader_state->count.shareds
+                          : fs_data->common.shareds,
                    ROGUE_TA_STATE_PDS_SIZEINFO2_USC_SHAREDSIZE_UNIT_SIZE);
 
    const uint32_t max_tiles_in_flight =
@@ -9459,7 +9560,7 @@ pvr_ppp_state_update_required(const struct pvr_cmd_buffer *cmd_buffer)
           header->pres_varying_word0 || header->pres_varying_word1 ||
           header->pres_varying_word2 || header->pres_stream_out_program ||
           header->pres_stream_out_size || state->dirty.fragment_descriptors ||
-          state->dirty.vis_test || state->dirty.gfx_pipeline_binding ||
+          state->dirty.vis_test || state->dirty.fs_stats || state->dirty.gfx_pipeline_binding ||
           state->dirty.isp_userpass ||
           state->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT].dirty ||
           pvr_ppp_dynamic_state_isp_faces_and_control_dirty(dynamic_dirty) ||
@@ -9494,7 +9595,7 @@ pvr_emit_dirty_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    if (!pvr_ppp_state_update_required(cmd_buffer))
       return VK_SUCCESS;
 
-   if (state->dirty.gfx_pipeline_binding) {
+   if (state->dirty.gfx_pipeline_binding || state->dirty.fs_stats) {
       struct ROGUE_TA_STATE_ISPA ispa;
 
       pvr_setup_output_select(cmd_buffer);
@@ -10036,8 +10137,17 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
          sub_cmd->disable_compute_overlap = true;
    }
 
-   sub_cmd->frag_uses_atomic_ops |= fs_data->common.uses.atomics;
-   sub_cmd->frag_has_side_effects |= fs_data->common.uses.side_effects;
+   /* Counting invocations needs every fragment shaded and its atomic. */
+   const bool count_fs = pvr_cmd_fs_counts(state);
+   if (count_fs) {
+      state->max_shared_regs =
+         MAX2(state->max_shared_regs,
+              gfx_pipeline->shader_state.fragment.count.shareds);
+   }
+
+   sub_cmd->frag_uses_atomic_ops |= fs_data->common.uses.atomics || count_fs;
+   sub_cmd->frag_has_side_effects |=
+      fs_data->common.uses.side_effects || count_fs;
    sub_cmd->frag_uses_texture_rw |= false;
    sub_cmd->vertex_uses_texture_rw |= false;
 
@@ -10123,6 +10233,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    }
 
    if (BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
+       state->dirty.fs_stats ||
        BITSET_TEST(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE) ||
        BITSET_TEST(dynamic_state->dirty,
                    MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
@@ -10142,10 +10253,14 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
       return result;
 
    if (state->dirty.fragment_descriptors && !skip_fs) {
+      const struct pvr_fragment_shader_state *fs_state =
+         &state->gfx_pipeline->shader_state.fragment;
+
       result = pvr_setup_descriptor_mappings(
          cmd_buffer,
          PVR_STAGE_ALLOCATION_FRAGMENT,
-         &state->gfx_pipeline->shader_state.fragment.descriptor_state,
+         pvr_cmd_fs_counts(state) ? &fs_state->count.descriptor_state
+                                  : &fs_state->descriptor_state,
          NULL,
          &state->pds_fragment_descriptor_data_offset);
       if (result != VK_SUCCESS) {
@@ -10186,6 +10301,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    state->dirty.isp_userpass = false;
    state->dirty.vertex_bindings = false;
    state->dirty.vis_test = false;
+   state->dirty.fs_stats = false;
 
    return VK_SUCCESS;
 }
@@ -11062,6 +11178,45 @@ static VkResult pvr_xfb_sink(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+/* The counters poly's pre_gs adds to; inactive statistics and poly's own
+ * geometry shader's invocations go to scratch.
+ */
+static VkResult pvr_gs_stats_table(struct pvr_cmd_buffer *cmd_buffer,
+                                   pvr_dev_addr_t sink,
+                                   pvr_dev_addr_t *table_out)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const bool cached = !state->counted_queries.stats_flags;
+
+   if (cached && state->xfb.null_stats.addr) {
+      *table_out = state->xfb.null_stats;
+      return VK_SUCCESS;
+   }
+
+   const bool api_gs = state->gfx_pipeline->gs.api;
+   const VkQueryPipelineStatisticFlags gs_stats =
+      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT;
+   uint64_t table[PVR_STAT_COUNT];
+
+   /* Vulkan's statistic bits are in PIPE_STAT_QUERY order. */
+   for (unsigned i = 0; i < ARRAY_SIZE(table); i++) {
+      const pvr_dev_addr_t addr = pvr_stat_addr(state, BITFIELD_BIT(i));
+      const bool gs_stat = gs_stats & BITFIELD_BIT(i);
+
+      table[i] = addr.addr && (api_gs || !gs_stat)
+                    ? addr.addr
+                    : sink.addr + PVR_SINK_RW_OFFSET;
+   }
+
+   VkResult result =
+      pvr_tess_upload(cmd_buffer, table, sizeof(table), table_out);
+   if (result == VK_SUCCESS && cached)
+      state->xfb.null_stats = *table_out;
+
+   return result;
+}
+
 /* Where a draw through poly's geometry path counts its primitives. */
 /* Per vertex stream. */
 struct pvr_gs_counters {
@@ -11408,6 +11563,12 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       .isolines = info->mode == TESS_PRIMITIVE_ISOLINES,
    };
 
+   tp.statistic =
+      pvr_stat_addr(
+         state,
+         VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT)
+         .addr;
+
    if (!info->points && info->mode != TESS_PRIMITIVE_ISOLINES) {
       tp.ccw = info->ccw ^ (dyn->ts.domain_origin ==
                             VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
@@ -11460,6 +11621,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
    pvr_dev_addr_t p_addr = PVR_DEV_ADDR_INVALID;
    pvr_dev_addr_t gs_grids = PVR_DEV_ADDR_INVALID;
    pvr_dev_addr_t gs_index_base = PVR_DEV_ADDR_INVALID;
+   pvr_dev_addr_t gs_stats = PVR_DEV_ADDR_INVALID;
    struct pvr_gs_counters counters = { 0 };
 
    if (gs) {
@@ -11493,6 +11655,10 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       if (result != VK_SUCCESS)
          return;
 
+      result = pvr_gs_stats_table(cmd_buffer, sink, &gs_stats);
+      if (result != VK_SUCCESS)
+         return;
+
       if (pipeline->gs.shape == POLY_GS_SHAPE_STATIC_INDEXED) {
          result = pvr_tess_upload(cmd_buffer,
                                   pipeline->gs.topology,
@@ -11517,6 +11683,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       .base_instance_addr = base_instance_addr.addr,
       .geometry_params = p_addr.addr,
       .sink = sink.addr,
+      .stats = gs_stats.addr,
       .index_size_B = index_size_B,
       .draw_id = draw->draw_id,
    };
@@ -11676,9 +11843,16 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
 
    const pvr_dev_addr_t prims_counter =
       state->counted_queries.prims_generated[0];
-   if (prims_counter.addr && !gs) {
+   const pvr_dev_addr_t clip_invocations =
+      pvr_stat_addr(state, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT);
+   const pvr_dev_addr_t clip_prims =
+      pvr_stat_addr(state, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT);
+   if ((prims_counter.addr || clip_invocations.addr || clip_prims.addr) &&
+       !gs) {
       const struct cs_count_tess_prims_args prims_args = {
-         .counter = prims_counter.addr,
+         .counter0 = prims_counter.addr,
+         .counter1 = clip_invocations.addr,
+         .counter2 = clip_prims.addr,
          .draw = out_draws.addr,
          .verts_per_prim = mesa_vertices_per_prim(pipeline->tess.prim),
       };
@@ -11980,6 +12154,11 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
          return;
    }
 
+   pvr_dev_addr_t gs_stats;
+   result = pvr_gs_stats_table(cmd_buffer, sink, &gs_stats);
+   if (result != VK_SUCCESS)
+      return;
+
    /* What the rasterization draw indexes, if anything. */
    pvr_dev_addr_t index_base = PVR_DEV_ADDR_INVALID;
    if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
@@ -12001,6 +12180,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       .base_instance_addr = vs_in.base_instance_addr.addr,
       .geometry_params = p_addr.addr,
       .sink = sink.addr,
+      .stats = gs_stats.addr,
       .index_size_B = vs_in.index_size_B,
       .draw_id = draw->draw_id,
    };
@@ -12106,11 +12286,173 @@ out_restore:
    pvr_gs_restore_state(cmd_buffer, &saved);
 }
 
+/* A draw as the primitives-generated query and the vertex and primitive
+ * statistics count it.
+ */
+struct pvr_count_draw {
+   bool indexed;
+   uint32_t count;
+   uint32_t instance_count;
+   uint32_t first;
+
+   /* Draw records, or invalid for a direct draw. */
+   pvr_dev_addr_t indirect;
+   uint32_t draw_count;
+   uint32_t stride;
+};
+
+/* Input assembly, vertex shader and, without a geometry or tessellation
+ * stage, clipping and generated primitives; the stages through compute
+ * count the rest themselves.
+ */
+static void pvr_cmd_count_draw_prims(struct pvr_cmd_buffer *cmd_buffer,
+                                     const struct pvr_count_draw *draw)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd_buffer->vk.dynamic_graphics_state;
+   const enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+   const uint32_t patch_size = MAX2(dyn->ts.patch_control_points, 1);
+   const bool sw = pvr_cmd_uses_tess(cmd_buffer);
+   const bool tess = sw && state->gfx_pipeline->tess.enabled;
+
+   if (!state->counted_queries.prims_generated[0].addr &&
+       !state->counted_queries.stats_flags)
+      return;
+
+   const pvr_dev_addr_t prims[4] = {
+      sw ? PVR_DEV_ADDR_INVALID : state->counted_queries.prims_generated[0],
+      pvr_stat_addr(state, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT),
+      tess ? pvr_stat_addr(state,
+                           VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT)
+      : sw ? PVR_DEV_ADDR_INVALID
+           : pvr_stat_addr(state, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT),
+      sw ? PVR_DEV_ADDR_INVALID
+         : pvr_stat_addr(state, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
+   };
+   const pvr_dev_addr_t verts[2] = {
+      pvr_stat_addr(state, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT),
+      pvr_stat_addr(state, VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT),
+   };
+   const bool restart = draw->indexed && dyn->ia.primitive_restart_enable &&
+                        prim != MESA_PRIM_PATCHES;
+
+   if (!prims[0].addr && !prims[1].addr && !prims[2].addr && !prims[3].addr &&
+       !verts[0].addr && !verts[1].addr)
+      return;
+
+   /* A direct draw's statistics are known now. */
+   if (!draw->indirect.addr && !restart && !prims[0].addr) {
+      const uint32_t n_prims =
+         (prim == MESA_PRIM_PATCHES
+             ? draw->count / patch_size
+             : u_decomposed_prims_for_vertices(prim, draw->count)) *
+         draw->instance_count;
+      const uint32_t n_verts = draw->count * draw->instance_count;
+
+      pvr_stat_add_host(state,
+                        VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT,
+                        n_prims);
+      pvr_stat_add_host(state,
+                        VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT,
+                        n_verts);
+      pvr_stat_add_host(state,
+                        VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT,
+                        n_verts);
+
+      if (tess) {
+         pvr_stat_add_host(
+            state,
+            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT,
+            n_prims);
+      } else if (!sw) {
+         pvr_stat_add_host(state,
+                           VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT,
+                           n_prims);
+         pvr_stat_add_host(state,
+                           VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT,
+                           n_prims);
+      }
+
+      return;
+   }
+
+   if (restart) {
+      const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+      const uint64_t offset = state->index_buffer_binding.offset;
+      const uint32_t index_size_B =
+         vk_index_type_to_bytes(state->index_buffer_binding.type);
+      const struct cs_count_prims_restart_args args = {
+         .prims0 = prims[0].addr,
+         .prims1 = prims[1].addr,
+         .prims2 = prims[2].addr,
+         .prims3 = prims[3].addr,
+         .verts0 = verts[0].addr,
+         .verts1 = verts[1].addr,
+         .indirect = draw->indirect.addr,
+         .index_buffer = ib->dev_addr.addr + offset,
+         .indirect_stride_B = draw->stride,
+         .draw_count = draw->draw_count,
+         .index_size_B = index_size_B,
+         .index_range_el =
+            pvr_index_buffer_end(cmd_buffer) > offset
+               ? MIN2((pvr_index_buffer_end(cmd_buffer) - offset) /
+                         index_size_B,
+                      UINT32_MAX)
+               : 0,
+         .index_count = draw->count,
+         .first_index = draw->first,
+         .instance_count = draw->instance_count,
+         .prim = prim,
+         .patch_size = patch_size,
+      };
+
+      pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                      CS_COUNT_PRIMS_RESTART,
+                                      &args,
+                                      sizeof(args));
+      return;
+   }
+
+   const struct cs_count_prims_args args = {
+      .prims0 = prims[0].addr,
+      .prims1 = prims[1].addr,
+      .prims2 = prims[2].addr,
+      .prims3 = prims[3].addr,
+      .verts0 = verts[0].addr,
+      .verts1 = verts[1].addr,
+      .indirect = draw->indirect.addr,
+      .indirect_stride_B = draw->stride,
+      .draw_count = draw->draw_count,
+      .vertex_count = draw->count,
+      .instance_count = draw->instance_count,
+      .prim = prim,
+      .patch_size = patch_size,
+   };
+
+   pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                   CS_COUNT_PRIMS,
+                                   &args,
+                                   sizeof(args));
+}
+
 /* Draws whose vertex shader runs as compute ahead of the render. */
 static void pvr_cmd_draw_sw_vs(struct pvr_cmd_buffer *cmd_buffer,
                                const struct pvr_tess_draw *draw)
 {
    pvr_cmd_order_sw_vs_inputs(cmd_buffer);
+
+   if (cmd_buffer->state.counted_queries.stats_flags) {
+      pvr_cmd_count_draw_prims(cmd_buffer,
+                               &(struct pvr_count_draw){
+                                  .indexed = draw->indexed,
+                                  .count = draw->count,
+                                  .instance_count = draw->instance_count,
+                                  .first = draw->first,
+                                  .indirect = draw->indirect,
+                                  .draw_count = 1,
+                               });
+   }
 
    if (cmd_buffer->state.gfx_pipeline->tess.enabled)
       pvr_cmd_draw_tess(cmd_buffer, draw);
@@ -12142,80 +12484,6 @@ static void pvr_cmd_draw_tess_indirect(struct pvr_cmd_buffer *cmd_buffer,
                                                            offset + i * stride),
                         });
    }
-}
-
-/* A draw without tessellation or capture, as a primitives-generated query
- * counts it.
- */
-struct pvr_count_draw {
-   bool indexed;
-   uint32_t count;
-   uint32_t instance_count;
-   uint32_t first;
-
-   /* Draw records, or invalid for a direct draw. */
-   pvr_dev_addr_t indirect;
-   uint32_t draw_count;
-   uint32_t stride;
-};
-
-static void pvr_cmd_count_draw_prims(struct pvr_cmd_buffer *cmd_buffer,
-                                     const struct pvr_count_draw *draw)
-{
-   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd_buffer->vk.dynamic_graphics_state;
-   const pvr_dev_addr_t counter = state->counted_queries.prims_generated[0];
-   const enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
-
-   if (!counter.addr)
-      return;
-
-   if (draw->indexed && dyn->ia.primitive_restart_enable) {
-      const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
-      const uint64_t offset = state->index_buffer_binding.offset;
-      const uint32_t index_size_B =
-         vk_index_type_to_bytes(state->index_buffer_binding.type);
-      const struct cs_count_prims_restart_args args = {
-         .counter = counter.addr,
-         .indirect = draw->indirect.addr,
-         .indirect_stride_B = draw->stride,
-         .draw_count = draw->draw_count,
-         .index_buffer = ib->dev_addr.addr + offset,
-         .index_size_B = index_size_B,
-         .index_range_el =
-            pvr_index_buffer_end(cmd_buffer) > offset
-               ? MIN2((pvr_index_buffer_end(cmd_buffer) - offset) /
-                         index_size_B,
-                      UINT32_MAX)
-               : 0,
-         .index_count = draw->count,
-         .first_index = draw->first,
-         .instance_count = draw->instance_count,
-         .prim = prim,
-      };
-
-      pvr_arch_cmd_precomp_pre_render(cmd_buffer,
-                                      CS_COUNT_PRIMS_RESTART,
-                                      &args,
-                                      sizeof(args));
-      return;
-   }
-
-   const struct cs_count_prims_args args = {
-      .counter = counter.addr,
-      .indirect = draw->indirect.addr,
-      .indirect_stride_B = draw->stride,
-      .draw_count = draw->draw_count,
-      .vertex_count = draw->count,
-      .instance_count = draw->instance_count,
-      .prim = prim,
-   };
-
-   pvr_arch_cmd_precomp_pre_render(cmd_buffer,
-                                   CS_COUNT_PRIMS,
-                                   &args,
-                                   sizeof(args));
 }
 
 static void pvr_cmd_draw(struct pvr_cmd_buffer *cmd_buffer,
@@ -13662,6 +13930,13 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_append_dynarray(&state->query_indices,
                                        &sec_sub_cmd->gfx.sec_query_indices);
       }
+
+      util_dynarray_append_dynarray(&primary_sub_cmd->gfx.stats_availability,
+                                    &sec_sub_cmd->gfx.stats_availability);
+      primary_sub_cmd->gfx.frag_uses_atomic_ops |=
+         sec_sub_cmd->gfx.frag_uses_atomic_ops;
+      primary_sub_cmd->gfx.frag_has_side_effects |=
+         sec_sub_cmd->gfx.frag_has_side_effects;
 
       if (!PVR_HAS_FEATURE(dev_info, gs_rta_support)) {
          util_dynarray_foreach (&sec_sub_cmd->gfx.unbound_deferred_clears,

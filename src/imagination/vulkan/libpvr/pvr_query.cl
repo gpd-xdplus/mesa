@@ -49,19 +49,40 @@ cs_query_copy(constant uint32_t *results,
    }
 }
 
-/* Adds the primitives of a draw, or of each record of an indirect draw, to a
- * counter.
+static inline void
+pvr_count(global uint32_t *counter, uint32_t value)
+{
+   if (counter)
+      *counter += value;
+}
+
+static inline uint32_t
+pvr_prims_for_vertices(uint32_t prim, uint32_t patch_size, uint32_t vertices)
+{
+   return prim == MESA_PRIM_PATCHES
+             ? vertices / patch_size
+             : u_decomposed_prims_for_vertices(prim, vertices);
+}
+
+/* Adds the primitives of a draw, or of each record of an indirect draw, to
+ * up to four counters and its vertices to up to two; null ones are skipped.
  */
 KERNEL(1)
-cs_count_prims(global uint32_t *counter,
+cs_count_prims(global uint32_t *prims0,
+               global uint32_t *prims1,
+               global uint32_t *prims2,
+               global uint32_t *prims3,
+               global uint32_t *verts0,
+               global uint32_t *verts1,
                constant uint32_t *indirect,
                uint32_t indirect_stride_B,
                uint32_t draw_count,
                uint32_t vertex_count,
                uint32_t instance_count,
-               uint32_t prim)
+               uint32_t prim,
+               uint32_t patch_size)
 {
-   uint32_t prims = 0;
+   uint32_t prims = 0, verts = 0;
 
    for (uint32_t d = 0; d < draw_count; ++d) {
       if (indirect) {
@@ -72,33 +93,45 @@ cs_count_prims(global uint32_t *counter,
          instance_count = draw[1];
       }
 
-      prims += u_decomposed_prims_for_vertices(prim, vertex_count) *
+      prims += pvr_prims_for_vertices(prim, patch_size, vertex_count) *
                instance_count;
+      verts += vertex_count * instance_count;
    }
 
-   *counter += prims;
+   pvr_count(prims0, prims);
+   pvr_count(prims1, prims);
+   pvr_count(prims2, prims);
+   pvr_count(prims3, prims);
+   pvr_count(verts0, verts);
+   pvr_count(verts1, verts);
 }
 
 /* The same for an indexed draw with primitive restart: each run of indices
- * between restarts is its own strip.
+ * between restarts is its own strip, and restarts are not vertices.
  */
 KERNEL(1)
-cs_count_prims_restart(global uint32_t *counter,
+cs_count_prims_restart(global uint32_t *prims0,
+                       global uint32_t *prims1,
+                       global uint32_t *prims2,
+                       global uint32_t *prims3,
+                       global uint32_t *verts0,
+                       global uint32_t *verts1,
                        constant uint32_t *indirect,
+                       uint64_t index_buffer,
                        uint32_t indirect_stride_B,
                        uint32_t draw_count,
-                       uint64_t index_buffer,
                        uint32_t index_size_B,
                        uint32_t index_range_el,
                        uint32_t index_count,
                        uint32_t first_index,
                        uint32_t instance_count,
-                       uint32_t prim)
+                       uint32_t prim,
+                       uint32_t patch_size)
 {
    uint32_t restart = index_size_B == 1   ? 0xffu
                       : index_size_B == 2 ? 0xffffu
                                           : 0xffffffffu;
-   uint32_t prims = 0;
+   uint32_t prims = 0, verts = 0;
 
    for (uint32_t d = 0; d < draw_count; ++d) {
       if (indirect) {
@@ -110,7 +143,7 @@ cs_count_prims_restart(global uint32_t *counter,
          first_index = draw[2];
       }
 
-      uint32_t run = 0, draw_prims = 0;
+      uint32_t run = 0, draw_prims = 0, draw_verts = 0;
       for (uint32_t i = 0; i < index_count; ++i) {
          uint32_t el = first_index + i;
          uint32_t index = 0;
@@ -127,27 +160,67 @@ cs_count_prims_restart(global uint32_t *counter,
          }
 
          if (index == restart) {
-            draw_prims += u_decomposed_prims_for_vertices(prim, run);
+            draw_prims += pvr_prims_for_vertices(prim, patch_size, run);
             run = 0;
          } else {
             ++run;
+            ++draw_verts;
          }
       }
 
-      draw_prims += u_decomposed_prims_for_vertices(prim, run);
+      draw_prims += pvr_prims_for_vertices(prim, patch_size, run);
       prims += draw_prims * instance_count;
+      verts += draw_verts * instance_count;
    }
 
-   *counter += prims;
+   pvr_count(prims0, prims);
+   pvr_count(prims1, prims);
+   pvr_count(prims2, prims);
+   pvr_count(prims3, prims);
+   pvr_count(verts0, verts);
+   pvr_count(verts1, verts);
 }
 
 /* Adds a tessellated draw's primitives, from the index count it generated. */
 KERNEL(1)
-cs_count_tess_prims(global uint32_t *counter,
+cs_count_tess_prims(global uint32_t *counter0,
+                    global uint32_t *counter1,
+                    global uint32_t *counter2,
                     constant uint32_t *draw,
                     uint32_t verts_per_prim)
 {
-   *counter += draw[0] / verts_per_prim;
+   uint32_t prims = draw[0] / verts_per_prim;
+
+   pvr_count(counter0, prims);
+   pvr_count(counter1, prims);
+   pvr_count(counter2, prims);
+}
+
+/* Adds an indirect dispatch's invocations. */
+KERNEL(1)
+cs_count_dispatch(global uint32_t *counter,
+                  constant uint32_t *groups,
+                  uint32_t local_size)
+{
+   *counter += groups[0] * groups[1] * groups[2] * local_size;
+}
+
+/* Ends a pipeline statistics query: adds the counts known when recording,
+ * then marks it available unless something still counts later.
+ */
+KERNEL(1)
+cs_query_stats_end(global uint32_t *results,
+                   constant uint32_t *deltas,
+                   global uint32_t *availability,
+                   uint32_t values)
+{
+   if (deltas) {
+      for (uint32_t v = 0; v < values; ++v)
+         results[v] += deltas[v];
+   }
+
+   if (availability)
+      *availability = 1;
 }
 
 /* Copies the indirect records of a count draw, zeroing every record from the

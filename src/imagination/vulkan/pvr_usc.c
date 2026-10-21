@@ -52,6 +52,35 @@ static pco_shader *build_shader(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    return shader;
 }
 
+/* Counts the fragment shader invocation, adding zero for a helper, then runs
+ * into the shader placed after it; the counter address is in two shareds.
+ */
+pco_shader *pvr_usc_fs_count_prologue(pco_ctx *ctx, unsigned addr_shared)
+{
+   pco_data data = {
+      .fs.prologue = true,
+      .fs.stats_addr = { .start = addr_shared, .count = 2 },
+      .common.shareds = addr_shared + 2,
+   };
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "fs_count_prologue(%u)",
+                                                  addr_shared);
+
+   nir_def *addr = nir_load_fs_stats_addr_pco(&b);
+   nir_def *covered =
+      nir_b2i32(&b, nir_ine_imm(&b, nir_load_savmsk_vm_pco(&b), 0));
+   nir_global_atomic_2x32(&b,
+                          32,
+                          addr,
+                          covered,
+                          .atomic_op = nir_atomic_op_iadd);
+   nir_jump(&b, nir_jump_return);
+
+   return build_shader(ctx, b.shader, &data);
+}
+
 /**
  * Generate a fragment passthrough shader that does a dummy store.
  *

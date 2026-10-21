@@ -863,6 +863,11 @@ pvr_graphics_pipeline_destroy(struct pvr_device *const device,
    pvr_pds_descriptor_program_destroy(
       device,
       allocator,
+      &gfx_pipeline->shader_state.fragment.count.descriptor_state);
+
+   pvr_pds_descriptor_program_destroy(
+      device,
+      allocator,
       &gfx_pipeline->shader_state.vertex.descriptor_state);
 
    for (uint32_t i = 0; i < num_vertex_attrib_programs; i++) {
@@ -5274,6 +5279,62 @@ err_free_build_context:
    return result;
 }
 
+/* The invocation-counting prologue reading its counter address from the
+ * shareds after a shader's own, compiled once per device and shared count.
+ */
+static VkResult pvr_fs_prologue_get(struct pvr_device *device,
+                                    uint32_t shareds,
+                                    const struct pvr_fs_prologue **out)
+{
+   struct util_dynarray *progs = &device->fs_prologues.progs;
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&device->fs_prologues.mtx);
+
+   const unsigned count =
+      util_dynarray_num_elements(progs, struct pvr_fs_prologue *);
+   if (shareds >= count &&
+       !util_dynarray_grow(progs, struct pvr_fs_prologue *, shareds + 1 - count)) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto out;
+   }
+
+   if (shareds >= count) {
+      memset(util_dynarray_element(progs, struct pvr_fs_prologue *, count),
+             0,
+             (shareds + 1 - count) * sizeof(struct pvr_fs_prologue *));
+   }
+
+   struct pvr_fs_prologue **slot =
+      util_dynarray_element(progs, struct pvr_fs_prologue *, shareds);
+   if (!*slot) {
+      pco_shader *shader =
+         pvr_usc_fs_count_prologue(device->pdevice->pco_ctx, shareds);
+      const unsigned size = pco_shader_binary_size(shader);
+      struct pvr_fs_prologue *prog = vk_alloc(&device->vk.alloc,
+                                              sizeof(*prog) + size,
+                                              8,
+                                              VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!prog) {
+         ralloc_free(shader);
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto out;
+      }
+
+      prog->size = size;
+      prog->temps = pco_shader_data(shader)->common.temps;
+      memcpy(prog->code, pco_shader_binary_data(shader), size);
+      ralloc_free(shader);
+      *slot = prog;
+   }
+
+   *out = *slot;
+
+out:
+   simple_mtx_unlock(&device->fs_prologues.mtx);
+   return result;
+}
+
 /* Uploads a compiled pipeline and builds its PDS programs; the same for a
  * fresh compile and a cache hit.
  */
@@ -5399,13 +5460,56 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
                                                          obj->fs_inputs_read,
                                                          obj->fs_interp);
 
-      result = pvr_gpu_upload_usc(device,
-                                  fs->binary,
-                                  fs->size,
-                                  cache_line_size,
-                                  &fragment_state->shader_bo);
+      /* With statistics enabled, the counting prologue sits ahead of the
+       * shader, which stays entered past it unless a query counts.
+       */
+      const struct pvr_fs_prologue *prologue = NULL;
+      if (device->vk.enabled_features.pipelineStatisticsQuery &&
+          !obj->fs_passthrough) {
+         result = pvr_fs_prologue_get(device,
+                                      fs->data.common.shareds,
+                                      &prologue);
+         if (result != VK_SUCCESS)
+            goto err_free_vertex_bo;
+      }
+
+      if (prologue) {
+         uint8_t *code = vk_alloc(&device->vk.alloc,
+                                  prologue->size + fs->size,
+                                  8,
+                                  VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+         if (!code) {
+            result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+            goto err_free_vertex_bo;
+         }
+
+         memcpy(code, prologue->code, prologue->size);
+         memcpy(code + prologue->size, fs->binary, fs->size);
+         result = pvr_gpu_upload_usc(device,
+                                     code,
+                                     prologue->size + fs->size,
+                                     cache_line_size,
+                                     &fragment_state->shader_bo);
+         vk_free(&device->vk.alloc, code);
+
+         gfx_pipeline->fs_data.common.entry_offset = prologue->size;
+      } else {
+         result = pvr_gpu_upload_usc(device,
+                                     fs->binary,
+                                     fs->size,
+                                     cache_line_size,
+                                     &fragment_state->shader_bo);
+      }
       if (result != VK_SUCCESS)
          goto err_free_pipeline_xfb_state;
+
+      /* While counting, the counter address follows the shader's shareds. */
+      if (prologue) {
+         fragment_state->count.size = prologue->size;
+         fragment_state->count.temps =
+            MAX2(fs->data.common.temps, prologue->temps);
+         fragment_state->count.shareds = fs->data.common.shareds + 2;
+      }
    }
 
    result = pvr_pds_vertex_attrib_programs_create_and_upload(
