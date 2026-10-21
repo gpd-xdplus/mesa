@@ -31,6 +31,9 @@ struct pvr_tess_push {
 
    uint32_t index_size_B;
    uint32_t draw_id;
+
+   /* Read only by pipelines with dynamic provoking vertex. */
+   uint32_t provoking_last;
 };
 
 #define PVR_SINK_RW_OFFSET 64U
@@ -71,7 +74,8 @@ void pvr_nir_guard_gs(nir_shader *nir);
 
 bool pvr_nir_lower_tess_sysvals(nir_shader *nir,
                                 uint64_t vs_outputs,
-                                bool provoking_last);
+                                bool provoking_last,
+                                bool provoking_dynamic);
 
 struct poly_passthrough_gs_key;
 
