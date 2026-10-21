@@ -293,6 +293,17 @@ cs_cond_zero(volatile global uint32_t *dst,
       dst[w] = 0;
 }
 
+/* Writes a secondary's inherited predicate: zero when the executing command
+ * buffer's predicate discards, else one.
+ */
+KERNEL(1)
+cs_cond_inherit(volatile global uint32_t *dst,
+                constant uint32_t *pred,
+                uint32_t inverted)
+{
+   *dst = pred && pvr_cond_discards(pred, inverted) ? 0 : 1;
+}
+
 /* Copies indirect records, all of them zeroed when the predicate discards
  * them; with a count, every record from the count on is zeroed too.
  */

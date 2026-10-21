@@ -6194,11 +6194,12 @@ static inline void pvr_cmd_buffer_state_from_render_pass_inheritance(
 }
 
 /* A secondary's draws test visibility into register zero, patched at
- * execution, and count statistics into its own counters.
+ * execution, count statistics into its own counters and read an inherited
+ * predicate from a word of their own.
  */
 static VkResult
-pvr_cmd_inherit_queries(struct pvr_cmd_buffer *cmd_buffer,
-                        const VkCommandBufferInheritanceInfo *info)
+pvr_cmd_inherit_state(struct pvr_cmd_buffer *cmd_buffer,
+                      const VkCommandBufferInheritanceInfo *info)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const VkQueryPipelineStatisticFlags stats =
@@ -6212,6 +6213,27 @@ pvr_cmd_inherit_queries(struct pvr_cmd_buffer *cmd_buffer,
    state->vis_inherited = cmd_buffer->inherited_occlusion;
    state->vis_reg = 0;
    state->dirty.vis_test = true;
+
+   const VkCommandBufferInheritanceConditionalRenderingInfoEXT *cond =
+      info ? vk_find_struct_const(
+                info->pNext,
+                COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT)
+           : NULL;
+   if (cond && cond->conditionalRenderingEnable) {
+      const uint32_t pass = 1;
+
+      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                  &pass,
+                                                  sizeof(pass),
+                                                  &bo);
+      if (result != VK_SUCCESS)
+         return result;
+
+      /* Every predicated command reads its executor's predicate here. */
+      state->cond.inherited = bo->dev_addr;
+      state->cond.pred = bo->dev_addr;
+      state->cond.inverted = false;
+   }
 
    if (!stats)
       return VK_SUCCESS;
@@ -6287,7 +6309,7 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
       state->dirty.isp_userpass = true;
 
       result =
-         pvr_cmd_inherit_queries(cmd_buffer, pBeginInfo->pInheritanceInfo);
+         pvr_cmd_inherit_state(cmd_buffer, pBeginInfo->pInheritanceInfo);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -13683,7 +13705,8 @@ void PVR_PER_ARCH(CmdEndConditionalRenderingEXT)(VkCommandBuffer commandBuffer)
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
-   cmd_buffer->state.cond.pred = PVR_DEV_ADDR_INVALID;
+   cmd_buffer->state.cond.pred = cmd_buffer->state.cond.inherited;
+   cmd_buffer->state.cond.inverted = false;
 }
 
 /******************************************************************************
@@ -14457,6 +14480,84 @@ pvr_execute_nested_cont_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+/* Writes a secondary's inherited predicate from the executing command
+ * buffer's. Inside a render it runs in a compute job of its own just ahead
+ * of the secondary's pre-render work.
+ */
+static void pvr_cmd_inherit_cond(struct pvr_cmd_buffer *cmd_buffer,
+                                 const struct pvr_cmd_buffer *sec_cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_sub_cmd *gfx = state->current_sub_cmd;
+
+   if (!sec_cmd_buffer->state.cond.inherited.addr)
+      return;
+
+   const struct cs_cond_inherit_args args = {
+      .dst = sec_cmd_buffer->state.cond.inherited.addr,
+      .pred = state->cond.pred.addr,
+      .inverted = state->cond.inverted,
+   };
+
+   if (!gfx || gfx->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
+      pvr_arch_cmd_precomp_standalone(cmd_buffer,
+                                      CS_COND_INHERIT,
+                                      &args,
+                                      sizeof(args));
+      return;
+   }
+
+   struct pvr_sub_cmd *wait =
+      pvr_cmd_insert_sub_cmd_before(cmd_buffer, gfx, PVR_SUB_CMD_TYPE_EVENT);
+   struct pvr_sub_cmd *compute =
+      wait ? pvr_cmd_insert_sub_cmd_before(cmd_buffer,
+                                           gfx,
+                                           PVR_SUB_CMD_TYPE_COMPUTE)
+           : NULL;
+   struct pvr_sub_cmd *signal =
+      compute ? pvr_cmd_insert_sub_cmd_before(cmd_buffer,
+                                              gfx,
+                                              PVR_SUB_CMD_TYPE_EVENT)
+              : NULL;
+   if (!signal) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   pvr_cmd_set_barrier(wait,
+                       PVR_PIPELINE_STAGE_ALL_BITS |
+                          PVR_PIPELINE_STAGE_QUERY_BIT,
+                       PVR_PIPELINE_STAGE_COMPUTE_BIT);
+   pvr_cmd_set_barrier(signal,
+                       PVR_PIPELINE_STAGE_COMPUTE_BIT,
+                       PVR_PIPELINE_STAGE_ALL_BITS);
+
+   struct pvr_sub_cmd_compute *job = &compute->compute;
+   const uint32_t gfx_shared_regs = state->max_shared_regs;
+   state->max_shared_regs = 0;
+
+   VkResult result = pvr_arch_cmd_dispatch_precomp(cmd_buffer,
+                                                   job,
+                                                   CS_COND_INHERIT,
+                                                   &args,
+                                                   sizeof(args),
+                                                   (uint32_t[]){ 1, 1, 1 },
+                                                   PVR_DEV_ADDR_INVALID);
+
+   job->num_shared_regs = MAX2(cmd_buffer->device->idfwdf_state.usc_shareds,
+                               state->max_shared_regs);
+   state->max_shared_regs = gfx_shared_regs;
+
+   if (result != VK_SUCCESS)
+      return;
+
+   pvr_arch_compute_generate_fence(cmd_buffer, job, true);
+
+   result = pvr_arch_csb_emit_terminate(&job->control_stream);
+   if (result != VK_SUCCESS)
+      pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+}
+
 /* A secondary's own render testing visibility for an inherited query
  * writes it to the executing command buffer's pool.
  */
@@ -14505,6 +14606,8 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
       for (uint32_t i = 0; i < commandBufferCount; i++) {
          VK_FROM_HANDLE(pvr_cmd_buffer, sec_cmd_buffer, pCommandBuffers[i]);
 
+         pvr_cmd_inherit_cond(cmd_buffer, sec_cmd_buffer);
+
          result = pvr_execute_nested_cont_cmd_buffer(cmd_buffer,
                                                      sec_cmd_buffer);
          if (result != VK_SUCCESS)
@@ -14518,6 +14621,8 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
          VK_FROM_HANDLE(pvr_cmd_buffer, sec_cmd_buffer, pCommandBuffers[i]);
 
          assert(sec_cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+
+         pvr_cmd_inherit_cond(cmd_buffer, sec_cmd_buffer);
 
          result = pvr_execute_graphics_cmd_buffer(cmd_buffer, sec_cmd_buffer);
          if (result != VK_SUCCESS)
@@ -14544,6 +14649,8 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
          result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
          if (result != VK_SUCCESS)
             return;
+
+         pvr_cmd_inherit_cond(cmd_buffer, sec_cmd_buffer);
 
          list_for_each_entry_safe (struct pvr_sub_cmd,
                                    sec_sub_cmd,

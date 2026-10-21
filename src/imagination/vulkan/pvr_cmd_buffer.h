@@ -746,6 +746,9 @@ struct pvr_cmd_buffer_state {
    struct {
       pvr_dev_addr_t pred;
       bool inverted;
+
+      /* A secondary's inherited predicate, written at each execution. */
+      pvr_dev_addr_t inherited;
    } cond;
 
    /* Address of data segment for vertex attrib upload program. */

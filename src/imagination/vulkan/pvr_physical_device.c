@@ -580,10 +580,10 @@ static void pvr_physical_device_get_supported_features(
       .colorWriteEnable = true,
 
       /* VK_EXT_conditional_rendering: discarded draws and dispatches run
-       * with zeroed records; a secondary cannot see its primary's predicate.
+       * with zeroed records.
        */
       .conditionalRendering = pvr_precomp_supported(dev_info),
-      .inheritedConditionalRendering = false,
+      .inheritedConditionalRendering = pvr_precomp_supported(dev_info),
 
       /* VK_KHR_copy_memory_indirect: memory copies run as a compute kernel. */
       .indirectMemoryCopy = pvr_precomp_supported(dev_info),
