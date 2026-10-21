@@ -185,8 +185,16 @@ struct pvr_graphics_pipeline {
 
    struct vk_dynamic_graphics_state dynamic_state;
 
-   /* Dynamic vertex input: compiles nothing itself, draws bind a variant. */
+   /* Draws bind a variant: for a dynamic vertex input, which compiles
+    * nothing itself, or for rendering formats unlike the pipeline's.
+    */
    struct pvr_vi_deferred *vi_deferred;
+   bool vi_dynamic;
+
+   /* Dynamic rendering colour formats the pipeline was compiled for. */
+   bool rp_dynamic;
+   uint32_t rp_color_count;
+   VkFormat rp_color_formats[PVR_MAX_COLOR_ATTACHMENTS];
 
    /* Derived and other state */
    size_t stage_indices[MESA_SHADER_STAGES];
@@ -312,12 +320,16 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_pipeline,
 struct pvr_device;
 struct pvr_render_pass;
 
-/* The pipeline compiled for a dynamic vertex input pipeline's current one. */
+/* The pipeline compiled for the current vertex input, when dynamic, and
+ * for the rendering colour formats, when given.
+ */
 VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
    struct pvr_device *device,
    const struct pvr_graphics_pipeline *pipeline,
    const struct vk_vertex_input_state *vi,
    const struct pvr_render_pass *pass,
+   uint32_t color_count,
+   const VkFormat *color_formats,
    const struct pvr_graphics_pipeline **variant_out);
 #endif
 

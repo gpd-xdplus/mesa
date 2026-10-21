@@ -254,6 +254,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_depth_clip_enable = true,
       .EXT_device_address_binding_report = true,
       .EXT_device_memory_report = true,
+      .EXT_dynamic_rendering_unused_attachments = true,
       .EXT_display_control = PVR_USE_WSI_PLATFORM_DISPLAY,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
@@ -804,6 +805,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.4 / VK_KHR_dynamic_rendering_local_read */
       .dynamicRenderingLocalRead = true,
+
+      /* VK_EXT_dynamic_rendering_unused_attachments */
+      .dynamicRenderingUnusedAttachments = true,
 
       /* VK_KHR_pipeline_executable_properties */
       .pipelineExecutableInfo = true,

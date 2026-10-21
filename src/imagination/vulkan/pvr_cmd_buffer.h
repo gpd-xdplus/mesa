@@ -560,6 +560,8 @@ struct pvr_cmd_buffer_state {
       VkFormat depth_format;
       VkFormat stencil_format;
       uint32_t view_mask;
+      /* Set when recorded, for the format variant of a bound pipeline. */
+      bool changed;
    } so_rp;
 
    const struct pvr_compute_pipeline *compute_pipeline;

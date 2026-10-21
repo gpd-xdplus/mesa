@@ -1911,6 +1911,37 @@ static void pvr_init_fs_blend(pco_data *data,
    }
 }
 
+/* A colour output with no channel enabled leaves its attachment alone. */
+static void pvr_drop_fs_masked_outputs(const pco_data *data,
+                                       nir_shader *nir,
+                                       const struct vk_color_blend_state *cb)
+{
+   bool dropped = false;
+
+   if (!cb)
+      return;
+
+   nir_foreach_shader_out_variable (var, nir) {
+      const unsigned u = var->data.location - FRAG_RESULT_DATA0;
+
+      if (var->data.location < FRAG_RESULT_DATA0 ||
+          u >= cb->attachment_count || cb->attachments[u].write_mask ||
+          var->data.location == data->fs.z_replicate ||
+          data->fs.output_formats[var->data.location] == PIPE_FORMAT_NONE)
+         continue;
+
+      var->data.mode = nir_var_shader_temp;
+      dropped = true;
+   }
+
+   if (!dropped)
+      return;
+
+   nir_fixup_deref_modes(nir);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+}
+
 /* The tile's output registers are emitted whether the shader wrote them or
  * not: an attachment it leaves alone gets an output the compiler writes back
  * from the tile.
@@ -2386,6 +2417,7 @@ pvr_preprocess_shader_data(pco_data *data,
       }
 
       pvr_init_fs_blend(data, state->cb);
+      pvr_drop_fs_masked_outputs(data, nir, state->cb);
       pvr_init_fs_unwritten_outputs(data, nir);
       pvr_init_fs_tile_buffers(data);
 
@@ -6308,6 +6340,8 @@ pvr_link_create_info(const VkGraphicsPipelineCreateInfo *info,
 
 /* Vertex input reaches the vertex shader and its PDS programs, so such a
  * pipeline keeps copies of its create info and compiles per vertex input.
+ * The tile layout follows the rendering colour formats, so a dynamic
+ * rendering pipeline keeps them too, for a render whose formats differ.
  */
 struct pvr_vi_deferred {
    simple_mtx_t mtx;
@@ -6444,6 +6478,8 @@ pvr_vi_variant_compile(struct pvr_device *device,
                        const struct pvr_graphics_pipeline *parent,
                        const struct vk_vertex_input_state *vi,
                        const struct pvr_render_pass *pass,
+                       uint32_t color_count,
+                       const VkFormat *color_formats,
                        struct pvr_graphics_pipeline **variant_out)
 {
    const struct pvr_vi_deferred *def = parent->vi_deferred;
@@ -6462,6 +6498,7 @@ pvr_vi_variant_compile(struct pvr_device *device,
       bindings[vi_info.vertexBindingDescriptionCount++] =
          (VkVertexInputBindingDescription){
             .binding = b,
+            .stride = vi->bindings[b].stride,
             .inputRate = vi->bindings[b].input_rate,
          };
    }
@@ -6501,6 +6538,11 @@ pvr_vi_variant_compile(struct pvr_device *device,
       rendering = *def->rendering;
       rendering.pNext = next;
       next = &rendering;
+
+      if (color_formats) {
+         rendering.colorAttachmentCount = color_count;
+         rendering.pColorAttachmentFormats = color_formats;
+      }
    }
 
    VkRenderPass render_pass = def->render_pass;
@@ -6523,6 +6565,49 @@ pvr_vi_variant_compile(struct pvr_device *device,
    state.vi = vi;
    BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_VI);
    BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_VI_BINDINGS_VALID);
+
+   /* Laid out as the render's attachments. One the pipeline has no format
+    * for keeps its contents; one the render has no image for is not written.
+    */
+   struct vk_render_pass_state rp;
+   struct vk_color_blend_state cb;
+   if (color_formats && state.rp) {
+      rp = *state.rp;
+      rp.attachments &= ~MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
+      rp.color_attachment_count = color_count;
+
+      if (state.cb) {
+         cb = *state.cb;
+      } else {
+         cb = (struct vk_color_blend_state){
+            .color_write_enables =
+               BITFIELD_MASK(MESA_VK_MAX_COLOR_ATTACHMENTS),
+         };
+      }
+      cb.attachment_count = MAX2(cb.attachment_count, color_count);
+
+      for (uint32_t i = 0; i < color_count; i++) {
+         rp.color_attachment_formats[i] = color_formats[i];
+         if (color_formats[i] == VK_FORMAT_UNDEFINED)
+            continue;
+
+         rp.attachments |= MESA_VK_RP_ATTACHMENT_COLOR_BIT(i);
+
+         if (i < parent->rp_color_count &&
+             parent->rp_color_formats[i] != VK_FORMAT_UNDEFINED) {
+            if (!state.cb)
+               cb.attachments[i].write_mask = 0xf;
+            continue;
+         }
+
+         cb.attachments[i] = (struct vk_color_blend_attachment_state){
+            .write_mask = 0,
+         };
+      }
+
+      state.rp = &rp;
+      state.cb = &cb;
+   }
 
    struct pvr_graphics_pipeline *variant =
       vk_zalloc(&device->vk.alloc,
@@ -6567,23 +6652,42 @@ VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
    const struct pvr_graphics_pipeline *pipeline,
    const struct vk_vertex_input_state *dyn_vi,
    const struct pvr_render_pass *pass,
+   uint32_t color_count,
+   const VkFormat *color_formats,
    const struct pvr_graphics_pipeline **variant_out)
 {
    struct pvr_vi_deferred *def = pipeline->vi_deferred;
-   struct vk_vertex_input_state vi;
+   struct {
+      struct vk_vertex_input_state vi;
+      uint32_t color_count;
+      VkFormat color_formats[PVR_MAX_COLOR_ATTACHMENTS];
+   } k;
+   struct vk_vertex_input_state *const vi = &k.vi;
    blake3_hash key;
 
-   memset(&vi, 0, sizeof(vi));
-   vi.bindings_valid = dyn_vi->bindings_valid;
-   vi.attributes_valid = dyn_vi->attributes_valid;
-   u_foreach_bit (b, vi.bindings_valid) {
-      vi.bindings[b].input_rate = dyn_vi->bindings[b].input_rate;
-      vi.bindings[b].divisor = dyn_vi->bindings[b].divisor;
+   memset(&k, 0, sizeof(k));
+   if (pipeline->vi_dynamic) {
+      vi->bindings_valid = dyn_vi->bindings_valid;
+      vi->attributes_valid = dyn_vi->attributes_valid;
+      u_foreach_bit (b, vi->bindings_valid) {
+         vi->bindings[b].input_rate = dyn_vi->bindings[b].input_rate;
+         vi->bindings[b].divisor = dyn_vi->bindings[b].divisor;
+      }
+      u_foreach_bit (a, vi->attributes_valid)
+         vi->attributes[a] = dyn_vi->attributes[a];
+   } else if (def->state.vi) {
+      *vi = *def->state.vi;
    }
-   u_foreach_bit (a, vi.attributes_valid)
-      vi.attributes[a] = dyn_vi->attributes[a];
 
-   _mesa_blake3_compute(&vi, sizeof(vi), key);
+   if (color_formats) {
+      assert(color_count <= PVR_MAX_COLOR_ATTACHMENTS);
+      k.color_count = color_count;
+      memcpy(k.color_formats, color_formats, color_count * sizeof(VkFormat));
+   } else {
+      k.color_count = UINT32_MAX;
+   }
+
+   _mesa_blake3_compute(&k, sizeof(k), key);
 
    simple_mtx_lock(&def->mtx);
    struct hash_entry *entry = _mesa_hash_table_search(def->variants, key);
@@ -6599,8 +6703,14 @@ VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    memcpy(v->key, key, sizeof(key));
-   VkResult result =
-      pvr_vi_variant_compile(device, pipeline, &vi, pass, &v->pipeline);
+   VkResult result = pvr_vi_variant_compile(device,
+                                            pipeline,
+                                            vi,
+                                            pass,
+                                            color_count,
+                                            color_formats ? k.color_formats
+                                                          : NULL,
+                                            &v->pipeline);
    if (result != VK_SUCCESS) {
       free(v);
       return result;
@@ -6736,8 +6846,18 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
    if (state.rs && state.rs->rasterization_stream != 0 && !gfx_pipeline->gs.api)
       dynamic_state->rs.rasterizer_discard_enable = true;
 
+   if (!pCreateInfo->renderPass && state.rp &&
+       state.rp->color_attachment_count <= PVR_MAX_COLOR_ATTACHMENTS) {
+      gfx_pipeline->rp_dynamic = true;
+      gfx_pipeline->rp_color_count = state.rp->color_attachment_count;
+      memcpy(gfx_pipeline->rp_color_formats,
+             state.rp->color_attachment_formats,
+             state.rp->color_attachment_count * sizeof(VkFormat));
+   }
+
    /* Compiled at draw time, once the vertex input is known. */
    if (BITSET_TEST(state.dynamic, MESA_VK_DYNAMIC_VI)) {
+      gfx_pipeline->vi_dynamic = true;
       result = pvr_vi_deferred_create(device,
                                       pCreateInfo,
                                       allocator,
@@ -6782,6 +6902,18 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
       linked.pVertexInputState = &vi_info;
    }
 
+   /* Kept for a render whose attachments differ from the pipeline's. */
+   if (gfx_pipeline->rp_dynamic &&
+       device->vk.enabled_features.dynamicRenderingUnusedAttachments) {
+      result = pvr_vi_deferred_create(device,
+                                      pCreateInfo,
+                                      allocator,
+                                      &state,
+                                      gfx_pipeline);
+      if (result != VK_SUCCESS)
+         goto err_pipeline_finish;
+   }
+
    /* Compiles and uploads shaders and PDS programs. */
    result = pvr_graphics_pipeline_compile(device,
                                           cache,
@@ -6789,8 +6921,13 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
                                           allocator,
                                           gfx_pipeline,
                                           &state);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      if (gfx_pipeline->vi_deferred) {
+         pvr_vi_deferred_destroy(device, allocator, gfx_pipeline->vi_deferred);
+         gfx_pipeline->vi_deferred = NULL;
+      }
       goto err_pipeline_finish;
+   }
 
    return VK_SUCCESS;
 
@@ -6943,7 +7080,7 @@ static uint32_t pvr_get_executable_count(struct pvr_pipeline *pipeline)
       struct pvr_graphics_pipeline *const gfx_pipeline =
          to_pvr_graphics_pipeline(pipeline);
 
-      if (gfx_pipeline->vi_deferred)
+      if (gfx_pipeline->vi_dynamic)
          break;
 
       exe_count = 1;
