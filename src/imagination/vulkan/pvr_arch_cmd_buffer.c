@@ -3932,16 +3932,16 @@ static VkResult pvr_cmd_buffer_attachments_setup(
    VkResult result;
 
    if (!pImageless)
-      assert(pass->attachment_count == framebuffer->attachment_count);
+      assert(pass->user_attachment_count == framebuffer->attachment_count);
 
    result =
       pvr_cmd_buffer_attachments_alloc(cmd_buffer, pass->attachment_count);
    if (result != VK_SUCCESS)
       return result;
 
-   for (uint32_t i = 0; i < pass->attachment_count; i++) {
+   for (uint32_t i = 0; i < pass->user_attachment_count; i++) {
       if (pImageless && pImageless->attachmentCount) {
-         assert(pImageless->attachmentCount == pass->attachment_count);
+         assert(pImageless->attachmentCount == pass->user_attachment_count);
          VK_FROM_HANDLE(pvr_image_view, img_view, pImageless->pAttachments[i]);
          info->attachments[i] = img_view;
       } else {
@@ -3949,7 +3949,123 @@ static VkResult pvr_cmd_buffer_attachments_setup(
       }
    }
 
+   for (uint32_t i = pass->user_attachment_count; i < pass->attachment_count;
+        i++) {
+      const struct pvr_render_pass_attachment *attachment =
+         &pass->attachments[i];
+
+      result =
+         pvr_arch_image_view_get_mrtss(cmd_buffer->device,
+                                       info->attachments[attachment->mrtss_src],
+                                       attachment->sample_count,
+                                       &info->attachments[i]);
+      if (result != VK_SUCCESS)
+         return vk_command_buffer_set_error(&cmd_buffer->vk, result);
+   }
+
    return result;
+}
+
+/* Replicates a single-sampled attachment into every sample of its implicit
+ * multisampled one, ahead of the render loading it.
+ */
+static VkResult pvr_mrtss_unresolve(struct pvr_cmd_buffer *cmd_buffer,
+                                    struct pvr_image_view *src_view,
+                                    struct pvr_image_view *dst_view,
+                                    VkImageAspectFlags aspects,
+                                    const VkRect2D *area)
+{
+   struct vk_image *src_image = src_view->vk.image;
+   struct vk_image *dst_image = dst_view->vk.image;
+   VkResult result;
+
+   /* Whole texels: no merge with what the destination held. */
+   if (!(aspects & VK_IMAGE_ASPECT_COLOR_BIT))
+      aspects = dst_view->vk.aspects;
+
+   const VkImageCopy2 region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {
+         .aspectMask = aspects,
+         .mipLevel = src_view->vk.base_mip_level,
+         .baseArrayLayer = src_view->vk.base_array_layer,
+         .layerCount = src_view->vk.layer_count,
+      },
+      .srcOffset = { area->offset.x, area->offset.y, 0 },
+      .dstSubresource = {
+         .aspectMask = aspects,
+         .mipLevel = dst_view->vk.base_mip_level,
+         .baseArrayLayer = dst_view->vk.base_array_layer,
+         .layerCount = dst_view->vk.layer_count,
+      },
+      .dstOffset = { area->offset.x, area->offset.y, 0 },
+      .extent = { area->extent.width, area->extent.height, 1 },
+   };
+
+   if (aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+      const VkFormat src_format = src_image->format;
+      const VkFormat dst_format = dst_image->format;
+
+      src_image->format = src_view->vk.format;
+      dst_image->format = dst_view->vk.format;
+
+      result =
+         pvr_copy_or_resolve_color_image_region(cmd_buffer,
+                                                vk_to_pvr_image(src_image),
+                                                vk_to_pvr_image(dst_image),
+                                                &region);
+
+      src_image->format = src_format;
+      dst_image->format = dst_format;
+   } else {
+      result =
+         pvr_copy_or_resolve_depth_stencil_region(cmd_buffer,
+                                                  vk_to_pvr_image(src_image),
+                                                  vk_to_pvr_image(dst_image),
+                                                  PVR_RESOLVE_BLEND,
+                                                  false,
+                                                  NULL,
+                                                  &region);
+   }
+
+   if (result != VK_SUCCESS)
+      return vk_command_buffer_set_error(&cmd_buffer->vk, result);
+
+   cmd_buffer->state.current_sub_cmd->transfer.serialize_with_frag = true;
+
+   return VK_SUCCESS;
+}
+
+/* Loads the implicit attachments of a pass's hw render. */
+static VkResult pvr_mrtss_unresolve_render(struct pvr_cmd_buffer *cmd_buffer,
+                                           uint32_t hw_render)
+{
+   const struct pvr_render_pass_info *info =
+      &cmd_buffer->state.render_pass_info;
+   const struct pvr_render_pass *pass = info->pass;
+
+   for (uint32_t i = pass->user_attachment_count; i < pass->attachment_count;
+        i++) {
+      const struct pvr_render_pass_attachment *attachment =
+         &pass->attachments[i];
+      VkResult result;
+
+      if (!attachment->mrtss_unresolve ||
+          pass->hw_setup->subpass_map[attachment->mrtss_subpass].render !=
+             hw_render) {
+         continue;
+      }
+
+      result = pvr_mrtss_unresolve(cmd_buffer,
+                                   info->attachments[attachment->mrtss_src],
+                                   info->attachments[i],
+                                   attachment->mrtss_unresolve,
+                                   &info->render_area);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return VK_SUCCESS;
 }
 
 static inline VkResult pvr_render_targets_datasets_create(
@@ -4352,22 +4468,37 @@ pvr_cmd_buffer_clear_values_alloc(struct pvr_cmd_buffer *cmd_buffer,
 
 static VkResult
 pvr_cmd_buffer_set_clear_values(struct pvr_cmd_buffer *cmd_buffer,
+                                const struct pvr_render_pass *pass,
                                 const VkRenderPassBeginInfo *pRenderPassBegin)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const size_t size = pRenderPassBegin->clearValueCount *
                        sizeof(*state->render_pass_info.clear_values);
+   const bool has_implicit = pass->attachment_count >
+                             pass->user_attachment_count;
    VkResult result;
 
-   result =
-      pvr_cmd_buffer_clear_values_alloc(cmd_buffer,
-                                        pRenderPassBegin->clearValueCount);
+   result = pvr_cmd_buffer_clear_values_alloc(
+      cmd_buffer,
+      has_implicit ? pass->attachment_count
+                   : pRenderPassBegin->clearValueCount);
    if (result != VK_SUCCESS)
       return result;
 
    memcpy(state->render_pass_info.clear_values,
           pRenderPassBegin->pClearValues,
           size);
+
+   /* An implicit attachment clears to its single-sampled one's value. */
+   for (uint32_t i = pass->user_attachment_count; i < pass->attachment_count;
+        i++) {
+      const uint32_t src = pass->attachments[i].mrtss_src;
+
+      if (src < pRenderPassBegin->clearValueCount) {
+         state->render_pass_info.clear_values[i] =
+            pRenderPassBegin->pClearValues[src];
+      }
+   }
 
    return result;
 }
@@ -5001,12 +5132,17 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
       return;
    }
 
-   result = pvr_cmd_buffer_set_clear_values(cmd_buffer, pRenderPassBeginInfo);
+   result =
+      pvr_cmd_buffer_set_clear_values(cmd_buffer, pass, pRenderPassBeginInfo);
    if (result != VK_SUCCESS)
       return;
 
    assert(pass->subpasses[0].pipeline_bind_point ==
           VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   result = pvr_mrtss_unresolve_render(cmd_buffer, 0);
+   if (result != VK_SUCCESS)
+      return;
 
    result =
       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
@@ -5812,6 +5948,134 @@ pvr_so_record_inheritance(struct pvr_cmd_buffer *cmd_buffer,
    state->so_rp.changed = true;
 }
 
+/* A render to single-sampled attachments at more samples, rewritten to
+ * render their implicit multisampled attachments and resolve them back.
+ */
+struct pvr_mrtss_rendering {
+   VkRenderingInfo info;
+   VkRenderingAttachmentInfo color[PVR_MAX_COLOR_ATTACHMENTS];
+   VkRenderingAttachmentInfo depth;
+   VkRenderingAttachmentInfo stencil;
+
+   /* Attachments loaded through their single-sampled views. */
+   uint32_t load_count;
+   struct {
+      struct pvr_image_view *src;
+      struct pvr_image_view *dst;
+      VkImageAspectFlags aspects;
+   } loads[PVR_MAX_COLOR_ATTACHMENTS + 2];
+};
+
+static VkResult
+pvr_mrtss_rendering_attachment(struct pvr_cmd_buffer *cmd_buffer,
+                               struct pvr_mrtss_rendering *mr,
+                               uint32_t samples,
+                               VkImageAspectFlags aspect,
+                               VkRenderingAttachmentInfo *att)
+{
+   VK_FROM_HANDLE(pvr_image_view, iview, att->imageView);
+   struct pvr_image_view *ms_view;
+   VkResult result;
+
+   if (!iview || pvr_image_view_get_image(iview)->vk.samples != 1)
+      return VK_SUCCESS;
+
+   result = pvr_arch_image_view_get_mrtss(cmd_buffer->device,
+                                          iview,
+                                          samples,
+                                          &ms_view);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* A stored attachment with no mode resolves as a render pass would. */
+   if (att->resolveMode == VK_RESOLVE_MODE_NONE &&
+       att->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+      att->resolveMode = aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                               !vk_format_is_int(iview->vk.format)
+                            ? VK_RESOLVE_MODE_AVERAGE_BIT
+                            : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+   }
+
+   if (att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+      bool merged = false;
+
+      for (uint32_t i = 0; i < mr->load_count; i++) {
+         if (mr->loads[i].dst == ms_view) {
+            mr->loads[i].aspects |= aspect;
+            merged = true;
+         }
+      }
+
+      if (!merged) {
+         mr->loads[mr->load_count].src = iview;
+         mr->loads[mr->load_count].dst = ms_view;
+         mr->loads[mr->load_count++].aspects = aspect;
+      }
+   }
+
+   att->resolveImageView = att->resolveMode ? att->imageView : VK_NULL_HANDLE;
+   att->resolveImageLayout = att->imageLayout;
+   att->imageView = pvr_image_view_to_handle(ms_view);
+
+   /* A depth/stencil resolve reads the stored samples. */
+   att->storeOp = aspect != VK_IMAGE_ASPECT_COLOR_BIT && att->resolveMode
+                     ? VK_ATTACHMENT_STORE_OP_STORE
+                     : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_mrtss_rendering_init(struct pvr_cmd_buffer *cmd_buffer,
+                                         const VkRenderingInfo *info,
+                                         uint32_t samples,
+                                         struct pvr_mrtss_rendering *mr)
+{
+   VkResult result;
+
+   assert(info->colorAttachmentCount <= PVR_MAX_COLOR_ATTACHMENTS);
+
+   mr->info = *info;
+   mr->load_count = 0;
+
+   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
+      mr->color[i] = info->pColorAttachments[i];
+      result = pvr_mrtss_rendering_attachment(cmd_buffer,
+                                              mr,
+                                              samples,
+                                              VK_IMAGE_ASPECT_COLOR_BIT,
+                                              &mr->color[i]);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   mr->info.pColorAttachments = mr->color;
+
+   if (info->pDepthAttachment) {
+      mr->depth = *info->pDepthAttachment;
+      result = pvr_mrtss_rendering_attachment(cmd_buffer,
+                                              mr,
+                                              samples,
+                                              VK_IMAGE_ASPECT_DEPTH_BIT,
+                                              &mr->depth);
+      if (result != VK_SUCCESS)
+         return result;
+      mr->info.pDepthAttachment = &mr->depth;
+   }
+
+   if (info->pStencilAttachment) {
+      mr->stencil = *info->pStencilAttachment;
+      result = pvr_mrtss_rendering_attachment(cmd_buffer,
+                                              mr,
+                                              samples,
+                                              VK_IMAGE_ASPECT_STENCIL_BIT,
+                                              &mr->stencil);
+      if (result != VK_SUCCESS)
+         return result;
+      mr->info.pStencilAttachment = &mr->stencil;
+   }
+
+   return VK_SUCCESS;
+}
+
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                      const VkRenderingInfo *pRenderingInfo)
 {
@@ -5824,6 +6088,25 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   const VkMultisampledRenderToSingleSampledInfoEXT *mrtss_info =
+      vk_find_struct_const(pRenderingInfo->pNext,
+                           MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
+   struct pvr_mrtss_rendering mrtss = { .load_count = 0 };
+
+   if (mrtss_info && mrtss_info->multisampledRenderToSingleSampledEnable &&
+       mrtss_info->rasterizationSamples > VK_SAMPLE_COUNT_1_BIT) {
+      result = pvr_mrtss_rendering_init(cmd_buffer,
+                                        pRenderingInfo,
+                                        mrtss_info->rasterizationSamples,
+                                        &mrtss);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, result);
+         return;
+      }
+
+      pRenderingInfo = &mrtss.info;
+   }
 
    pvr_so_record_rendering(cmd_buffer, pRenderingInfo);
 
@@ -5912,6 +6195,17 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       goto err_cleanup_tile_buffers;
+   }
+
+   /* A resumed render goes on with the samples it has. */
+   for (uint32_t i = 0; !resume && i < mrtss.load_count; i++) {
+      result = pvr_mrtss_unresolve(cmd_buffer,
+                                   mrtss.loads[i].src,
+                                   mrtss.loads[i].dst,
+                                   mrtss.loads[i].aspects,
+                                   &state->render_pass_info.render_area);
+      if (result != VK_SUCCESS)
+         goto err_cleanup_render_state;
    }
 
    result =
@@ -15034,6 +15328,10 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
 
       /* Earlier renders' writes that this render depends on. */
       pvr_cmd_buffer_emit_rp_deps(cmd_buffer, pass, next_map->render);
+
+      result = pvr_mrtss_unresolve_render(cmd_buffer, next_map->render);
+      if (result != VK_SUCCESS)
+         return;
 
       rp_info->current_hw_subpass = next_map->render;
 
