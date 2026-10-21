@@ -81,5 +81,7 @@ pvr_nir_passthrough_gs_key(void *mem_ctx,
                            enum mesa_prim prim);
 
 bool pvr_nir_outputs_to_vars(nir_shader *nir, const nir_shader *templates);
+bool pvr_nir_lower_clip_halfz_io(nir_shader *nir);
+bool pvr_nir_lower_clip_halfz_deref(nir_shader *nir);
 
 #endif /* PVR_NIR_LOWER_TESS_H */
