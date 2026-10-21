@@ -36,6 +36,7 @@
 #include "pvr_formats.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_sparse.h"
 #include "pvr_tex_state.h"
 #include "util/macros.h"
 #include "util/u_math.h"
@@ -509,6 +510,23 @@ VkResult pvr_CreateImage(VkDevice _device,
 
    pvr_image_init(device, pCreateInfo, image);
 
+   if (pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
+      VkResult result;
+
+      assert(!image->disjoint && !image->import_offset);
+      result = pvr_sparse_create(device,
+                                 align64(image->total_size, image->alignment),
+                                 0,
+                                 false,
+                                 &image->sparse);
+      if (result != VK_SUCCESS) {
+         vk_image_destroy(&device->vk, pAllocator, &image->vk);
+         return result;
+      }
+
+      image->dev_addr = image->sparse->vma->dev_addr;
+   }
+
    *pImage = pvr_image_to_handle(image);
 
    return VK_SUCCESS;
@@ -583,6 +601,8 @@ void pvr_image_init(struct pvr_device *device,
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
+   pvr_sparse_destroy(device, image->sparse);
+
    if (image->vma)
       pvr_unbind_memory(device, image->vma);
 

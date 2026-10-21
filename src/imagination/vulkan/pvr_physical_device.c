@@ -39,6 +39,7 @@
 #include "pvr_instance.h"
 #include "pvr_macros.h"
 #include "pvr_winsys.h"
+#include "pvr_sparse.h"
 #include "pvr_wsi.h"
 #include "vk_android.h"
 
@@ -924,7 +925,8 @@ static bool pvr_physical_device_get_properties(
       .maxMemoryAllocationCount = 4096U,
       .maxSamplerAllocationCount = 4000U,
       .bufferImageGranularity = 1U,
-      .sparseAddressSpaceSize = 0U, /* Requires sparseBinding */
+      /* A quarter of the 128 GiB general heap. */
+      .sparseAddressSpaceSize = pvr_sparse_supported(pdevice) ? 1ULL << 35 : 0,
       .maxBoundDescriptorSets = PVR_MAX_DESCRIPTOR_SETS,
       .maxPerStageDescriptorSamplers = 16,
       .maxPerStageDescriptorUniformBuffers = 15,
@@ -1677,6 +1679,11 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_features.shaderBufferInt64Atomics = false;
       supported_features.shaderSharedInt64Atomics = false;
    }
+   /* Residency buffers read a shared dummy page where unbound. */
+   if (pvr_sparse_supported(pdevice)) {
+      supported_features.sparseBinding = true;
+      supported_features.sparseResidencyBuffer = true;
+   }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,
                          VK_ERROR_INITIALIZATION_FAILED,
@@ -1792,6 +1799,7 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    uint32_t *pQueueFamilyPropertyCount,
    VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2,
                           out,
                           pQueueFamilyProperties,
@@ -1800,6 +1808,8 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    for (uint32_t f = 0; f < PVR_QUEUE_FAMILY_COUNT; f++) {
       vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
          p->queueFamilyProperties = pvr_queue_family_properties[f];
+         if (pvr_sparse_supported(pdevice))
+            p->queueFamilyProperties.queueFlags |= VK_QUEUE_SPARSE_BINDING_BIT;
 
          vk_foreach_struct (sType, ext, p->pNext) {
             switch (sType) {

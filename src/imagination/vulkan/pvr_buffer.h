@@ -19,6 +19,8 @@
 
 #include "pvr_common.h"
 
+struct pvr_sparse;
+
 /* Amount of padding required for VkBuffers to ensure we don't read beyond
  * a page boundary.
  */
@@ -33,6 +35,8 @@ struct pvr_buffer {
    struct pvr_winsys_vma *vma;
    /* Device address the buffer is mapped to in device virtual address space */
    pvr_dev_addr_t dev_addr;
+   /* Address range of a sparse buffer, which never binds a vma. */
+   struct pvr_sparse *sparse;
 };
 
 #define PVR_BUFFER_VIEW_WIDTH 8192U

@@ -149,6 +149,15 @@ struct pvr_device {
 
    struct pvr_bo *robustness_buffer;
 
+   /* Created with the first sparse resource. */
+   struct {
+      simple_mtx_t mtx;
+      /* Backs unbound pages of residency resources. */
+      struct pvr_winsys_bo *dummy_bo;
+      /* Scratch page whose unmap flushes the MMU caches after binds. */
+      struct pvr_winsys_vma *flush_vma;
+   } sparse;
+
    struct vk_sync *presignaled_sync;
 
    struct {

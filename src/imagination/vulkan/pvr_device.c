@@ -55,6 +55,7 @@
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_rt_dataset.h"
+#include "pvr_sparse.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
 #include "pvr_util.h"
@@ -1033,6 +1034,22 @@ VkResult pvr_CreateBuffer(VkDevice _device,
    assert(buffer->vk.usage != 0);
    buffer->alignment = alignment;
 
+   if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+      /* A page of dummy after the end absorbs vertex fetch over-reads. */
+      VkResult result = pvr_sparse_create(
+         device,
+         pCreateInfo->size,
+         PVR_BUFFER_MEMORY_PADDING_SIZE,
+         pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+         &buffer->sparse);
+      if (result != VK_SUCCESS) {
+         vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
+         return result;
+      }
+
+      buffer->dev_addr = buffer->sparse->vma->dev_addr;
+   }
+
    *pBuffer = pvr_buffer_to_handle(buffer);
 
    return VK_SUCCESS;
@@ -1076,6 +1093,7 @@ void pvr_DestroyBuffer(VkDevice _device,
    if (buffer->vma)
       pvr_unbind_memory(device, buffer->vma);
 
+   pvr_sparse_destroy(device, buffer->sparse);
    vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
 }
 

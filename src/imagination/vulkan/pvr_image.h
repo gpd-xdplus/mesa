@@ -24,6 +24,7 @@
 #define PVR_MAX_PLANE_COUNT 3
 
 struct pvr_device;
+struct pvr_sparse;
 
 struct pvr_mip_level {
    /* Offset of the mip level in bytes */
@@ -91,6 +92,9 @@ struct pvr_image {
 
    /* Each plane is bound on its own, at offset 0 of its memory. */
    bool disjoint;
+
+   /* Address range of a sparse image, which never binds a vma. */
+   struct pvr_sparse *sparse;
 };
 
 /* The address a plane's offsets are relative to. */
