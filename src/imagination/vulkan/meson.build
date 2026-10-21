@@ -58,6 +58,7 @@ pvr_files = files(
   'pvr_robustness.c',
   'pvr_rt_dataset.c',
   'pvr_spm.c',
+  'pvr_sparse.c',
   'pvr_usc.c',
   'pvr_wsi.c',
   'pvr_utrace.c',

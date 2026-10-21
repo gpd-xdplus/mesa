@@ -593,3 +593,50 @@ void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
 
    vma->bo = NULL;
 }
+
+VkResult pvr_drm_winsys_vma_bind(struct pvr_winsys_vma *vma,
+                                 uint64_t vma_offset,
+                                 struct pvr_winsys_bo *bo,
+                                 uint64_t bo_offset,
+                                 uint64_t size)
+{
+   struct pvr_drm_winsys_bo *const drm_bo = to_pvr_drm_winsys_bo(bo);
+   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(bo->ws);
+   struct drm_pvr_ioctl_vm_map_args args = {
+      .vm_context_handle = drm_ws->vm_context,
+      .device_addr = vma->dev_addr.addr + vma_offset,
+      .handle = drm_bo->handle,
+      .offset = bo_offset,
+      .size = size,
+   };
+
+   assert(!((vma_offset | bo_offset | size) & (vma->heap->page_size - 1)));
+   assert(vma_offset + size <= vma->size && bo_offset + size <= bo->size);
+
+   return pvr_ioctl(drm_ws->base.render_fd,
+                    DRM_IOCTL_PVR_VM_MAP,
+                    &args,
+                    VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+
+VkResult pvr_drm_winsys_vma_unbind(struct pvr_winsys_vma *vma,
+                                   uint64_t vma_offset,
+                                   uint64_t size)
+{
+   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(vma->heap->ws);
+   struct drm_pvr_ioctl_vm_unmap_args args = {
+      .vm_context_handle = drm_ws->vm_context,
+      .device_addr = vma->dev_addr.addr + vma_offset,
+      .size = size,
+   };
+
+   return pvr_ioctl(drm_ws->base.render_fd,
+                    DRM_IOCTL_PVR_VM_UNMAP,
+                    &args,
+                    VK_ERROR_UNKNOWN);
+}
+
+void pvr_drm_winsys_buffer_acquire(struct pvr_winsys_bo *bo)
+{
+   pvr_drm_buffer_acquire(to_pvr_drm_winsys_bo(bo));
+}

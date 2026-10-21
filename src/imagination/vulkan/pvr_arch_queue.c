@@ -52,10 +52,12 @@
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 #include "pvr_rt_dataset.h"
+#include "pvr_sparse.h"
 
 #include "util/macros.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
+#include "vk_common_entrypoints.h"
 #include "vk_fence.h"
 #include "vk_log.h"
 #include "vk_object.h"
@@ -1587,6 +1589,30 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
       }
    }
 
+   /* Binds run on the CPU once their waits complete; their signals then
+    * cover all earlier work, as a bind batch names no stages.
+    */
+   if (vk_queue_submit_has_bind(submit)) {
+      result = vk_sync_wait_many(&device->vk,
+                                 submit->wait_count,
+                                 submit->waits,
+                                 VK_SYNC_WAIT_COMPLETE,
+                                 UINT64_MAX);
+      if (result != VK_SUCCESS)
+         return vk_error(queue, result);
+
+      result = pvr_sparse_queue_submit(device, submit);
+      if (result != VK_SUCCESS)
+         return result;
+
+      for (uint32_t i = 0; i < submit->signal_count; i++)
+         submit->signals[i].stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+      return pvr_process_queue_signals(driver_queue,
+                                       submit->signals,
+                                       submit->signal_count);
+   }
+
    if (submit->wait_count) {
       result = pvr_process_queue_waits(driver_queue,
                                        submit->waits,
@@ -1632,5 +1658,5 @@ VkResult PVR_PER_ARCH(QueueBindSparse)(VkQueue _queue,
                                        const VkBindSparseInfo *pBindInfo,
                                        VkFence fence)
 {
-   return VK_SUCCESS;
+   return vk_common_QueueBindSparse(_queue, bindInfoCount, pBindInfo, fence);
 }

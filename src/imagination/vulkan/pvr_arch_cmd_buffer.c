@@ -1280,8 +1280,8 @@ static void pvr_setup_pbe_state(
     * level?
     */
    surface_params.addr = PVR_DEV_ADDR_OFFSET(
-      image->vma->dev_addr,
-      plane->offset + plane->layer_size * view_index +
+      pvr_image_plane_addr(image, plane - image->planes),
+      plane->layer_size * view_index +
          plane->mip_levels[iview->vk.base_mip_level].offset);
 
    if (!iview->vk.storage.z_slice_offset) {
