@@ -245,6 +245,9 @@ struct pvr_sub_cmd_gfx {
 
    bool empty_cmd;
 
+   /* Sample count its draws set: a change starts a new render. */
+   uint32_t draw_samples;
+
    /* True once anything in this sub command can reach the rasterizer: a draw
     * without rasterizer discard, a clear, or a merged secondary's work.
     */

@@ -63,6 +63,9 @@ struct pvr_render_subpass {
    /* FIXME: rename to 'samples' to match struct pvr_image */
    uint32_t sample_count;
 
+   /* No colour or depth/stencil attachment: draws set the sample count. */
+   bool no_attachments;
+
    uint32_t color_count;
    uint32_t *color_attachments;
    uint32_t *resolve_attachments;

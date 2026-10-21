@@ -1002,7 +1002,9 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
          }
       }
 
-      if (subpass->sample_count == VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM)
+      subpass->no_attachments =
+         subpass->sample_count == VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM;
+      if (subpass->no_attachments)
          subpass->sample_count = VK_SAMPLE_COUNT_1_BIT;
 
       if (desc->pResolveAttachments) {
