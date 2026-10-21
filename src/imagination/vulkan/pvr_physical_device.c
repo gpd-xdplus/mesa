@@ -555,11 +555,12 @@ static void pvr_physical_device_get_supported_features(
       .pipelineRobustness = true,
       .nullDescriptor = true,
 
-      /* VK_EXT_depth_bias_control: the format's own representation only. */
+      /* VK_EXT_depth_bias_control: a constant r takes the integer equation. */
       .depthBiasControl = true,
-      .leastRepresentableValueForceUnormRepresentation = false,
-      .floatRepresentation = false,
-      .depthBiasExact = false,
+      .leastRepresentableValueForceUnormRepresentation =
+         PVR_HAS_ENHANCEMENT(dev_info, 42307),
+      .floatRepresentation = PVR_HAS_ENHANCEMENT(dev_info, 42307),
+      .depthBiasExact = PVR_HAS_ENHANCEMENT(dev_info, 42307),
 
       /* VK_EXT_graphics_pipeline_library: linking compiles in full. */
       .graphicsPipelineLibrary = true,

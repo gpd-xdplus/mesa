@@ -84,6 +84,7 @@ struct pvr_render_job {
       bool requires_spm_scratch_buffer : 1;
       bool disable_pixel_merging : 1;
       bool z_only_render : 1;
+      bool dbias_is_int : 1;
    };
 
    /* PDS pixel event for partial renders do not depend on the view index. */

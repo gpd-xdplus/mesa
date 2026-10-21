@@ -2241,6 +2241,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->view_state.rt_datasets = &render_target->rt_dataset[0];
    }
 
+   job->dbias_is_int = sub_cmd->dbias_mode == PVR_DBIAS_MODE_INT;
+
    if (sub_cmd->max_tiles_in_flight ==
        PVR_GET_FEATURE_VALUE(dev_info, isp_max_tiles_in_flight, 1U)) {
       /* Use the default limit based on the partition store. */
@@ -8543,11 +8545,23 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
    ppp_state->isp.back_b = back_b;
 }
 
-static float
-pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
-                                              VkFormat format,
-                                              float depth_bias)
+static bool pvr_depth_format_is_float(VkFormat format)
 {
+   return format == VK_FORMAT_D32_SFLOAT ||
+          format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
+
+static float
+pvr_calculate_final_depth_bias_contant_factor(
+   struct pvr_device_info *dev_info,
+   VkFormat format,
+   const struct vk_dynamic_graphics_state *dynamic_state)
+{
+   const VkDepthBiasRepresentationEXT repr =
+      dynamic_state->rs.depth_bias.representation;
+   const bool exact = dynamic_state->rs.depth_bias.exact;
+   float depth_bias = dynamic_state->rs.depth_bias.constant_factor;
+
    /* Information for future modifiers of these depth bias calculations.
     * ==================================================================
     * Specified depth bias equations scale the specified constant factor by a
@@ -8582,17 +8596,26 @@ pvr_calculate_final_depth_bias_contant_factor(struct pvr_device_info *dev_info,
 
    float nudge_factor;
 
+   /* The integer equation adds the factor as is; inexact keeps twice r. */
    if (PVR_HAS_ENHANCEMENT(dev_info, 42307)) {
+      if (repr == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT)
+         return depth_bias;
+
       switch (format) {
       case VK_FORMAT_D16_UNORM:
       case VK_FORMAT_D16_UNORM_S8_UINT:
-         return depth_bias / (1 << 15);
+         return ldexpf(depth_bias, exact ? -16 : -15);
 
       case VK_FORMAT_D24_UNORM_S8_UINT:
       case VK_FORMAT_X8_D24_UNORM_PACK32:
-         return depth_bias / (1 << 23);
+         return ldexpf(depth_bias, exact ? -24 : -23);
 
       default:
+         /* Forced UNORM: r of a 24-bit format, mantissa plus one. */
+         if (repr ==
+             VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT &&
+             pvr_depth_format_is_float(format))
+            return ldexpf(depth_bias, -24);
          return depth_bias;
       }
    }
@@ -8722,7 +8745,7 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
          .constant_factor = pvr_calculate_final_depth_bias_contant_factor(
             dev_info,
             cmd_buffer->state.depth_format,
-            dynamic_state->rs.depth_bias.constant_factor),
+            dynamic_state),
          .slope_factor = dynamic_state->rs.depth_bias.slope_factor,
          .clamp = dynamic_state->rs.depth_bias.clamp,
       };
@@ -10328,8 +10351,25 @@ static VkResult pvr_cmd_restart_render(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
-/* The sample count of a render without attachments is per render: a draw
- * changing it starts a new one.
+static enum pvr_dbias_mode
+pvr_draw_dbias_mode(const struct pvr_cmd_buffer *cmd_buffer)
+{
+   const struct vk_dynamic_graphics_state *dynamic_state =
+      &cmd_buffer->vk.dynamic_graphics_state;
+
+   if (!dynamic_state->rs.depth_bias.enable ||
+       !pvr_depth_format_is_float(cmd_buffer->state.depth_format))
+      return PVR_DBIAS_MODE_UNSET;
+
+   /* A constant r on a float format needs the integer equation. */
+   return dynamic_state->rs.depth_bias.representation ==
+                VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT
+             ? PVR_DBIAS_MODE_FLOAT
+             : PVR_DBIAS_MODE_INT;
+}
+
+/* The sample count of a render without attachments and its depth bias
+ * equation are per render: a draw changing either starts a new one.
  */
 static VkResult pvr_cmd_split_render_for_draw(struct pvr_cmd_buffer *cmd_buffer)
 {
@@ -10337,6 +10377,7 @@ static VkResult pvr_cmd_split_render_for_draw(struct pvr_cmd_buffer *cmd_buffer)
    const struct vk_dynamic_graphics_state *dynamic_state =
       &cmd_buffer->vk.dynamic_graphics_state;
    struct pvr_sub_cmd_gfx *gfx = &state->current_sub_cmd->gfx;
+   const enum pvr_dbias_mode dbias = pvr_draw_dbias_mode(cmd_buffer);
    const uint32_t samples = dynamic_state->rs.rasterizer_discard_enable
                                ? 0
                                : dynamic_state->ms.rasterization_samples;
@@ -10345,6 +10386,8 @@ static VkResult pvr_cmd_split_render_for_draw(struct pvr_cmd_buffer *cmd_buffer)
    if (!gfx->multiview_enabled) {
       if (samples && gfx->draw_samples && samples != gfx->draw_samples)
          result = pvr_cmd_restart_render(cmd_buffer, false);
+      else if (dbias && gfx->dbias_mode && dbias != gfx->dbias_mode)
+         result = pvr_cmd_restart_render(cmd_buffer, true);
 
       if (result != VK_SUCCESS)
          return result;
@@ -10354,6 +10397,8 @@ static VkResult pvr_cmd_split_render_for_draw(struct pvr_cmd_buffer *cmd_buffer)
 
    if (!gfx->draw_samples)
       gfx->draw_samples = samples;
+   if (!gfx->dbias_mode)
+      gfx->dbias_mode = dbias;
 
    return VK_SUCCESS;
 }
@@ -14322,6 +14367,9 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          if (sec_gfx->draw_samples && pri_gfx->draw_samples &&
              sec_gfx->draw_samples != pri_gfx->draw_samples) {
             split = true;
+         } else if (sec_gfx->dbias_mode && pri_gfx->dbias_mode &&
+                    sec_gfx->dbias_mode != pri_gfx->dbias_mode) {
+            split = keep = true;
          }
 
          if (split) {
@@ -14337,6 +14385,8 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
       if (sec_gfx->draw_samples)
          pri_gfx->draw_samples = sec_gfx->draw_samples;
+      if (sec_gfx->dbias_mode)
+         pri_gfx->dbias_mode = sec_gfx->dbias_mode;
 
       if (!sec_sub_cmd->gfx.empty_cmd)
          primary_sub_cmd->gfx.empty_cmd = false;

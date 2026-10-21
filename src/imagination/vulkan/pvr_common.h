@@ -102,6 +102,13 @@ enum pvr_depth_stencil_usage {
    PVR_DEPTH_STENCIL_USAGE_NEVER,
 };
 
+/* The depth bias equation of a render, chosen by its first biased draw. */
+enum pvr_dbias_mode {
+   PVR_DBIAS_MODE_UNSET = 0,
+   PVR_DBIAS_MODE_FLOAT,
+   PVR_DBIAS_MODE_INT,
+};
+
 enum pvr_job_type {
    PVR_JOB_TYPE_GEOM,
    PVR_JOB_TYPE_FRAG,
