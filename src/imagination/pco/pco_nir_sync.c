@@ -496,6 +496,7 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data, pco_ctx *ctx)
 struct subgroup_state {
    nir_variable *per_subgroup_var;
    nir_variable *per_invoc_var;
+   nir_variable *per_invoc_hi_var;
    nir_variable *ballot_var;
 };
 
@@ -544,6 +545,21 @@ subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
    }
 
    return state->per_invoc_var;
+}
+
+/* High words of 64-bit reductions, laid out like the per-invocation var. */
+static nir_variable *subgroup_hi_var(nir_shader *shader,
+                                     struct subgroup_state *state)
+{
+   if (!state->per_invoc_hi_var) {
+      const glsl_type *var_type = subgroup_var(shader, state, true)->type;
+      state->per_invoc_hi_var = nir_variable_create(shader,
+                                                    nir_var_mem_shared,
+                                                    var_type,
+                                                    "per_invoc_hi_var");
+   }
+
+   return state->per_invoc_hi_var;
 }
 
 /* A common store write can become visible to the other instances after
@@ -784,7 +800,8 @@ lower_reduction(nir_builder *b,
    nir_def *value = intr->src[0].ssa;
 
    unsigned bit_size = value->bit_size;
-   assert(bit_size == 32);
+   assert(bit_size == 32 || bit_size == 64);
+   bool is_64 = bit_size == 64;
 
    nir_op reduction_op = nir_intrinsic_reduction_op(intr);
 
@@ -829,7 +846,18 @@ lower_reduction(nir_builder *b,
                             deref,
                             nir_iadd(b, reduction_base, invocation_id));
 
-   sg_store(b, deref_invoc, value);
+   nir_deref_instr *deref_hi = NULL;
+   if (is_64) {
+      deref_hi = nir_build_deref_var(b, subgroup_hi_var(b->shader, state));
+      sg_store(b, deref_invoc, nir_unpack_64_2x32_split_x(b, value));
+      sg_store(b,
+               nir_build_deref_array(b,
+                                     deref_hi,
+                                     nir_iadd(b, reduction_base, invocation_id)),
+               nir_unpack_64_2x32_split_y(b, value));
+   } else {
+      sg_store(b, deref_invoc, value);
+   }
 
    nir_def *cluster_base = nir_iadd(b,
                                     reduction_base,
@@ -840,7 +868,9 @@ lower_reduction(nir_builder *b,
 
    /* Create accumulator. */
    nir_variable *accum_var =
-      nir_local_variable_create(b->impl, glsl_uint_type(), "reduction_accum");
+      nir_local_variable_create(b->impl,
+                                is_64 ? glsl_uint64_t_type() : glsl_uint_type(),
+                                "reduction_accum");
    nir_store_var(b, accum_var, init_val, 1);
 
    /* Perform reduction op and accumulate. */
@@ -877,6 +907,11 @@ lower_reduction(nir_builder *b,
          nir_build_deref_array(b, deref, invoc_index);
 
       nir_def *iter_value = nir_load_deref(b, deref_invoc);
+      if (is_64) {
+         nir_def *hi =
+            nir_load_deref(b, nir_build_deref_array(b, deref_hi, invoc_index));
+         iter_value = nir_pack_64_2x32_split(b, iter_value, hi);
+      }
 
       nir_def *lane_active =
          nir_ine_imm(b, nir_iand_imm(b, nir_ushr(b, cluster_active, i), 1), 0);
