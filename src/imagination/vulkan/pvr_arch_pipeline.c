@@ -51,6 +51,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_hw_pass.h"
 #include "pvr_macros.h"
+#include "pvr_nir_lower_bary.h"
 #include "pvr_nir_lower_tess.h"
 #include "pvr_nir_lower_ycbcr.h"
 #include "pvr_pass.h"
@@ -4558,6 +4559,7 @@ lowered:
 static void pvr_xfb_build_gs(struct pvr_graphics_pipeline *gfx_pipeline,
                              pco_ctx *pco_ctx,
                              const struct pvr_passthrough_src *src,
+                             const struct pvr_bary_plan *bary,
                              const struct vk_graphics_pipeline_state *state,
                              const VkGraphicsPipelineCreateInfo *pCreateInfo,
                              struct pvr_device *device,
@@ -4572,6 +4574,8 @@ static void pvr_xfb_build_gs(struct pvr_graphics_pipeline *gfx_pipeline,
                                                   "xfb passthrough");
    ralloc_steal(mem_ctx, b.shader);
    poly_nir_passthrough_gs(&b, src->key);
+   if (bary->count)
+      pvr_nir_bary_passthrough_gs(b.shader, src->key, bary);
 
    pvr_gs_finish(gfx_pipeline,
                  pco_ctx,
@@ -4839,11 +4843,13 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
 
    /* gl_PrimitiveID has no source without a geometry stage: such a fragment
     * shader gets the passthrough geometry shader that writes it, or with
-    * tessellation the evaluation shader's.
+    * tessellation the evaluation shader's. Barycentrics always take one.
     */
    bool fs_prim_id = false;
+   bool fs_bary = false;
+   struct pvr_bary_plan bary = { 0 };
    const size_t fs_index = gfx_pipeline->stage_indices[MESA_SHADER_FRAGMENT];
-   if (!gs_api && fs_index != ~0) {
+   if (fs_index != ~0) {
       result =
          vk_pipeline_shader_stage_to_nir(&device->vk,
                                          gfx_pipeline->base.pipeline_flags,
@@ -4855,15 +4861,24 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       if (result != VK_SUCCESS)
          goto err_free_build_context;
 
-      fs_prim_id = nir_find_variable_with_location(
-                      nir_shaders[MESA_SHADER_FRAGMENT],
-                      nir_var_system_value,
-                      SYSTEM_VALUE_PRIMITIVE_ID) != NULL;
+      fs_prim_id = !gs_api && nir_find_variable_with_location(
+                                 nir_shaders[MESA_SHADER_FRAGMENT],
+                                 nir_var_system_value,
+                                 SYSTEM_VALUE_PRIMITIVE_ID) != NULL;
+      fs_bary = pvr_nir_fs_uses_bary(nir_shaders[MESA_SHADER_FRAGMENT]);
    }
+
+   /* Without an application geometry shader, the passthrough one. */
+   const bool bary_gs = fs_bary && !gs_api;
+   const mesa_shader_stage bary_src =
+      tess ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX;
+   const bool provoking_last =
+      state->rs &&
+      state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
 
    struct pvr_scache sc;
    pvr_scache_init(&sc, device, pCreateInfo, gfx_pipeline, state);
-   if (fs_prim_id)
+   if (fs_prim_id || fs_bary)
       sc.enabled = false;
 
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
@@ -4898,6 +4913,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
           stage == pvr_last_vertex_stage(gfx_pipeline) &&
           stage != MESA_SHADER_GEOMETRY &&
           !(stage == MESA_SHADER_VERTEX && fs_prim_id && !tess) &&
+          !(stage == bary_src && bary_gs) &&
           !pvr_pipeline_wants_xfb(device, nir_shaders[stage])) {
          /* One final full store of gl_Position to convert. */
          NIR_PASS(_,
@@ -4921,6 +4937,15 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       if (stage == MESA_SHADER_GEOMETRY) {
          nir_shader *templates =
             pvr_gs_lower_api(device, nir_shaders[stage], shader_mem_ctx);
+         if (fs_bary &&
+             pvr_nir_lower_bary_fs(nir_shaders[MESA_SHADER_FRAGMENT],
+                                   nir_shaders[stage]->info.outputs_written,
+                                   &bary) &&
+             pvr_nir_lower_bary_api_gs(nir_shaders[stage],
+                                       &bary,
+                                       provoking_last)) {
+            pvr_nir_bary_add_templates(templates, &bary);
+         }
          pvr_gs_finish(gfx_pipeline,
                        pco_ctx,
                        nir_shaders[stage],
@@ -4947,7 +4972,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       }
 
       if (tess && stage == MESA_SHADER_TESS_EVAL && !gs_api &&
-          pvr_pipeline_wants_xfb(device, nir_shaders[stage])) {
+          (bary_gs || pvr_pipeline_wants_xfb(device, nir_shaders[stage]))) {
          gfx_pipeline->gs.enabled = true;
       }
 
@@ -4958,7 +4983,8 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       }
 
       if (!tess && !gs_api && stage == MESA_SHADER_VERTEX &&
-          (fs_prim_id || pvr_pipeline_wants_xfb(device, nir_shaders[stage]))) {
+          (fs_prim_id || bary_gs ||
+           pvr_pipeline_wants_xfb(device, nir_shaders[stage]))) {
          gfx_pipeline->gs.enabled = true;
          xfb_src.prim = u_decomposed_prim(
             vk_topology_to_mesa(state->ia->primitive_topology));
@@ -5009,6 +5035,13 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
          }
       }
 
+      if (bary_gs && stage == bary_src && xfb_src.key &&
+          pvr_nir_lower_bary_fs(nir_shaders[MESA_SHADER_FRAGMENT],
+                                xfb_src.key->outputs,
+                                &bary)) {
+         pvr_nir_bary_add_templates(xfb_src.templates, &bary);
+      }
+
       /* Only the hardware vertex shader and the fragment shader link. */
       const bool linked =
          stage == MESA_SHADER_FRAGMENT ||
@@ -5039,6 +5072,7 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
       pvr_xfb_build_gs(gfx_pipeline,
                        pco_ctx,
                        &xfb_src,
+                       &bary,
                        state,
                        pCreateInfo,
                        device,

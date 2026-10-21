@@ -168,6 +168,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = true,
       .KHR_format_feature_flags2 = true,
+      .KHR_fragment_shader_barycentric = xfb,
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
       .KHR_image_format_list = true,
@@ -680,6 +681,9 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.3 / VK_EXT_private_data */
       .privateData = true,
 
+      /* VK_KHR_fragment_shader_barycentric */
+      .fragmentShaderBarycentric = xfb,
+
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,
       .transformFeedbackPreservesProvokingVertex = false,
@@ -1187,6 +1191,9 @@ static bool pvr_physical_device_get_properties(
 
       /* VK_EXT_shader_object */
       .shaderBinaryVersion = 1,
+
+      /* VK_KHR_fragment_shader_barycentric */
+      .triStripVertexOrderIndependentOfProvokingVertex = false,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,
