@@ -180,6 +180,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
          util_dynarray_fini(&sub_cmd->gfx.stats_availability);
+         util_dynarray_fini(&sub_cmd->gfx.stats_folds);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
          util_dynarray_foreach (&sub_cmd->gfx.geom_splits,
                                 struct pvr_geom_split,
@@ -302,6 +303,7 @@ static void pvr_cmd_buffer_reset(struct vk_command_buffer *vk_cmd_buffer,
    memset(&cmd_buffer->scissor_words, 0, sizeof(cmd_buffer->scissor_words));
 
    cmd_buffer->usage_flags = 0;
+   cmd_buffer->inherited_occlusion = false;
 }
 
 static void pvr_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
@@ -2702,6 +2704,22 @@ pvr_sub_cmd_gfx_geom_only_job_init(struct pvr_cmd_buffer *cmd_buffer,
    job->run_frag = false;
 }
 
+static void pvr_cmd_stats_fold(struct pvr_cmd_buffer *cmd_buffer,
+                               const struct pvr_stats_fold *fold)
+{
+   const struct cs_query_stats_fold_args args = {
+      .results = fold->results,
+      .counts = fold->counts,
+      .count_stats = fold->count_stats,
+      .result_stats = fold->result_stats,
+   };
+
+   pvr_arch_cmd_precomp_standalone(cmd_buffer,
+                                   CS_QUERY_STATS_FOLD,
+                                   &args,
+                                   sizeof(args));
+}
+
 VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
@@ -2929,6 +2947,14 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
        !(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
          cmd_buffer->usage_flags &
             VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
+      util_dynarray_foreach (&sub_cmd->gfx.stats_folds,
+                             struct pvr_stats_fold,
+                             fold) {
+         pvr_cmd_stats_fold(cmd_buffer, fold);
+      }
+
+      util_dynarray_clear(&sub_cmd->gfx.stats_folds);
+
       util_dynarray_foreach (&sub_cmd->gfx.stats_availability,
                              uint64_t,
                              addr) {
@@ -3216,6 +3242,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
       sub_cmd->gfx.sec_query_indices = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.stats_availability = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.stats_folds = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.unbound_deferred_clears = UTIL_DYNARRAY_INIT;
       break;
 
@@ -6166,6 +6193,44 @@ static inline void pvr_cmd_buffer_state_from_render_pass_inheritance(
                             : VK_FORMAT_UNDEFINED;
 }
 
+/* A secondary's draws test visibility into register zero, patched at
+ * execution, and count statistics into its own counters.
+ */
+static VkResult
+pvr_cmd_inherit_queries(struct pvr_cmd_buffer *cmd_buffer,
+                        const VkCommandBufferInheritanceInfo *info)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const VkQueryPipelineStatisticFlags stats =
+      info ? info->pipelineStatistics & BITFIELD_MASK(PVR_STAT_COUNT) : 0;
+   const uint32_t zeros[PVR_STAT_COUNT] = { 0 };
+   struct pvr_suballoc_bo *bo;
+   VkResult result;
+
+   cmd_buffer->inherited_occlusion = info && info->occlusionQueryEnable;
+   state->vis_test_enabled = cmd_buffer->inherited_occlusion;
+   state->vis_inherited = cmd_buffer->inherited_occlusion;
+   state->vis_reg = 0;
+   state->dirty.vis_test = true;
+
+   if (!stats)
+      return VK_SUCCESS;
+
+   result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                               zeros,
+                                               util_bitcount(stats) *
+                                                  sizeof(uint32_t),
+                                               &bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   state->inherited_stats.counts = bo->dev_addr;
+   state->inherited_stats.stats = stats;
+   pvr_cmd_count_inherited_stats(state);
+
+   return VK_SUCCESS;
+}
+
 VkResult
 PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
                                  const VkCommandBufferBeginInfo *pBeginInfo)
@@ -6215,14 +6280,16 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
          if (result != VK_SUCCESS)
             return result;
 
-         state->vis_test_enabled =
-            pBeginInfo->pInheritanceInfo->occlusionQueryEnable;
-
          if (!pBeginInfo->pInheritanceInfo->renderPass)
             state->current_sub_cmd->is_dynamic_render = true;
       }
 
       state->dirty.isp_userpass = true;
+
+      result =
+         pvr_cmd_inherit_queries(cmd_buffer, pBeginInfo->pInheritanceInfo);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    state->query_indices = UTIL_DYNARRAY_INIT;
@@ -9482,6 +9549,11 @@ static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
           ppp_state_words,
           PVR_DW_TO_BYTES(ppp_state_words_count));
 
+   const uint32_t stream_offset =
+      deferred_secondary
+         ? util_dynarray_num_elements(&control_stream->deferred_cs_mem, char)
+         : 0;
+
    pvr_csb_set_relocation_mark(control_stream);
 
    /* Write the VDM state update into the VDM control stream. */
@@ -9495,6 +9567,23 @@ static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
    }
 
    pvr_csb_clear_relocation_mark(control_stream);
+
+   /* The ISP control word follows the one-dword header. */
+   if (header->pres_ispctl && state->vis_inherited) {
+      const struct pvr_deferred_cs_command cmd = {
+         .type = PVR_DEFERRED_CS_COMMAND_TYPE_VISREG,
+         .visreg = {
+            .ppp_bo = pvr_bo,
+            .words = ppp_state_words_count,
+            .vistest =
+               pvr_csb_unpack(&ppp_state_words[1], TA_STATE_ISPCTL).vistest,
+            .sub_cmd = deferred_secondary ? sub_cmd : NULL,
+            .offset = stream_offset,
+         },
+      };
+
+      util_dynarray_append(&cmd_buffer->deferred_csb_commands, cmd);
+   }
 
    if (emit_dbsc && cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       struct pvr_deferred_cs_command cmd;
@@ -13780,6 +13869,101 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    pvr_cmd_buffer_emit_rp_deps(cmd_buffer, pass, PVR_RP_DEPS_END);
 }
 
+/* Points a secondary's visibility test at the executing command buffer's
+ * occlusion query, or turns it off; an inherited one is passed on.
+ */
+static VkResult
+pvr_patch_inherited_visreg(struct pvr_cmd_buffer *cmd_buffer,
+                           const struct pvr_deferred_cs_command *cmd)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   uint32_t *words = pvr_bo_suballoc_get_map_addr(cmd->visreg.ppp_bo);
+   uint32_t copy[PVR_MAX_PPP_STATE_DWORDS];
+   struct pvr_suballoc_bo *bo;
+   VkResult result;
+
+   if (state->vis_inherited) {
+      struct pvr_deferred_cs_command pass = *cmd;
+
+      /* The stream was copied, so its PPP state is patched in place. */
+      pass.visreg.sub_cmd = NULL;
+      util_dynarray_append(&cmd_buffer->deferred_csb_commands, pass);
+      return VK_SUCCESS;
+   }
+
+   if (cmd->visreg.sub_cmd) {
+      assert(cmd->visreg.words <= ARRAY_SIZE(copy));
+      memcpy(copy, words, PVR_DW_TO_BYTES(cmd->visreg.words));
+      words = copy;
+   }
+
+   struct ROGUE_TA_STATE_ISPCTL ispctl =
+      pvr_csb_unpack(&words[1], TA_STATE_ISPCTL);
+   ispctl.vistest = cmd->visreg.vistest && state->vis_test_enabled;
+   ispctl.visreg = ispctl.vistest ? state->vis_reg : 0;
+   pvr_cmd_pack(TA_STATE_ISPCTL)(&words[1], &ispctl);
+
+   if (!cmd->visreg.sub_cmd)
+      return VK_SUCCESS;
+
+   result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                               copy,
+                                               PVR_DW_TO_BYTES(
+                                                  cmd->visreg.words),
+                                               &bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   uint32_t *const vdm_state =
+      (uint32_t *)((uint8_t *)cmd->visreg.sub_cmd->control_stream
+                      .deferred_cs_mem.data +
+                   cmd->visreg.offset);
+
+   pvr_csb_pack (&vdm_state[0], VDMCTRL_PPP_STATE0, state0) {
+      state0.word_count = cmd->visreg.words;
+      state0.addrmsb = bo->dev_addr;
+   }
+
+   pvr_csb_pack (&vdm_state[1], VDMCTRL_PPP_STATE1, state1) {
+      state1.addrlsb = bo->dev_addr;
+   }
+
+   return VK_SUCCESS;
+}
+
+/* After a secondary's work: its inherited statistics, counted on the host
+ * or into its own counters, go to the executing command buffer's query.
+ */
+static void pvr_cmd_fold_inherited_stats(struct pvr_cmd_buffer *cmd_buffer,
+                                         struct pvr_cmd_buffer *sec_cmd_buffer,
+                                         bool in_render)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_cmd_buffer_state *sec = &sec_cmd_buffer->state;
+
+   if (!sec->inherited_stats.counts.addr)
+      return;
+
+   u_foreach_bit (bit, sec->inherited_stats.stats) {
+      pvr_stat_add_host(state,
+                        BITFIELD_BIT(bit),
+                        sec->counted_queries.stats_host[bit]);
+   }
+
+   const struct pvr_stats_fold fold = {
+      .counts = sec->inherited_stats.counts.addr,
+      .results = state->counted_queries.stats.addr,
+      .count_stats = sec->inherited_stats.stats,
+      .result_stats = state->counted_queries.stats_flags,
+   };
+
+   if (in_render) {
+      util_dynarray_append(&state->current_sub_cmd->gfx.stats_folds, fold);
+   } else {
+      pvr_cmd_stats_fold(cmd_buffer, &fold);
+   }
+}
+
 static VkResult
 pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                                 const struct pvr_cmd_buffer *sec_cmd_buffer)
@@ -13858,6 +14042,13 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
             ispdbsc.scindex = scissor_idx;
          }
 
+         break;
+      }
+
+      case PVR_DEFERRED_CS_COMMAND_TYPE_VISREG: {
+         VkResult result = pvr_patch_inherited_visreg(cmd_buffer, cmd);
+         if (result != VK_SUCCESS)
+            return result;
          break;
       }
 
@@ -13961,9 +14152,6 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
    bool deferred_patched = false;
    VkResult result;
 
-   /* Inherited queries are not supported. */
-   assert(!state->vis_test_enabled);
-
    /* Compute work ahead of a render is recorded before its graphics. */
    first_sec_cmd = NULL;
    list_for_each_entry (struct pvr_sub_cmd,
@@ -14033,6 +14221,8 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
                                        &sec_sub_cmd->gfx.sec_query_indices);
       }
 
+      util_dynarray_append_dynarray(&primary_sub_cmd->gfx.stats_folds,
+                                    &sec_sub_cmd->gfx.stats_folds);
       util_dynarray_append_dynarray(&primary_sub_cmd->gfx.stats_availability,
                                     &sec_sub_cmd->gfx.stats_availability);
       primary_sub_cmd->gfx.frag_uses_atomic_ops |=
@@ -14086,8 +14276,13 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
             sec_sub_cmd->gfx.job.disable_compute_overlap;
       }
 
-      primary_sub_cmd->gfx.job.get_vis_results |=
-         sec_sub_cmd->gfx.job.get_vis_results;
+      /* Visibility of an inherited query lands in no pool when none is
+       * active.
+       */
+      if (primary_sub_cmd->gfx.query_pool || state->vis_inherited) {
+         primary_sub_cmd->gfx.job.get_vis_results |=
+            sec_sub_cmd->gfx.job.get_vis_results;
+      }
       primary_sub_cmd->gfx.view_index_wanted |=
          sec_sub_cmd->gfx.view_index_wanted;
 
@@ -14220,6 +14415,16 @@ pvr_execute_nested_cont_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          cmd.dbsc2.state.depthbias_index += db_base;
          break;
 
+      case PVR_DEFERRED_CS_COMMAND_TYPE_VISREG:
+         /* Under this one's own query, it is known now. */
+         if (!cmd_buffer->state.vis_inherited) {
+            result = pvr_patch_inherited_visreg(cmd_buffer, &cmd);
+            if (result != VK_SUCCESS)
+               return result;
+            continue;
+         }
+         break;
+
       default:
          break;
       }
@@ -14250,6 +14455,26 @@ pvr_execute_nested_cont_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
       cmd_buffer->state.current_sub_cmd->is_dynamic_render = true;
 
    return VK_SUCCESS;
+}
+
+/* A secondary's own render testing visibility for an inherited query
+ * writes it to the executing command buffer's pool.
+ */
+static void pvr_inherit_render_vis(struct pvr_cmd_buffer *cmd_buffer,
+                                   struct pvr_sub_cmd *sub_cmd)
+{
+   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+
+   if (sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+       !sub_cmd->gfx.job.get_vis_results || sub_cmd->gfx.query_pool ||
+       state->vis_inherited) {
+      return;
+   }
+
+   if (state->vis_test_enabled)
+      sub_cmd->gfx.query_pool = state->query_pool;
+   else
+      sub_cmd->gfx.job.get_vis_results = false;
 }
 
 void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
@@ -14284,6 +14509,8 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
                                                      sec_cmd_buffer);
          if (result != VK_SUCCESS)
             return;
+
+         pvr_cmd_fold_inherited_stats(cmd_buffer, sec_cmd_buffer, true);
       }
    } else if (state->current_sub_cmd &&
               state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
@@ -14295,6 +14522,8 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
          result = pvr_execute_graphics_cmd_buffer(cmd_buffer, sec_cmd_buffer);
          if (result != VK_SUCCESS)
             return;
+
+         pvr_cmd_fold_inherited_stats(cmd_buffer, sec_cmd_buffer, true);
       }
 
       last_cmd_buffer =
@@ -14325,7 +14554,27 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
                                          &cmd_buffer->sub_cmds);
             if (result != VK_SUCCESS)
                return;
+
+            pvr_inherit_render_vis(cmd_buffer,
+                                   list_last_entry(&cmd_buffer->sub_cmds,
+                                                   struct pvr_sub_cmd,
+                                                   link));
          }
+
+         util_dynarray_foreach (&sec_cmd_buffer->deferred_csb_commands,
+                                struct pvr_deferred_cs_command,
+                                cmd) {
+            if (cmd->type != PVR_DEFERRED_CS_COMMAND_TYPE_VISREG)
+               continue;
+
+            result = pvr_patch_inherited_visreg(cmd_buffer, cmd);
+            if (result != VK_SUCCESS) {
+               pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+               return;
+            }
+         }
+
+         pvr_cmd_fold_inherited_stats(cmd_buffer, sec_cmd_buffer, false);
       }
 
       last_cmd_buffer =

@@ -223,6 +223,32 @@ cs_query_stats_end(global uint32_t *results,
       *availability = 1;
 }
 
+/* Adds a secondary's inherited statistics, one counter per bit of
+ * count_stats, to a query packed by result_stats, then zeroes them.
+ */
+KERNEL(1)
+cs_query_stats_fold(global uint32_t *results,
+                    global uint32_t *counts,
+                    uint32_t count_stats,
+                    uint32_t result_stats)
+{
+   uint32_t c = 0, r = 0;
+
+   for (uint32_t bit = 0; bit < 32; ++bit) {
+      const uint32_t mask = 1u << bit;
+
+      if (count_stats & mask) {
+         if (results && (result_stats & mask))
+            results[r] += counts[c];
+
+         counts[c++] = 0;
+      }
+
+      if (result_stats & mask)
+         r++;
+   }
+}
+
 /* Copies the indirect records of a count draw, zeroing every record from the
  * count on, so the draw can run as a plain indirect draw of max_draws.
  */
