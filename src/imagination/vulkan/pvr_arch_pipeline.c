@@ -1318,10 +1318,12 @@ static void try_allocate_vars(pco_range *allocation_list,
 
    while (*bitset) {
       int location = u_bit_scan64(bitset);
-      unsigned accum = 0;
+      unsigned end = 0;
 
       nir_foreach_variable_with_modes (var, nir, mode) {
-         if (var->data.location != location)
+         const unsigned slots = glsl_count_attribute_slots(var->type, false);
+         if (location < var->data.location ||
+             location >= var->data.location + slots)
             continue;
 
          if (!any && (glsl_type_is_16bit(
@@ -1331,13 +1333,17 @@ static void try_allocate_vars(pco_range *allocation_list,
             break;
          }
 
-         accum += glsl_count_dword_slots(var->type, false);
+         /* Each slot of a variable on its own, which may start past x. */
+         end = MAX2(end,
+                    var->data.location_frac +
+                       pvr_glsl_slot_words(var->type,
+                                           location - var->data.location));
       }
 
       if (skipped & BITFIELD64_BIT(location))
          continue;
 
-      accum *= dwords_each;
+      const unsigned accum = end * dwords_each;
       allocate_val(allocation_list, counter, location, accum);
    }
 
@@ -1424,7 +1430,6 @@ static void pvr_alloc_vs_varyings(pco_data *data, nir_shader *nir)
                     VARYING_SLOT_POS,
                     1);
 
-   /* Save varying counts. */
    nir_foreach_variable_with_modes (var, nir, nir_var_shader_out) {
       if (var->data.location < VARYING_SLOT_VAR0 ||
           var->data.location >= VARYING_SLOT_VAR0 + MAX_VARYING) {
@@ -1432,49 +1437,19 @@ static void pvr_alloc_vs_varyings(pco_data *data, nir_shader *nir)
       }
 
       /* TODO: f16 support. */
-      bool f16 = glsl_type_is_16bit(glsl_without_array_or_matrix(var->type));
-      assert(!f16);
-      unsigned components = glsl_get_components(var->type);
+      assert(!glsl_type_is_16bit(glsl_without_array_or_matrix(var->type)));
 
-      switch (var->data.interpolation) {
-      case INTERP_MODE_NONE:
-         /* pco_rev_link_nir didn't run, probably xfb; override here. */
+      /* pco_rev_link_nir didn't run, probably xfb; override here. */
+      if (var->data.interpolation == INTERP_MODE_NONE)
          var->data.interpolation = INTERP_MODE_SMOOTH;
-         FALLTHROUGH;
-
-      case INTERP_MODE_SMOOTH:
-         if (f16)
-            data->vs.f16_smooth += components;
-         else
-            data->vs.f32_smooth += components;
-
-         break;
-
-      case INTERP_MODE_FLAT:
-         if (f16)
-            data->vs.f16_flat += components;
-         else
-            data->vs.f32_flat += components;
-
-         break;
-
-      case INTERP_MODE_NOPERSPECTIVE:
-         if (f16)
-            data->vs.f16_npc += components;
-         else
-            data->vs.f32_npc += components;
-
-         break;
-
-      default:
-         UNREACHABLE("");
-      }
    }
 
+   /* The counts are the words each class takes, padding included. */
    for (unsigned f16 = 0; f16 <= 1; ++f16) {
       for (enum glsl_interp_mode interp_mode = INTERP_MODE_SMOOTH;
            interp_mode <= INTERP_MODE_NOPERSPECTIVE;
            ++interp_mode) {
+         const unsigned start = data->vs.vtxouts;
          try_allocate_vars(data->vs.varyings,
                            &data->vs.vtxouts,
                            nir,
@@ -1484,6 +1459,21 @@ static void pvr_alloc_vs_varyings(pco_data *data, nir_shader *nir)
                            f16,
                            interp_mode,
                            1);
+         const unsigned words = data->vs.vtxouts - start;
+
+         switch (interp_mode) {
+         case INTERP_MODE_SMOOTH:
+            *(f16 ? &data->vs.f16_smooth : &data->vs.f32_smooth) += words;
+            break;
+         case INTERP_MODE_FLAT:
+            *(f16 ? &data->vs.f16_flat : &data->vs.f32_flat) += words;
+            break;
+         case INTERP_MODE_NOPERSPECTIVE:
+            *(f16 ? &data->vs.f16_npc : &data->vs.f32_npc) += words;
+            break;
+         default:
+            UNREACHABLE("");
+         }
       }
    }
 
