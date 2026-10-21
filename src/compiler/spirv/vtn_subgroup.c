@@ -49,6 +49,43 @@ vtn_build_subgroup_instr(struct vtn_builder *b,
    return dst;
 }
 
+/* Partitions run one pass per distinct key; only matching lanes stay
+ * active in a pass, so its subgroup ops see exactly that partition.
+ */
+static nir_def *
+vtn_partition_key_matches(struct vtn_builder *b, nir_def *key)
+{
+   if (key->bit_size == 1)
+      key = nir_b2i32(&b->nb, key);
+   nir_def *first = nir_read_first_invocation(&b->nb, key);
+   return nir_ball(&b->nb, nir_ieq(&b->nb, key, first));
+}
+
+static struct vtn_ssa_value *
+vtn_build_partitioned_instr(struct vtn_builder *b, nir_intrinsic_op nir_op,
+                            struct vtn_ssa_value *src0, nir_def *key,
+                            unsigned const_idx0)
+{
+   nir_variable *res =
+      nir_local_variable_create(b->nb.impl, src0->type, "partition_res");
+
+   nir_push_loop(&b->nb);
+   nir_push_if(&b->nb, vtn_partition_key_matches(b, key));
+   {
+      struct vtn_ssa_value *val =
+         vtn_build_subgroup_instr(b, nir_op, src0, NULL, NULL, const_idx0, 0);
+      nir_store_var(&b->nb, res, val->def,
+                    nir_component_mask(val->def->num_components));
+      nir_jump(&b->nb, nir_jump_break);
+   }
+   nir_pop_if(&b->nb, NULL);
+   nir_pop_loop(&b->nb, NULL);
+
+   struct vtn_ssa_value *dst = vtn_create_ssa_value(b, src0->type);
+   dst->def = nir_load_var(&b->nb, res);
+   return dst;
+}
+
 void
 vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
                     const uint32_t *w, unsigned count)
@@ -136,6 +173,28 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
 
       dest = nir_i2iN(&b->nb, dest, glsl_get_bit_size(dest_type->type));
       vtn_push_nir_ssa(b, w[2], dest);
+      break;
+   }
+
+   case SpvOpGroupNonUniformPartitionEXT: {
+      vtn_fail_if(dest_type->type != glsl_vector_type(GLSL_TYPE_UINT, 4),
+                  "OpGroupNonUniformPartitionEXT must return a uvec4");
+      nir_def *key = vtn_get_nir_ssa(b, w[3]);
+      nir_variable *res =
+         nir_local_variable_create(b->nb.impl, dest_type->type,
+                                   "partition_mask");
+
+      nir_push_loop(&b->nb);
+      nir_push_if(&b->nb, vtn_partition_key_matches(b, key));
+      {
+         nir_store_var(&b->nb, res, nir_ballot(&b->nb, 4, 32,
+                                               nir_imm_true(&b->nb)), 0xf);
+         nir_jump(&b->nb, nir_jump_break);
+      }
+      nir_pop_if(&b->nb, NULL);
+      nir_pop_loop(&b->nb, NULL);
+
+      vtn_push_nir_ssa(b, w[2], nir_load_var(&b->nb, res));
       break;
    }
 
@@ -480,6 +539,23 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
          assert(count == 7);
          cluster_size = vtn_constant_uint(b, w[6]);
          break;
+      case SpvGroupOperationPartitionedReduceEXT:
+      case SpvGroupOperationPartitionedInclusiveScanEXT:
+      case SpvGroupOperationPartitionedExclusiveScanEXT:
+         vtn_fail_if(count != 7, "Partitioned operation needs a ballot");
+         op = w[4] == SpvGroupOperationPartitionedReduceEXT ?
+                 nir_intrinsic_reduce :
+              w[4] == SpvGroupOperationPartitionedInclusiveScanEXT ?
+                 nir_intrinsic_inclusive_scan :
+                 nir_intrinsic_exclusive_scan;
+         /* Masks hold their own lane and are disjoint: the lowest bit
+          * names the partition.
+          */
+         vtn_push_ssa_value(b, w[2],
+            vtn_build_partitioned_instr(b, op, vtn_ssa_value(b, w[5]),
+               nir_ballot_find_lsb(&b->nb, vtn_get_nir_ssa(b, w[6])),
+               reduction_op));
+         return;
       default:
          UNREACHABLE("Invalid group operation");
       }
