@@ -1166,28 +1166,30 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                                              ctx->allocable_temps,
                                           PCO_REG_CLASS_VTXIN);
                   } else {
-                     dest = pco_ref_hwreg(temp_dest_base + offset,
+                     dest = pco_ref_hwreg(temp_dest_base + offset +
+                                             ctx->temp_alloc_offset,
                                           PCO_REG_CLASS_TEMP);
                   }
 
                   dest = pco_ref_offset(dest, u);
-                  dest = pco_ref_offset(dest, ctx->temp_alloc_offset);
 
                   pco_ref src;
                   if (pco_ref_is_ssa(*psrc) || pco_ref_is_vreg(*psrc)) {
+                     /* Only allocated temps move past the spill registers. */
                      if (temp_src_base >= ctx->allocable_temps) {
                         src =
                            pco_ref_hwreg(temp_src_base - ctx->allocable_temps,
                                          PCO_REG_CLASS_VTXIN);
                      } else {
-                        src = pco_ref_hwreg(temp_src_base, PCO_REG_CLASS_TEMP);
+                        src = pco_ref_hwreg(temp_src_base +
+                                               ctx->temp_alloc_offset,
+                                            PCO_REG_CLASS_TEMP);
                      }
                   } else {
                      src = pco_ref_chans(*psrc, 1);
                   }
 
                   src = pco_ref_offset(src, u);
-                  src = pco_ref_offset(src, ctx->temp_alloc_offset);
 
                   pco_ref_xfer_mods(&src, psrc, false);
 
@@ -1305,7 +1307,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             pdest->val = val - ctx->allocable_temps;
             vtxins = MAX2(vtxins, dest_temps - ctx->allocable_temps);
          } else {
-            temps = MAX2(temps, dest_temps);
+            temps = MAX2(temps, dest_temps + ctx->temp_alloc_offset);
          }
       }
 
