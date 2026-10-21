@@ -392,18 +392,21 @@ pvr_nir_passthrough_gs_key(void *mem_ctx,
    return key;
 }
 
-/* The vector a slot of a varying's type holds. */
-const struct glsl_type *pvr_glsl_slot_type(const struct glsl_type *type,
-                                           unsigned slot)
+/* The vector holding a slot of a varying's type; rem is the slot within it,
+ * non-zero only for the second slot of a 3- or 4-wide 64-bit vector.
+ */
+const struct glsl_type *pvr_glsl_slot_leaf(const struct glsl_type *type,
+                                           unsigned slot,
+                                           unsigned *rem)
 {
-   if (glsl_type_is_array(type)) {
-      const struct glsl_type *elem = glsl_get_array_element(type);
-      return pvr_glsl_slot_type(elem,
-                                slot % glsl_count_attribute_slots(elem, false));
+   if (glsl_type_is_array(type) || glsl_type_is_matrix(type)) {
+      const struct glsl_type *elem = glsl_type_is_array(type)
+                                        ? glsl_get_array_element(type)
+                                        : glsl_get_column_type(type);
+      return pvr_glsl_slot_leaf(elem,
+                                slot % glsl_count_attribute_slots(elem, false),
+                                rem);
    }
-
-   if (glsl_type_is_matrix(type))
-      return glsl_get_column_type(type);
 
    if (glsl_type_is_struct_or_ifc(type)) {
       for (unsigned i = 0; i < glsl_get_length(type); i++) {
@@ -411,13 +414,25 @@ const struct glsl_type *pvr_glsl_slot_type(const struct glsl_type *type,
          const unsigned n = glsl_count_attribute_slots(field, false);
 
          if (slot < n)
-            return pvr_glsl_slot_type(field, slot);
+            return pvr_glsl_slot_leaf(field, slot, rem);
 
          slot -= n;
       }
    }
 
+   *rem = slot;
    return type;
+}
+
+/* 32-bit words a slot of a varying's type holds. */
+unsigned pvr_glsl_slot_words(const struct glsl_type *type, unsigned slot)
+{
+   unsigned rem;
+   const struct glsl_type *leaf = pvr_glsl_slot_leaf(type, slot, &rem);
+   const unsigned words = glsl_get_vector_elements(leaf) *
+                          (glsl_type_is_64bit(leaf) ? 2 : 1);
+
+   return MIN2(words - 4 * rem, 4);
 }
 
 /* The variable holding an output slot and component, cloned from the
@@ -432,16 +447,15 @@ static nir_variable *find_output_var(nir_shader *nir,
 
    for (unsigned i = 0; i < ARRAY_SIZE(shaders); i++) {
       nir_foreach_shader_out_variable (var, shaders[i]) {
-         const struct glsl_type *leaf = glsl_without_array_or_matrix(var->type);
          const unsigned slots = glsl_count_attribute_slots(var->type, false);
-         const unsigned comps = glsl_type_is_struct_or_ifc(leaf)
-                                   ? 4
-                                   : glsl_get_components(leaf);
 
          if (var->data.compact || location < var->data.location ||
              location >= var->data.location + slots ||
              component < var->data.location_frac ||
-             component >= var->data.location_frac + comps) {
+             component >= var->data.location_frac +
+                             pvr_glsl_slot_words(var->type,
+                                                 location -
+                                                    var->data.location)) {
             continue;
          }
 
@@ -453,9 +467,11 @@ static nir_variable *find_output_var(nir_shader *nir,
 
          /* The rasterization shader keeps its variables: no structs. */
          if (glsl_type_is_struct_or_ifc(glsl_without_array(var->type))) {
-            clone->type = pvr_glsl_slot_type(var->type,
-                                             location - var->data.location);
-            clone->data.location = location;
+            unsigned rem;
+            clone->type = pvr_glsl_slot_leaf(var->type,
+                                             location - var->data.location,
+                                             &rem);
+            clone->data.location = location - rem;
             clone->num_members = 0;
             clone->members = NULL;
          }
@@ -481,25 +497,26 @@ static nir_variable *find_output_var(nir_shader *nir,
 }
 
 /* Walks arrays, matrix columns and struct members down to the vector that
- * holds a slot.
+ * holds a slot; rem is the slot within that vector.
  */
 static nir_deref_instr *deref_slot(nir_builder *b,
                                    nir_deref_instr *deref,
-                                   unsigned slot)
+                                   unsigned slot,
+                                   unsigned *rem)
 {
    const struct glsl_type *type = deref->type;
 
-   if (glsl_type_is_array(type)) {
-      const unsigned elem =
-         glsl_count_attribute_slots(glsl_get_array_element(type), false);
+   if (glsl_type_is_array(type) || glsl_type_is_matrix(type)) {
+      const struct glsl_type *elem = glsl_type_is_array(type)
+                                        ? glsl_get_array_element(type)
+                                        : glsl_get_column_type(type);
+      const unsigned n = glsl_count_attribute_slots(elem, false);
 
       return deref_slot(b,
-                        nir_build_deref_array_imm(b, deref, slot / elem),
-                        slot % elem);
+                        nir_build_deref_array_imm(b, deref, slot / n),
+                        slot % n,
+                        rem);
    }
-
-   if (glsl_type_is_matrix(type))
-      return nir_build_deref_array_imm(b, deref, slot);
 
    if (glsl_type_is_struct_or_ifc(type)) {
       for (unsigned i = 0; i < glsl_get_length(type); i++) {
@@ -507,12 +524,13 @@ static nir_deref_instr *deref_slot(nir_builder *b,
             glsl_count_attribute_slots(glsl_get_struct_field(type, i), false);
 
          if (slot < field)
-            return deref_slot(b, nir_build_deref_struct(b, deref, i), slot);
+            return deref_slot(b, nir_build_deref_struct(b, deref, i), slot, rem);
 
          slot -= field;
       }
    }
 
+   *rem = slot;
    return deref;
 }
 
@@ -528,30 +546,47 @@ static bool output_to_var(nir_builder *b,
    const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
    const unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);
    const unsigned first = nir_intrinsic_component(intr);
+   const unsigned mask = nir_intrinsic_write_mask(intr);
    nir_def *value = intr->src[0].ssa;
 
    b->cursor = nir_before_instr(&intr->instr);
 
-   u_foreach_bit (c, nir_intrinsic_write_mask(intr)) {
+   u_foreach_bit (c, mask) {
       nir_variable *var =
          find_output_var(b->shader, templates, loc, first + c);
+      unsigned rem;
       nir_deref_instr *deref = deref_slot(b,
                                           nir_build_deref_var(b, var),
-                                          loc - var->data.location);
+                                          loc - var->data.location,
+                                          &rem);
       const unsigned comps = glsl_get_components(deref->type);
       const unsigned bits = glsl_get_bit_size(deref->type);
-      const unsigned chan = first + c - var->data.location_frac;
+      unsigned chan = first + c - var->data.location_frac;
       nir_def *chans[NIR_MAX_VEC_COMPONENTS];
 
       for (unsigned i = 0; i < comps; i++)
          chans[i] = nir_undef(b, 1, bits);
 
-      /* A 16-bit output may be stored wide or narrow by now. */
-      chans[chan] = nir_channel(b, value, c);
-      if (chans[chan]->bit_size != bits) {
-         chans[chan] = glsl_type_is_float_16_32_64(deref->type)
-                          ? nir_f2fN(b, chans[chan], bits)
-                          : nir_u2uN(b, chans[chan], bits);
+      if (bits == 64) {
+         /* Words come in pairs; the odd one went with its even one. */
+         const unsigned word = 4 * rem + chan;
+         if (word & 1)
+            continue;
+
+         nir_def *hi = (mask & BITFIELD_BIT(c + 1))
+                          ? nir_channel(b, value, c + 1)
+                          : nir_imm_int(b, 0);
+         chan = word / 2;
+         chans[chan] =
+            nir_pack_64_2x32_split(b, nir_channel(b, value, c), hi);
+      } else {
+         /* A 16-bit output may be stored wide or narrow by now. */
+         chans[chan] = nir_channel(b, value, c);
+         if (chans[chan]->bit_size != bits) {
+            chans[chan] = glsl_type_is_float_16_32_64(deref->type)
+                             ? nir_f2fN(b, chans[chan], bits)
+                             : nir_u2uN(b, chans[chan], bits);
+         }
       }
 
       nir_store_deref(b, deref, nir_vec(b, chans, comps), BITFIELD_BIT(chan));
