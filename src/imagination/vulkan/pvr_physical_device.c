@@ -630,7 +630,7 @@ static void pvr_physical_device_get_supported_features(
       .extendedDynamicState3DepthClipEnable = true,
       .extendedDynamicState3SampleLocationsEnable = false,
       .extendedDynamicState3ColorBlendAdvanced = false,
-      .extendedDynamicState3ProvokingVertexMode = false,
+      .extendedDynamicState3ProvokingVertexMode = true,
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3LineStippleEnable = false,
       .extendedDynamicState3DepthClipNegativeOneToOne = false,

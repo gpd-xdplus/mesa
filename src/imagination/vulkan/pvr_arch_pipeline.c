@@ -3165,6 +3165,7 @@ static void pvr_tess_lower_vs(struct pvr_graphics_pipeline *gfx_pipeline,
             nir,
             pvr_nir_lower_tess_sysvals,
             gfx_pipeline->tess.vs_outputs,
+            false,
             false);
 
    /* The union held vertex data until now. */
@@ -3313,6 +3314,7 @@ static void pvr_tess_lower_tcs(struct pvr_graphics_pipeline *gfx_pipeline,
             nir,
             pvr_nir_lower_tess_sysvals,
             gfx_pipeline->tess.vs_outputs,
+            false,
             false);
 }
 
@@ -3395,6 +3397,7 @@ static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
             nir,
             pvr_nir_lower_tess_sysvals,
             gfx_pipeline->tess.vs_outputs,
+            false,
             false);
 }
 
@@ -4460,6 +4463,8 @@ lowered:
    const bool provoking_last =
       state->rs &&
       state->rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+   const bool provoking_dynamic =
+      BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX);
 
    NIR_PASS(_,
             gs_copy,
@@ -4478,7 +4483,8 @@ lowered:
             gs_copy,
             pvr_nir_lower_tess_sysvals,
             gfx_pipeline->tess.vs_outputs,
-            provoking_last);
+            provoking_last,
+            provoking_dynamic);
    if (state->vp && state->vp->depth_clip_negative_one_to_one)
       NIR_PASS(_, gs_copy, pvr_nir_lower_clip_halfz_io);
    NIR_PASS(_, gs_copy, pvr_nir_outputs_to_vars, templates);
@@ -4491,7 +4497,8 @@ lowered:
             pre_gs,
             pvr_nir_lower_tess_sysvals,
             gfx_pipeline->tess.vs_outputs,
-            provoking_last);
+            provoking_last,
+            provoking_dynamic);
 
    /* Free slots of a graphics pipeline, compiled like the others. */
    nir_shaders[MESA_SHADER_GEOMETRY] = gs_copy;
@@ -4521,7 +4528,8 @@ lowered:
                nir,
                pvr_nir_lower_tess_sysvals,
                gfx_pipeline->tess.vs_outputs,
-               provoking_last);
+               provoking_last,
+               provoking_dynamic);
       nir_shaders[compute[i].slot] = nir;
    }
 

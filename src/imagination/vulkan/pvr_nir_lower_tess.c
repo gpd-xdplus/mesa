@@ -230,6 +230,7 @@ static nir_def *load_through(nir_builder *b, nir_def *addr)
 struct tess_sysval_state {
    uint64_t vs_outputs;
    bool provoking_last;
+   bool provoking_dynamic;
 };
 
 static bool lower_tess_sysval(nir_builder *b,
@@ -270,7 +271,11 @@ static bool lower_tess_sysval(nir_builder *b,
       break;
 
    case nir_intrinsic_load_provoking_last:
-      repl = nir_imm_intN_t(b, state->provoking_last, intr->def.bit_size);
+      if (state->provoking_dynamic) {
+         repl = nir_u2uN(b, TESS_PUSH(b, provoking_last), intr->def.bit_size);
+      } else {
+         repl = nir_imm_intN_t(b, state->provoking_last, intr->def.bit_size);
+      }
       break;
 
    case nir_intrinsic_load_rasterization_stream:
@@ -326,11 +331,13 @@ static bool lower_tess_sysval(nir_builder *b,
 
 bool pvr_nir_lower_tess_sysvals(nir_shader *nir,
                                 uint64_t vs_outputs,
-                                bool provoking_last)
+                                bool provoking_last,
+                                bool provoking_dynamic)
 {
    struct tess_sysval_state state = {
       .vs_outputs = vs_outputs,
       .provoking_last = provoking_last,
+      .provoking_dynamic = provoking_dynamic,
    };
 
    return nir_shader_intrinsics_pass(nir,

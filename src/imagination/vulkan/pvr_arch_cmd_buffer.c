@@ -12023,6 +12023,8 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       .stats = gs_stats.addr,
       .index_size_B = index_size_B,
       .draw_id = draw->draw_id,
+      .provoking_last = dyn->rs.provoking_vertex ==
+                        VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
    };
    struct pvr_push_constants *push_consts =
       &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
@@ -12520,6 +12522,8 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       .stats = gs_stats.addr,
       .index_size_B = vs_in.index_size_B,
       .draw_id = draw->draw_id,
+      .provoking_last = dyn->rs.provoking_vertex ==
+                        VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
    };
    struct pvr_push_constants *push_consts =
       &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
