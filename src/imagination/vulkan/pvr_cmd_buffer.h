@@ -225,6 +225,11 @@ struct pvr_sub_cmd_gfx {
     */
    struct util_dynarray stats_availability;
 
+   /* struct pvr_stats_fold of executed secondaries, run once the fragment
+    * job is done and ahead of the availability writes.
+    */
+   struct util_dynarray stats_folds;
+
    /* Control stream builder object */
    struct pvr_csb control_stream;
 
@@ -486,7 +491,29 @@ struct pvr_deferred_cs_command {
          uint32_t offset;
          uint32_t *index_list3;
       } rta_layers;
+
+      /* PPP state whose ISP control word tests visibility for an inherited
+       * occlusion query. A deferred stream's is re-uploaded per execution.
+       */
+      struct {
+         struct pvr_suballoc_bo *ppp_bo;
+         uint32_t words;
+         bool vistest;
+
+         struct pvr_sub_cmd_gfx *sub_cmd;
+         uint32_t offset;
+      } visreg;
    };
+};
+
+/* Moves a secondary's inherited statistics into the executing command
+ * buffer's query, or drops them when none is active.
+ */
+struct pvr_stats_fold {
+   uint64_t counts;
+   uint64_t results;
+   VkQueryPipelineStatisticFlags count_stats;
+   VkQueryPipelineStatisticFlags result_stats;
 };
 
 struct pvr_cmd_buffer_draw_state {
@@ -651,6 +678,11 @@ struct pvr_cmd_buffer_state {
    bool vis_test_enabled;
    uint32_t vis_reg;
 
+   /* The visibility test is for an occlusion query of the executing command
+    * buffer, its register patched at execution.
+    */
+   bool vis_inherited;
+
    struct util_dynarray query_indices;
 
    /* Counters of the active kernel-counted queries per vertex stream, or
@@ -670,6 +702,15 @@ struct pvr_cmd_buffer_state {
       /* Holds the fragment shader invocation counter's address, or zero. */
       pvr_dev_addr_t fs_stats_src;
    } counted_queries;
+
+   /* A secondary's inherited statistics: counted into its own counters,
+    * folded into the executing command buffer's query at execution.
+    */
+   struct {
+      pvr_dev_addr_t counts;
+      VkQueryPipelineStatisticFlags stats;
+      uint32_t host[PVR_STAT_COUNT];
+   } inherited_stats;
 
    uint32_t max_shared_regs;
 
@@ -741,6 +782,9 @@ struct pvr_cmd_buffer {
 
    /* Buffer usage flags */
    VkCommandBufferUsageFlags usage_flags;
+
+   /* A secondary recorded with occlusionQueryEnable. */
+   bool inherited_occlusion;
 
    /* Array of struct pvr_depth_bias_state. */
    struct util_dynarray depth_bias_array;
@@ -820,6 +864,22 @@ pvr_cmd_counts_fs_invocations(const struct pvr_cmd_buffer_state *state)
 {
    return state->counted_queries.stats_flags &
           VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+}
+
+/* Points the statistics at a secondary's own inherited counters. */
+static inline void
+pvr_cmd_count_inherited_stats(struct pvr_cmd_buffer_state *state)
+{
+   state->counted_queries.stats = state->inherited_stats.counts;
+   state->counted_queries.stats_flags = state->inherited_stats.stats;
+   memcpy(state->counted_queries.stats_host,
+          state->inherited_stats.host,
+          sizeof(state->counted_queries.stats_host));
+
+   if (pvr_cmd_counts_fs_invocations(state)) {
+      state->counted_queries.fs_stats_src = PVR_DEV_ADDR_INVALID;
+      state->dirty.fs_stats = true;
+   }
 }
 
 /* Adds a count known when recording to an active statistic. */
