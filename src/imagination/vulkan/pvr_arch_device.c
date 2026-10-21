@@ -48,6 +48,7 @@
 #include "pvr_queue.h"
 #include "pvr_robustness.h"
 #include "pvr_rt_dataset.h"
+#include "pvr_sparse.h"
 #include "pvr_tex_state.h"
 #include "pvr_utrace.h"
 #include "util/os_misc.h"
@@ -813,6 +814,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    /* Before the first BO is allocated or freed. */
    simple_mtx_init(&device->bo_cache_mtx, mtx_plain);
+   pvr_sparse_device_init(device);
    list_inithead(&device->bo_cache);
    device->bo_cache_size = 0;
    {
@@ -1046,6 +1048,7 @@ err_dec_device_count:
 
    pvr_bo_cache_finish(device);
    pvr_bo_store_destroy(device);
+   pvr_sparse_device_finish(device);
 
 err_vk_device_finish:
    vk_device_finish(&device->vk);
@@ -1096,6 +1099,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_robustness_buffer_finish(device);
    pvr_spm_finish_scratch_buffer_store(device);
    pvr_arch_queues_destroy(device);
+   pvr_sparse_device_finish(device);
    simple_mtx_destroy(&device->rt_submit_mtx);
    for (uint32_t i = 0; i < device->tess_heap_pool_count; i++)
       pvr_bo_free(device, device->tess_heap_pool[i]);

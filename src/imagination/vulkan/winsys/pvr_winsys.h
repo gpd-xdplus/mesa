@@ -422,6 +422,20 @@ struct pvr_winsys_ops {
                        pvr_dev_addr_t *dev_addr_out);
    void (*vma_unmap)(struct pvr_winsys_vma *vma);
 
+   /* Sparse binds inside a reserved vma, leaving vma->bo unset. vma_bind
+    * replaces what the range held; vma_unbind needs one earlier bind exactly.
+    */
+   VkResult (*vma_bind)(struct pvr_winsys_vma *vma,
+                        uint64_t vma_offset,
+                        struct pvr_winsys_bo *bo,
+                        uint64_t bo_offset,
+                        uint64_t size);
+   VkResult (*vma_unbind)(struct pvr_winsys_vma *vma,
+                          uint64_t vma_offset,
+                          uint64_t size);
+   /* Takes a reference, dropped by buffer_destroy. */
+   void (*buffer_acquire)(struct pvr_winsys_bo *bo);
+
    VkResult (*free_list_create)(
       struct pvr_winsys *ws,
       struct pvr_winsys_vma *free_list_vma,

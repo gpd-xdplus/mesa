@@ -40,6 +40,7 @@
 #include "pvr_debug.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_sparse.h"
 #include "vk_android.h"
 
 #include "util/bitpack_helpers.h"
@@ -774,6 +775,28 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
    if (info->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) {
       result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
       goto err_unsupported_format;
+   }
+
+   /* Sparse images take opaque binds of one contiguous range only. */
+   if (info->flags & (VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) {
+      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      goto err_unsupported_format;
+   }
+
+   if (info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
+      const VkPhysicalDeviceExternalImageFormatInfo *external_info =
+         vk_find_struct_const(info->pNext,
+                              PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+
+      if (!pvr_sparse_supported(pdevice) || sw_ycbcr ||
+          vk_format_get_plane_count(info->format) > 1 ||
+          tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+          (usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
+          (external_info && external_info->handleType)) {
+         result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+         goto err_unsupported_format;
+      }
    }
 
    if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
