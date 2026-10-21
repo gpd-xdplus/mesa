@@ -954,15 +954,6 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       goto err_unsupported_format;
    }
 
-   /* The implicit attachment is a multisampled image of the same format. */
-   if ((info->flags &
-        VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) &&
-       (info->type != VK_IMAGE_TYPE_2D ||
-        pImageFormatProperties->sampleCounts == VK_SAMPLE_COUNT_1_BIT)) {
-      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
-      goto err_unsupported_format;
-   }
-
    /* The spec says maxMipLevels may be 1 when tiling is VK_IMAGE_TILING_LINEAR
     * or VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, so for simplicity don't
     * support miplevels for these tilings.
