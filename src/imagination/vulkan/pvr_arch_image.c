@@ -9,7 +9,9 @@
 
 #include <assert.h>
 #include <stdint.h>
+#include <strings.h>
 
+#include "util/u_math.h"
 #include "vk_log.h"
 #include "vk_ycbcr_conversion.h"
 
@@ -123,6 +125,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
                                 sizeof(*iview));
    if (!iview)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   simple_mtx_init(&iview->mrtss_mtx, mtx_plain);
 
    image = pvr_image_view_get_image(iview);
    const struct pvr_image_plane *plane;
@@ -339,6 +343,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    return VK_SUCCESS;
 
 err_vk_image_view_destroy:
+   simple_mtx_destroy(&iview->mrtss_mtx);
    vk_image_view_destroy(&device->vk, pAllocator, &iview->vk);
 
    return result;
@@ -354,7 +359,129 @@ void PVR_PER_ARCH(DestroyImageView)(VkDevice _device,
    if (!iview)
       return;
 
+   for (uint32_t i = 0; i < ARRAY_SIZE(iview->mrtss); i++) {
+      if (!iview->mrtss[i].view)
+         continue;
+
+      VkImageView view = pvr_image_view_to_handle(iview->mrtss[i].view);
+
+      PVR_PER_ARCH(DestroyImageView)(_device, view, NULL);
+      device->vk.dispatch_table.DestroyImage(_device,
+                                             iview->mrtss[i].image,
+                                             NULL);
+      device->vk.dispatch_table.FreeMemory(_device,
+                                           iview->mrtss[i].memory,
+                                           NULL);
+   }
+
+   simple_mtx_destroy(&iview->mrtss_mtx);
    vk_image_view_destroy(&device->vk, pAllocator, &iview->vk);
+}
+
+static VkResult pvr_image_view_create_mrtss(struct pvr_device *device,
+                                            struct pvr_image_view *iview,
+                                            uint32_t samples,
+                                            uint32_t idx)
+{
+   const struct vk_device_dispatch_table *disp = &device->vk.dispatch_table;
+   const struct pvr_image *image = pvr_image_view_get_image(iview);
+   const VkImageUsageFlags usage = image->vk.usage | image->vk.stencil_usage;
+   VkDevice _device = pvr_device_to_handle(device);
+   VkMemoryRequirements reqs;
+   VkImageView view;
+   VkImage ms_image;
+   VkDeviceMemory memory;
+   VkResult result;
+
+   const VkImageCreateInfo image_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = iview->vk.format,
+      .extent = { iview->vk.extent.width, iview->vk.extent.height, 1 },
+      .mipLevels = 1,
+      .arrayLayers = iview->vk.layer_count,
+      .samples = samples,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) |
+               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+
+   result = disp->CreateImage(_device, &image_info, NULL, &ms_image);
+   if (result != VK_SUCCESS)
+      return result;
+
+   disp->GetImageMemoryRequirements(_device, ms_image, &reqs);
+
+   const VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex = ffs(reqs.memoryTypeBits) - 1,
+   };
+
+   result = disp->AllocateMemory(_device, &alloc_info, NULL, &memory);
+   if (result != VK_SUCCESS)
+      goto err_destroy_image;
+
+   result = disp->BindImageMemory(_device, ms_image, memory, 0);
+   if (result != VK_SUCCESS)
+      goto err_free_memory;
+
+   const VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = ms_image,
+      .viewType = iview->vk.view_type,
+      .format = iview->vk.format,
+      .subresourceRange = {
+         .aspectMask = iview->vk.aspects,
+         .baseMipLevel = 0,
+         .levelCount = 1,
+         .baseArrayLayer = 0,
+         .layerCount = iview->vk.layer_count,
+      },
+   };
+
+   result = PVR_PER_ARCH(CreateImageView)(_device, &view_info, NULL, &view);
+   if (result != VK_SUCCESS)
+      goto err_free_memory;
+
+   iview->mrtss[idx].image = ms_image;
+   iview->mrtss[idx].memory = memory;
+   iview->mrtss[idx].view = pvr_image_view_from_handle(view);
+
+   return VK_SUCCESS;
+
+err_free_memory:
+   disp->FreeMemory(_device, memory, NULL);
+
+err_destroy_image:
+   disp->DestroyImage(_device, ms_image, NULL);
+
+   return result;
+}
+
+/* The multisampled attachment a single-sampled view renders through. */
+VkResult PVR_PER_ARCH(image_view_get_mrtss)(struct pvr_device *device,
+                                            struct pvr_image_view *iview,
+                                            uint32_t samples,
+                                            struct pvr_image_view **view_out)
+{
+   const uint32_t idx = util_logbase2(samples) - 1;
+   VkResult result = VK_SUCCESS;
+
+   assert(samples >= 2 && idx < ARRAY_SIZE(iview->mrtss));
+
+   simple_mtx_lock(&iview->mrtss_mtx);
+   if (!iview->mrtss[idx].view)
+      result = pvr_image_view_create_mrtss(device, iview, samples, idx);
+   *view_out = iview->mrtss[idx].view;
+   simple_mtx_unlock(&iview->mrtss_mtx);
+
+   return result;
 }
 
 VkResult

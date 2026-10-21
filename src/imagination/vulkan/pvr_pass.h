@@ -48,6 +48,13 @@ struct pvr_render_pass_attachment {
 
    uint32_t resolve_target;
    uint32_t index;
+
+   /* An implicit multisampled attachment: the single-sampled one it renders
+    * through, its subpass and the aspects it loads from it.
+    */
+   uint32_t mrtss_src;
+   uint32_t mrtss_subpass;
+   VkImageAspectFlags mrtss_unresolve;
 };
 
 struct pvr_render_attachment {
@@ -65,6 +72,9 @@ struct pvr_render_subpass {
 
    /* No colour or depth/stencil attachment: draws set the sample count. */
    bool no_attachments;
+
+   /* Multisampled rendering to single-sampled attachments: a render alone. */
+   bool mrtss;
 
    uint32_t color_count;
    uint32_t *color_attachments;
@@ -118,6 +128,9 @@ struct pvr_render_pass {
    uint32_t attachment_count;
 
    struct pvr_render_pass_attachment *attachments;
+
+   /* The application's attachments; implicit multisampled ones follow. */
+   uint32_t user_attachment_count;
 
    uint32_t subpass_count;
 

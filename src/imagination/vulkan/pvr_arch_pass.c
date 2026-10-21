@@ -765,6 +765,320 @@ err_return:
 }
 
 /* A VkMemoryBarrier2 in pNext replaces the dependency's stage masks. */
+/* A pass rendering single-sampled attachments multisampled, rewritten to
+ * render implicit multisampled attachments resolved into them.
+ */
+struct pvr_mrtss_pass {
+   VkRenderPassCreateInfo2 info;
+   void *mem;
+
+   uint32_t implicit_count;
+   uint32_t *src;
+   uint32_t *subpass;
+   VkImageAspectFlags *unresolve;
+};
+
+static const VkMultisampledRenderToSingleSampledInfoEXT *
+pvr_subpass_mrtss(const VkSubpassDescription2 *desc)
+{
+   const VkMultisampledRenderToSingleSampledInfoEXT *mrtss =
+      vk_find_struct_const(desc->pNext,
+                           MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_INFO_EXT);
+
+   return mrtss && mrtss->multisampledRenderToSingleSampledEnable ? mrtss
+                                                                  : NULL;
+}
+
+static inline bool
+pvr_ref_is_single_sampled(const VkRenderPassCreateInfo2 *info,
+                          const VkAttachmentReference2 *ref)
+{
+   return ref && ref->attachment != VK_ATTACHMENT_UNUSED &&
+          info->pAttachments[ref->attachment].samples == VK_SAMPLE_COUNT_1_BIT;
+}
+
+static void pvr_mrtss_first_use(const VkRenderPassCreateInfo2 *info,
+                                uint32_t *first_use)
+{
+   for (uint32_t i = 0; i < info->attachmentCount; i++)
+      first_use[i] = UINT32_MAX;
+
+#define PVR_MRTSS_USE(ref)                                                     \
+   do {                                                                        \
+      if ((ref) && (ref)->attachment != VK_ATTACHMENT_UNUSED)                  \
+         first_use[(ref)->attachment] = MIN2(first_use[(ref)->attachment], s); \
+   } while (0)
+
+   for (uint32_t s = 0; s < info->subpassCount; s++) {
+      const VkSubpassDescription2 *desc = &info->pSubpasses[s];
+      const VkSubpassDescriptionDepthStencilResolve *ds_resolve =
+         vk_find_struct_const(desc->pNext,
+                              SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE);
+
+      for (uint32_t j = 0; j < desc->colorAttachmentCount; j++) {
+         PVR_MRTSS_USE(&desc->pColorAttachments[j]);
+         if (desc->pResolveAttachments)
+            PVR_MRTSS_USE(&desc->pResolveAttachments[j]);
+      }
+
+      for (uint32_t j = 0; j < desc->inputAttachmentCount; j++)
+         PVR_MRTSS_USE(&desc->pInputAttachments[j]);
+
+      PVR_MRTSS_USE(desc->pDepthStencilAttachment);
+      if (ds_resolve)
+         PVR_MRTSS_USE(ds_resolve->pDepthStencilResolveAttachment);
+   }
+
+#undef PVR_MRTSS_USE
+}
+
+/* Replaces a single-sampled reference by a new implicit attachment and
+ * returns its index.
+ */
+static uint32_t pvr_mrtss_add_implicit(const VkRenderPassCreateInfo2 *in,
+                                       struct pvr_mrtss_pass *mp,
+                                       VkAttachmentDescription2 *attachments,
+                                       const uint32_t *first_use,
+                                       const VkAttachmentReference2 *ref,
+                                       uint32_t subpass,
+                                       VkSampleCountFlagBits samples)
+{
+   const uint32_t a = ref->attachment;
+   const uint32_t idx = mp->implicit_count++;
+   const VkAttachmentDescription2 *src = &in->pAttachments[a];
+   const bool first = first_use[a] == subpass;
+   const VkAttachmentLoadOp load_op = first ? src->loadOp
+                                            : VK_ATTACHMENT_LOAD_OP_LOAD;
+   const VkAttachmentLoadOp stencil_load_op =
+      first ? src->stencilLoadOp : VK_ATTACHMENT_LOAD_OP_LOAD;
+   VkImageAspectFlags unresolve = 0;
+
+   attachments[in->attachmentCount + idx] = (VkAttachmentDescription2){
+      .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+      .format = src->format,
+      .samples = samples,
+      .loadOp = load_op,
+      .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      .stencilLoadOp = stencil_load_op,
+      .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      .initialLayout = ref->layout,
+      .finalLayout = ref->layout,
+   };
+
+   /* Its first use initialises the implicit attachment instead. */
+   if (first) {
+      attachments[a].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      attachments[a].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   }
+
+   if (vk_format_is_color(src->format)) {
+      if (load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+         unresolve = VK_IMAGE_ASPECT_COLOR_BIT;
+   } else {
+      if (vk_format_has_depth(src->format) &&
+          load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+         unresolve |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (vk_format_has_stencil(src->format) &&
+          stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+         unresolve |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   }
+
+   mp->src[idx] = a;
+   mp->subpass[idx] = subpass;
+   mp->unresolve[idx] = unresolve;
+
+   return in->attachmentCount + idx;
+}
+
+static VkResult pvr_mrtss_pass_init(const VkRenderPassCreateInfo2 *in,
+                                    const VkAllocationCallbacks *alloc,
+                                    struct pvr_mrtss_pass *mp)
+{
+   VkSubpassDescriptionDepthStencilResolve *ds_resolves;
+   VkAttachmentDescription2 *attachments;
+   VkSubpassDescription2 *subpasses;
+   VkAttachmentReference2 *refs;
+   uint32_t implicit_count = 0;
+   uint32_t ref_count = 0;
+   uint32_t *first_use;
+
+   for (uint32_t s = 0; s < in->subpassCount; s++) {
+      const VkSubpassDescription2 *desc = &in->pSubpasses[s];
+
+      if (!pvr_subpass_mrtss(desc))
+         continue;
+
+      for (uint32_t j = 0; j < desc->colorAttachmentCount; j++)
+         implicit_count +=
+            pvr_ref_is_single_sampled(in, &desc->pColorAttachments[j]);
+      implicit_count +=
+         pvr_ref_is_single_sampled(in, desc->pDepthStencilAttachment);
+
+      ref_count +=
+         2 * desc->colorAttachmentCount + desc->inputAttachmentCount + 2;
+   }
+
+   memset(mp, 0, sizeof(*mp));
+   mp->info = *in;
+
+   if (!implicit_count)
+      return VK_SUCCESS;
+
+   VK_MULTIALLOC(ma);
+   vk_multialloc_add(&ma,
+                     &attachments,
+                     __typeof__(*attachments),
+                     in->attachmentCount + implicit_count);
+   vk_multialloc_add(&ma, &subpasses, __typeof__(*subpasses), in->subpassCount);
+   vk_multialloc_add(&ma,
+                     &ds_resolves,
+                     __typeof__(*ds_resolves),
+                     in->subpassCount);
+   vk_multialloc_add(&ma, &refs, __typeof__(*refs), ref_count);
+   vk_multialloc_add(&ma,
+                     &first_use,
+                     __typeof__(*first_use),
+                     in->attachmentCount);
+   vk_multialloc_add(&ma, &mp->src, __typeof__(*mp->src), implicit_count);
+   vk_multialloc_add(&ma,
+                     &mp->subpass,
+                     __typeof__(*mp->subpass),
+                     implicit_count);
+   vk_multialloc_add(&ma,
+                     &mp->unresolve,
+                     __typeof__(*mp->unresolve),
+                     implicit_count);
+
+   mp->mem =
+      vk_multialloc_zalloc(&ma, alloc, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!mp->mem)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   memcpy(attachments,
+          in->pAttachments,
+          in->attachmentCount * sizeof(*attachments));
+   pvr_mrtss_first_use(in, first_use);
+
+   for (uint32_t s = 0; s < in->subpassCount; s++) {
+      const VkSubpassDescription2 *desc = &in->pSubpasses[s];
+      const VkMultisampledRenderToSingleSampledInfoEXT *mrtss =
+         pvr_subpass_mrtss(desc);
+      VkSubpassDescription2 *out = &subpasses[s];
+      uint32_t remap_from[PVR_MAX_COLOR_ATTACHMENTS + 1];
+      uint32_t remap_to[PVR_MAX_COLOR_ATTACHMENTS + 1];
+      uint32_t remap_count = 0;
+
+      *out = *desc;
+      if (!mrtss)
+         continue;
+
+      if (desc->colorAttachmentCount) {
+         VkAttachmentReference2 *color = refs;
+         VkAttachmentReference2 *resolve = refs + desc->colorAttachmentCount;
+         bool has_resolve = !!desc->pResolveAttachments;
+
+         refs += 2 * desc->colorAttachmentCount;
+
+         for (uint32_t j = 0; j < desc->colorAttachmentCount; j++) {
+            const VkAttachmentReference2 *ref = &desc->pColorAttachments[j];
+
+            color[j] = *ref;
+            if (desc->pResolveAttachments) {
+               resolve[j] = desc->pResolveAttachments[j];
+            } else {
+               resolve[j] = (VkAttachmentReference2){
+                  .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+                  .attachment = VK_ATTACHMENT_UNUSED,
+               };
+            }
+
+            if (!pvr_ref_is_single_sampled(in, ref))
+               continue;
+
+            color[j].attachment =
+               pvr_mrtss_add_implicit(in,
+                                      mp,
+                                      attachments,
+                                      first_use,
+                                      ref,
+                                      s,
+                                      mrtss->rasterizationSamples);
+            resolve[j] = *ref;
+            has_resolve = true;
+
+            remap_from[remap_count] = ref->attachment;
+            remap_to[remap_count++] = color[j].attachment;
+         }
+
+         out->pColorAttachments = color;
+         out->pResolveAttachments = has_resolve ? resolve : NULL;
+      }
+
+      if (pvr_ref_is_single_sampled(in, desc->pDepthStencilAttachment)) {
+         const VkAttachmentReference2 *ref = desc->pDepthStencilAttachment;
+         const VkSubpassDescriptionDepthStencilResolve *app_resolve =
+            vk_find_struct_const(desc->pNext,
+                                 SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE);
+         VkAttachmentReference2 *ds = refs++;
+         VkAttachmentReference2 *ds_resolve = refs++;
+
+         *ds = *ref;
+         ds->attachment = pvr_mrtss_add_implicit(in,
+                                                 mp,
+                                                 attachments,
+                                                 first_use,
+                                                 ref,
+                                                 s,
+                                                 mrtss->rasterizationSamples);
+         *ds_resolve = *ref;
+
+         /* Without a resolve struct sample zero is as good as any. */
+         ds_resolves[s] = (VkSubpassDescriptionDepthStencilResolve){
+            .sType =
+               VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE,
+            .pNext = desc->pNext,
+            .depthResolveMode = app_resolve ? app_resolve->depthResolveMode
+                                            : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+            .stencilResolveMode = app_resolve ? app_resolve->stencilResolveMode
+                                              : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+            .pDepthStencilResolveAttachment = ds_resolve,
+         };
+
+         out->pDepthStencilAttachment = ds;
+         out->pNext = &ds_resolves[s];
+
+         remap_from[remap_count] = ref->attachment;
+         remap_to[remap_count++] = ds->attachment;
+      }
+
+      /* Reading an attachment it renders reads the implicit one. */
+      if (desc->inputAttachmentCount && remap_count) {
+         VkAttachmentReference2 *input = refs;
+
+         refs += desc->inputAttachmentCount;
+
+         for (uint32_t j = 0; j < desc->inputAttachmentCount; j++) {
+            input[j] = desc->pInputAttachments[j];
+
+            for (uint32_t k = 0; k < remap_count; k++) {
+               if (input[j].attachment == remap_from[k])
+                  input[j].attachment = remap_to[k];
+            }
+         }
+
+         out->pInputAttachments = input;
+      }
+   }
+
+   assert(mp->implicit_count == implicit_count);
+
+   mp->info.attachmentCount = in->attachmentCount + implicit_count;
+   mp->info.pAttachments = attachments;
+   mp->info.pSubpasses = subpasses;
+
+   return VK_SUCCESS;
+}
+
 static void pvr_subpass_dep_stage_masks(const VkSubpassDependency2 *dep,
                                         VkPipelineStageFlags2 *src_stage_mask,
                                         VkPipelineStageFlags2 *dst_stage_mask)
@@ -800,6 +1114,15 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
    VkResult result;
 
    alloc = pAllocator ? pAllocator : &device->vk.alloc;
+
+   const uint32_t user_attachment_count = pCreateInfo->attachmentCount;
+   struct pvr_mrtss_pass mrtss;
+
+   result = pvr_mrtss_pass_init(pCreateInfo, alloc, &mrtss);
+   if (result != VK_SUCCESS)
+      return vk_error(device, result);
+
+   pCreateInfo = &mrtss.info;
 
    VK_MULTIALLOC(ma);
    vk_multialloc_add(&ma, &pass, __typeof__(*pass), 1);
@@ -849,11 +1172,14 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
                      __typeof__(*sync_deps),
                      pCreateInfo->dependencyCount);
 
-   if (!vk_multialloc_zalloc(&ma, alloc, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT))
+   if (!vk_multialloc_zalloc(&ma, alloc, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
+      vk_free(alloc, mrtss.mem);
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    vk_object_base_init(&device->vk, &pass->base, VK_OBJECT_TYPE_RENDER_PASS);
    pass->attachment_count = pCreateInfo->attachmentCount;
+   pass->user_attachment_count = user_attachment_count;
    pass->attachments = attachments;
    pass->subpass_count = pCreateInfo->subpassCount;
    pass->subpasses = subpasses;
@@ -892,6 +1218,14 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
       if (attachment->sample_count > pass->max_sample_count)
          pass->max_sample_count = attachment->sample_count;
+
+      if (i >= user_attachment_count) {
+         const uint32_t j = i - user_attachment_count;
+
+         attachment->mrtss_src = mrtss.src[j];
+         attachment->mrtss_subpass = mrtss.subpass[j];
+         attachment->mrtss_unresolve = mrtss.unresolve[j];
+      }
    }
 
    /* Count how many dependencies each subpass has. */
@@ -925,6 +1259,7 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
       subpass->pipeline_bind_point = desc->pipelineBindPoint;
       subpass->view_mask = desc->viewMask;
+      subpass->mrtss = !!pvr_subpass_mrtss(desc);
 
       assert(!pass->multiview_enabled || subpass->view_mask);
 
@@ -974,7 +1309,8 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
                                          (pass->attachments[index].store_op ==
                                           VK_ATTACHMENT_STORE_OP_STORE);
 
-            if (stencil_has_store || depth_has_store) {
+            /* An implicit attachment always resolves at its subpass end. */
+            if (stencil_has_store || depth_has_store || subpass->mrtss) {
                subpass->stencil_resolve_mode = resolve_desc->stencilResolveMode;
                subpass->depth_resolve_mode = resolve_desc->depthResolveMode;
                subpass->depth_stencil_resolve_attachment = index;
@@ -1122,6 +1458,8 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
    *pRenderPass = pvr_render_pass_to_handle(pass);
 
+   vk_free(alloc, mrtss.mem);
+
    return VK_SUCCESS;
 
 err_destroy_renderpass_hwsetup:
@@ -1130,6 +1468,7 @@ err_destroy_renderpass_hwsetup:
 err_free_pass:
    vk_object_base_finish(&pass->base);
    vk_free2(&device->vk.alloc, pAllocator, pass);
+   vk_free(alloc, mrtss.mem);
 
    return result;
 }
