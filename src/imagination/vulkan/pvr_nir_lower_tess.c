@@ -392,6 +392,34 @@ pvr_nir_passthrough_gs_key(void *mem_ctx,
    return key;
 }
 
+/* The vector a slot of a varying's type holds. */
+const struct glsl_type *pvr_glsl_slot_type(const struct glsl_type *type,
+                                           unsigned slot)
+{
+   if (glsl_type_is_array(type)) {
+      const struct glsl_type *elem = glsl_get_array_element(type);
+      return pvr_glsl_slot_type(elem,
+                                slot % glsl_count_attribute_slots(elem, false));
+   }
+
+   if (glsl_type_is_matrix(type))
+      return glsl_get_column_type(type);
+
+   if (glsl_type_is_struct_or_ifc(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); i++) {
+         const struct glsl_type *field = glsl_get_struct_field(type, i);
+         const unsigned n = glsl_count_attribute_slots(field, false);
+
+         if (slot < n)
+            return pvr_glsl_slot_type(field, slot);
+
+         slot -= n;
+      }
+   }
+
+   return type;
+}
+
 /* The variable holding an output slot and component, cloned from the
  * vertex shader's when first used.
  */
@@ -422,6 +450,16 @@ static nir_variable *find_output_var(nir_shader *nir,
 
          /* Capture is memory stores here; unread outputs must be removable. */
          nir_variable *clone = nir_variable_clone(var, nir);
+
+         /* The rasterization shader keeps its variables: no structs. */
+         if (glsl_type_is_struct_or_ifc(glsl_without_array(var->type))) {
+            clone->type = pvr_glsl_slot_type(var->type,
+                                             location - var->data.location);
+            clone->data.location = location;
+            clone->num_members = 0;
+            clone->members = NULL;
+         }
+
          clone->data.always_active_io = false;
          clone->data.explicit_xfb_buffer = false;
          clone->data.explicit_xfb_stride = false;
