@@ -7636,6 +7636,84 @@ end_cmd_dispatch:
    PVR_TRACE_END_COMPUTE(cmd_buffer);
 }
 
+/* A conditional dispatch runs indirect, from a grid a kernel ahead of it
+ * zeroes when the predicate discards it. The grid comes from the CPU or src.
+ */
+static void pvr_cmd_cond_dispatch(struct pvr_cmd_buffer *cmd_buffer,
+                                  const uint32_t base_group[static 3],
+                                  const uint32_t *groups,
+                                  pvr_dev_addr_t src)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_suballoc_bo *bo;
+   VkResult result;
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
+   if (result != VK_SUCCESS)
+      return;
+
+   struct pvr_sub_cmd_compute *sub_cmd = &state->current_sub_cmd->compute;
+
+   if (groups) {
+      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                  groups,
+                                                  3 * sizeof(uint32_t),
+                                                  &bo);
+      if (result != VK_SUCCESS)
+         return;
+
+      const struct cs_cond_zero_args args = {
+         .dst = bo->dev_addr.addr,
+         .dwords = 3,
+         .pred = state->cond.pred.addr,
+         .inverted = state->cond.inverted,
+      };
+
+      result = pvr_arch_cmd_dispatch_precomp(cmd_buffer,
+                                             sub_cmd,
+                                             CS_COND_ZERO,
+                                             &args,
+                                             sizeof(args),
+                                             (uint32_t[]){ 1, 1, 1 },
+                                             PVR_DEV_ADDR_INVALID);
+   } else {
+      result =
+         pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                       cmd_buffer->device->heaps.general_heap,
+                                       3 * sizeof(uint32_t),
+                                       &bo);
+      if (result != VK_SUCCESS)
+         return;
+
+      const struct cs_cond_records_args args = {
+         .dst = bo->dev_addr.addr,
+         .src = src.addr,
+         .max_records = 1,
+         .dwords = 3,
+         .pred = state->cond.pred.addr,
+         .inverted = state->cond.inverted,
+      };
+
+      result = pvr_arch_cmd_dispatch_precomp(cmd_buffer,
+                                             sub_cmd,
+                                             CS_COND_RECORDS,
+                                             &args,
+                                             sizeof(args),
+                                             (uint32_t[]){ 1, 1, 1 },
+                                             PVR_DEV_ADDR_INVALID);
+   }
+   if (result != VK_SUCCESS)
+      return;
+
+   pvr_arch_cmd_precomp_barrier(cmd_buffer, sub_cmd);
+
+   pvr_cmd_dispatch(cmd_buffer,
+                    bo->dev_addr,
+                    base_group,
+                    (uint32_t[]){ 1, 1, 1 });
+}
+
 void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                    uint32_t baseGroupX,
                                    uint32_t baseGroupY,
@@ -7651,6 +7729,15 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    if (!groupCountX || !groupCountY || !groupCountZ)
       return;
 
+   if (cmd_buffer->state.cond.pred.addr) {
+      pvr_cmd_cond_dispatch(
+         cmd_buffer,
+         (uint32_t[]){ baseGroupX, baseGroupY, baseGroupZ },
+         (const uint32_t[]){ groupCountX, groupCountY, groupCountZ },
+         PVR_DEV_ADDR_INVALID);
+      return;
+   }
+
    pvr_cmd_dispatch(cmd_buffer,
                     PVR_DEV_ADDR_INVALID,
                     (uint32_t[]){ baseGroupX, baseGroupY, baseGroupZ },
@@ -7665,6 +7752,14 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_buffer, buffer, _buffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (cmd_buffer->state.cond.pred.addr) {
+      pvr_cmd_cond_dispatch(cmd_buffer,
+                            (uint32_t[]){ 0, 0, 0 },
+                            NULL,
+                            PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset));
+      return;
+   }
 
    pvr_cmd_dispatch(cmd_buffer,
                     PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset),
@@ -12259,6 +12354,111 @@ end_cmd_draw_indexed:
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
+/* A conditional draw runs as an indirect draw of records a pre-render kernel
+ * zeroes when the predicate discards it. Records come from the CPU, or from
+ * src with an optional count.
+ */
+static void pvr_cmd_cond_draw(struct pvr_cmd_buffer *cmd_buffer,
+                              const uint32_t *records,
+                              pvr_dev_addr_t src,
+                              uint32_t src_stride,
+                              pvr_dev_addr_t count,
+                              uint32_t draws,
+                              bool indexed)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const uint32_t dwords = indexed ? 5 : 4;
+   const uint64_t size = (uint64_t)draws * dwords * 4;
+   const pvr_dev_addr_t pred = state->cond.pred;
+   struct pvr_suballoc_bo *bo;
+   VkResult result;
+
+   if (!draws)
+      return;
+
+   if (records) {
+      result =
+         pvr_arch_cmd_buffer_upload_general(cmd_buffer, records, size, &bo);
+      if (result != VK_SUCCESS)
+         return;
+
+      const struct cs_cond_zero_args args = {
+         .dst = bo->dev_addr.addr,
+         .dwords = draws * dwords,
+         .pred = pred.addr,
+         .inverted = state->cond.inverted,
+      };
+
+      pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                      CS_COND_ZERO,
+                                      &args,
+                                      sizeof(args));
+   } else {
+      result =
+         pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                       cmd_buffer->device->heaps.general_heap,
+                                       size,
+                                       &bo);
+      if (result != VK_SUCCESS)
+         return;
+
+      const struct cs_cond_records_args args = {
+         .dst = bo->dev_addr.addr,
+         .src = src.addr,
+         .src_stride_B = src_stride,
+         .count = count.addr,
+         .max_records = draws,
+         .dwords = dwords,
+         .pred = pred.addr,
+         .inverted = state->cond.inverted,
+      };
+
+      pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                      CS_COND_RECORDS,
+                                      &args,
+                                      sizeof(args));
+   }
+
+   struct pvr_buffer copy = {
+      .vk.size = size,
+      .dev_addr = bo->dev_addr,
+   };
+   VkBuffer copy_handle = pvr_buffer_to_handle(&copy);
+   VkCommandBuffer cmd_handle = pvr_cmd_buffer_to_handle(cmd_buffer);
+
+   state->cond.pred = PVR_DEV_ADDR_INVALID;
+
+   if (indexed) {
+      PVR_PER_ARCH(CmdDrawIndexedIndirect)(cmd_handle,
+                                           copy_handle,
+                                           0,
+                                           draws,
+                                           dwords * 4);
+   } else {
+      PVR_PER_ARCH(CmdDrawIndirect)(cmd_handle,
+                                    copy_handle,
+                                    0,
+                                    draws,
+                                    dwords * 4);
+   }
+
+   state->cond.pred = pred;
+}
+
+static uint32_t *pvr_cmd_cond_multi_alloc(struct pvr_cmd_buffer *cmd_buffer,
+                                          uint32_t draws,
+                                          uint32_t dwords)
+{
+   uint32_t *recs = vk_alloc(&cmd_buffer->vk.pool->alloc,
+                             MAX2(draws, 1) * dwords * sizeof(uint32_t),
+                             4,
+                             VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!recs)
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   return recs;
+}
+
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
                            uint32_t vertexCount,
                            uint32_t instanceCount,
@@ -12270,6 +12470,22 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
       return;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (cmd_buffer->state.cond.pred.addr) {
+      if (vertexCount && instanceCount) {
+         pvr_cmd_cond_draw(cmd_buffer,
+                           (const uint32_t[]){ vertexCount,
+                                               instanceCount,
+                                               firstVertex,
+                                               firstInstance },
+                           PVR_DEV_ADDR_INVALID,
+                           0,
+                           PVR_DEV_ADDR_INVALID,
+                           1,
+                           false);
+      }
+      return;
+   }
 
    pvr_cmd_draw(cmd_buffer,
                 vertexCount,
@@ -12291,6 +12507,23 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
       return;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (cmd_buffer->state.cond.pred.addr) {
+      if (indexCount && instanceCount) {
+         pvr_cmd_cond_draw(cmd_buffer,
+                           (const uint32_t[]){ indexCount,
+                                               instanceCount,
+                                               firstIndex,
+                                               (uint32_t)vertexOffset,
+                                               firstInstance },
+                           PVR_DEV_ADDR_INVALID,
+                           0,
+                           PVR_DEV_ADDR_INVALID,
+                           1,
+                           true);
+      }
+      return;
+   }
 
    pvr_cmd_draw_indexed(cmd_buffer,
                         indexCount,
@@ -12314,6 +12547,31 @@ void PVR_PER_ARCH(CmdDrawMultiEXT)(VkCommandBuffer commandBuffer,
    unsigned i = 0;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (cmd_buffer->state.cond.pred.addr) {
+      uint32_t *recs = pvr_cmd_cond_multi_alloc(cmd_buffer, drawCount, 4);
+      if (!recs)
+         return;
+
+      vk_foreach_multi_draw (draw, i, pVertexInfo, drawCount, stride) {
+         memcpy(&recs[i * 4],
+                (const uint32_t[]){ draw->vertexCount,
+                                    instanceCount,
+                                    draw->firstVertex,
+                                    firstInstance },
+                4 * sizeof(uint32_t));
+      }
+
+      pvr_cmd_cond_draw(cmd_buffer,
+                        recs,
+                        PVR_DEV_ADDR_INVALID,
+                        0,
+                        PVR_DEV_ADDR_INVALID,
+                        drawCount,
+                        false);
+      vk_free(&cmd_buffer->vk.pool->alloc, recs);
+      return;
+   }
 
    vk_foreach_multi_draw (draw, i, pVertexInfo, drawCount, stride) {
       pvr_cmd_draw(cmd_buffer,
@@ -12340,6 +12598,35 @@ void PVR_PER_ARCH(CmdDrawMultiIndexedEXT)(
    unsigned i = 0;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (cmd_buffer->state.cond.pred.addr) {
+      uint32_t *recs = pvr_cmd_cond_multi_alloc(cmd_buffer, drawCount, 5);
+      if (!recs)
+         return;
+
+      vk_foreach_multi_draw_indexed (draw, i, pIndexInfo, drawCount, stride) {
+         const int32_t vertex_offset =
+            pVertexOffset ? *pVertexOffset : draw->vertexOffset;
+
+         memcpy(&recs[i * 5],
+                (const uint32_t[]){ draw->indexCount,
+                                    instanceCount,
+                                    draw->firstIndex,
+                                    (uint32_t)vertex_offset,
+                                    firstInstance },
+                5 * sizeof(uint32_t));
+      }
+
+      pvr_cmd_cond_draw(cmd_buffer,
+                        recs,
+                        PVR_DEV_ADDR_INVALID,
+                        0,
+                        PVR_DEV_ADDR_INVALID,
+                        drawCount,
+                        true);
+      vk_free(&cmd_buffer->vk.pool->alloc, recs);
+      return;
+   }
 
    vk_foreach_multi_draw_indexed (draw, i, pIndexInfo, drawCount, stride) {
       pvr_cmd_draw_indexed(cmd_buffer,
@@ -12373,6 +12660,17 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (state->cond.pred.addr) {
+      pvr_cmd_cond_draw(cmd_buffer,
+                        NULL,
+                        PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset),
+                        stride,
+                        PVR_DEV_ADDR_INVALID,
+                        drawCount,
+                        true);
+      return;
+   }
 
    if (pvr_cmd_uses_tess(cmd_buffer)) {
       pvr_cmd_draw_tess_indirect(cmd_buffer,
@@ -12437,6 +12735,17 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (state->cond.pred.addr) {
+      pvr_cmd_cond_draw(cmd_buffer,
+                        NULL,
+                        PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset),
+                        stride,
+                        PVR_DEV_ADDR_INVALID,
+                        drawCount,
+                        false);
+      return;
+   }
 
    if (pvr_cmd_uses_tess(cmd_buffer)) {
       pvr_cmd_draw_tess_indirect(cmd_buffer,
@@ -12727,6 +13036,18 @@ static void pvr_cmd_draw_indirect_count(struct pvr_cmd_buffer *cmd_buffer,
    if (!max_draws)
       return;
 
+   if (cmd_buffer->state.cond.pred.addr) {
+      pvr_cmd_cond_draw(cmd_buffer,
+                        NULL,
+                        PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset),
+                        stride,
+                        PVR_DEV_ADDR_OFFSET(count_buffer->dev_addr,
+                                            count_offset),
+                        max_draws,
+                        indexed);
+      return;
+   }
+
    if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
                                      cmd_buffer->device->heaps.general_heap,
                                      (uint64_t)max_draws * dwords * 4,
@@ -12816,6 +13137,31 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer,
                                maxDrawCount,
                                stride,
                                true);
+}
+
+void PVR_PER_ARCH(CmdBeginConditionalRenderingEXT)(
+   VkCommandBuffer commandBuffer,
+   const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_buffer, buffer, pConditionalRenderingBegin->buffer);
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   cmd_buffer->state.cond.pred =
+      PVR_DEV_ADDR_OFFSET(buffer->dev_addr, pConditionalRenderingBegin->offset);
+   cmd_buffer->state.cond.inverted =
+      !!(pConditionalRenderingBegin->flags &
+         VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT);
+}
+
+void PVR_PER_ARCH(CmdEndConditionalRenderingEXT)(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   cmd_buffer->state.cond.pred = PVR_DEV_ADDR_INVALID;
 }
 
 /******************************************************************************
@@ -14196,32 +14542,4 @@ void PVR_PER_ARCH(GetRenderingAreaGranularity)(
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    pvr_get_render_area_granularity(device->pdevice, pGranularity);
-}
-
-void PVR_PER_ARCH(CmdBeginConditionalRenderingEXT)(
-   VkCommandBuffer commandBuffer,
-   const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
-{
-   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
-   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
-
-   vk_foreach_struct_const (sType, ext, pConditionalRenderingBegin->pNext) {
-      vk_debug_ignored_stype(sType);
-   }
-
-   VK_FROM_HANDLE(pvr_buffer, buffer, pConditionalRenderingBegin->buffer);
-   state->cond_render_buffer_addr =
-      buffer->dev_addr.addr + pConditionalRenderingBegin->offset;
-
-   state->cond_render_invert = pConditionalRenderingBegin->flags &
-                               VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
-}
-
-void PVR_PER_ARCH(CmdEndConditionalRenderingEXT)(VkCommandBuffer commandBuffer)
-{
-   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
-   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
-
-   state->cond_render_buffer_addr = 0;
-   state->cond_render_invert = true;
 }

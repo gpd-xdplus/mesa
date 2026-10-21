@@ -244,6 +244,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_color_write_enable = true,
+      .EXT_conditional_rendering = pvr_precomp_supported(dev_info),
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
@@ -565,6 +566,12 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_color_write_enable */
       .colorWriteEnable = true,
+
+      /* VK_EXT_conditional_rendering: discarded draws and dispatches run
+       * with zeroed records; a secondary cannot see its primary's predicate.
+       */
+      .conditionalRendering = pvr_precomp_supported(dev_info),
+      .inheritedConditionalRendering = false,
 
       /* VK_EXT_attachment_feedback_loop_layout */
       .attachmentFeedbackLoopLayout = true,

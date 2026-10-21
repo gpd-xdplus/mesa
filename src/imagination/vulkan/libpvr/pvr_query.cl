@@ -171,3 +171,52 @@ cs_draw_count(global uint32_t *dst,
          dst[d * dwords + w] = d < n ? rec[w] : 0;
    }
 }
+
+static bool
+pvr_cond_discards(constant uint32_t *pred, uint32_t inverted)
+{
+   return (*pred != 0) == (inverted != 0);
+}
+
+/* Zeroes records the driver wrote when the conditional rendering predicate
+ * discards them. The data masters read them past the cache.
+ */
+KERNEL(1)
+cs_cond_zero(volatile global uint32_t *dst,
+             uint32_t dwords,
+             constant uint32_t *pred,
+             uint32_t inverted)
+{
+   if (!pvr_cond_discards(pred, inverted))
+      return;
+
+   for (uint32_t w = 0; w < dwords; ++w)
+      dst[w] = 0;
+}
+
+/* Copies indirect records, all of them zeroed when the predicate discards
+ * them; with a count, every record from the count on is zeroed too.
+ */
+KERNEL(1)
+cs_cond_records(volatile global uint32_t *dst,
+                constant uint32_t *src,
+                uint32_t src_stride_B,
+                constant uint32_t *count,
+                uint32_t max_records,
+                uint32_t dwords,
+                constant uint32_t *pred,
+                uint32_t inverted)
+{
+   uint32_t n = count ? min(*count, max_records) : max_records;
+
+   if (pvr_cond_discards(pred, inverted))
+      n = 0;
+
+   for (uint32_t d = 0; d < max_records; ++d) {
+      constant uint32_t *rec =
+         (constant uint32_t *)((uintptr_t)src + d * src_stride_B);
+
+      for (uint32_t w = 0; w < dwords; ++w)
+         dst[d * dwords + w] = d < n ? rec[w] : 0;
+   }
+}

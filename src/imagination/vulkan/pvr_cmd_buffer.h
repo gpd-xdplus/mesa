@@ -671,6 +671,12 @@ struct pvr_cmd_buffer_state {
       pvr_dev_addr_t sink;
    } xfb;
 
+   /* The active conditional rendering predicate, a u32; invalid when none. */
+   struct {
+      pvr_dev_addr_t pred;
+      bool inverted;
+   } cond;
+
    /* Address of data segment for vertex attrib upload program. */
    uint32_t pds_vertex_attrib_offset;
 
