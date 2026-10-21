@@ -40,6 +40,7 @@
 #include "pvr_job_transfer.h"
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
+#include "pvr_precomp.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
 #include "pvr_utrace.h"
@@ -2434,7 +2435,8 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
                                   const VkClearAttachment *attachments,
                                   uint32_t rect_count,
                                   const VkClearRect *rects,
-                                  bool is_render_init)
+                                  bool is_render_init,
+                                  bool conditional)
 {
    const struct pvr_render_pass *pass = cmd_buffer->state.render_pass_info.pass;
    struct pvr_render_pass_info *pass_info = &cmd_buffer->state.render_pass_info;
@@ -2651,6 +2653,21 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
 
          list_add(&vertices_bo->link, &cmd_buffer->bo_list);
 
+         /* A discarded conditional clear draws its rectangle degenerate. */
+         if (conditional) {
+            const struct cs_cond_zero_args args = {
+               .dst = vertices_bo->dev_addr.addr,
+               .dwords = PVR_CLEAR_VERTEX_COUNT * PVR_CLEAR_VERTEX_COORDINATES,
+               .pred = cmd_buffer->state.cond.pred.addr,
+               .inverted = cmd_buffer->state.cond.inverted,
+            };
+
+            pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                            CS_COND_ZERO,
+                                            &args,
+                                            sizeof(args));
+         }
+
          if (vs_has_rt_id_output) {
             result = pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
                cmd_buffer->device,
@@ -2697,7 +2714,7 @@ void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
                                        const VkClearAttachment *attachment,
                                        const VkClearRect *rect)
 {
-   pvr_clear_attachments(cmd_buffer, 1, attachment, 1, rect, true);
+   pvr_clear_attachments(cmd_buffer, 1, attachment, 1, rect, true, false);
 }
 
 /**
@@ -2720,7 +2737,7 @@ void pvr_clear_layers_keepalive(struct pvr_cmd_buffer *cmd_buffer,
       .layerCount = layer_count,
    };
 
-   pvr_clear_attachments(cmd_buffer, 1, &attachment, 1, &rect, false);
+   pvr_clear_attachments(cmd_buffer, 1, &attachment, 1, &rect, false, false);
 }
 
 void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
@@ -2735,6 +2752,8 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
    assert(state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+
+   const bool conditional = !!state->cond.pred.addr;
 
    /* TODO: There are some optimizations that can be made here:
     *  - For a full screen clear, update the clear values for the corresponding
@@ -2779,7 +2798,8 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                                             rectCount,
                                             pRects);
 
-      if (full_screen_clear_count > 0) {
+      /* A conditional clear may be discarded: the loaded values stay live. */
+      if (full_screen_clear_count > 0 && !conditional) {
          if (has_stencil_clear &&
              sub_cmd->stencil_usage == PVR_DEPTH_STENCIL_USAGE_UNDEFINED) {
             sub_cmd->stencil_usage = PVR_DEPTH_STENCIL_USAGE_NEVER;
@@ -2797,7 +2817,8 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
                          pAttachments,
                          rectCount,
                          pRects,
-                         false);
+                         false,
+                         conditional);
 }
 
 void pvr_rogue_CmdResolveImage2(VkCommandBuffer commandBuffer,
