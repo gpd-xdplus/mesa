@@ -4488,14 +4488,13 @@ lowered:
             pvr_nir_lower_tess_sysvals,
             gfx_pipeline->tess.vs_outputs,
             provoking_last);
+   if (state->vp && state->vp->depth_clip_negative_one_to_one)
+      NIR_PASS(_, gs_copy, pvr_nir_lower_clip_halfz_io);
    NIR_PASS(_, gs_copy, pvr_nir_outputs_to_vars, templates);
 
    /* As a vertex shader it writes its outputs once, as stream 0 does. */
    nir_foreach_shader_out_variable (var, gs_copy)
       var->data.stream = 0;
-
-   if (state->vp && state->vp->depth_clip_negative_one_to_one)
-      NIR_PASS(_, gs_copy, nir_lower_clip_halfz);
 
    NIR_PASS(_,
             pre_gs,
@@ -4909,8 +4908,17 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
           stage == pvr_last_vertex_stage(gfx_pipeline) &&
           stage != MESA_SHADER_GEOMETRY &&
           !(stage == MESA_SHADER_VERTEX && fs_prim_id && !tess) &&
-          !pvr_pipeline_wants_xfb(device, nir_shaders[stage]))
-         NIR_PASS(_, nir_shaders[stage], nir_lower_clip_halfz);
+          !pvr_pipeline_wants_xfb(device, nir_shaders[stage])) {
+         /* One final full store of gl_Position to convert. */
+         NIR_PASS(_,
+                  nir_shaders[stage],
+                  nir_lower_io_vars_to_temporaries,
+                  nir_shader_get_entrypoint(nir_shaders[stage]),
+                  nir_var_shader_out);
+         NIR_PASS(_, nir_shaders[stage], nir_lower_global_vars_to_local);
+         NIR_PASS(_, nir_shaders[stage], nir_lower_var_copies);
+         NIR_PASS(_, nir_shaders[stage], pvr_nir_lower_clip_halfz_deref);
+      }
 
       pvr_early_init_shader_data(&shader_data[stage],
                                  nir_shaders[stage],

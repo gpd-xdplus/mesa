@@ -524,6 +524,77 @@ static bool output_to_var(nir_builder *b,
    return true;
 }
 
+static bool lower_clip_halfz_io(nir_builder *b,
+                                nir_intrinsic_instr *intr,
+                                UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS)
+      return false;
+
+   nir_def *pos = intr->src[0].ssa;
+   if (nir_intrinsic_component(intr) != 0 || pos->num_components != 4 ||
+       nir_intrinsic_write_mask(intr) != 0xf) {
+      mesa_loge("pvr: partial gl_Position store, clip z not converted");
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *z = nir_fmul_imm(b,
+                             nir_fadd(b,
+                                      nir_channel(b, pos, 2),
+                                      nir_channel(b, pos, 3)),
+                             0.5);
+   nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, pos, z, 2));
+   return true;
+}
+
+static bool lower_clip_halfz_deref(nir_builder *b,
+                                   nir_intrinsic_instr *intr,
+                                   UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || var->data.location != VARYING_SLOT_POS ||
+       deref->deref_type != nir_deref_type_var ||
+       intr->src[1].ssa->num_components != 4)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *pos = intr->src[1].ssa;
+   nir_def *z = nir_fmul_imm(b,
+                             nir_fadd(b,
+                                      nir_channel(b, pos, 2),
+                                      nir_channel(b, pos, 3)),
+                             0.5);
+   nir_src_rewrite(&intr->src[1], nir_vector_insert_imm(b, pos, z, 2));
+   return true;
+}
+
+/* nir_lower_clip_halfz for whole stores of the gl_Position variable. */
+bool pvr_nir_lower_clip_halfz_deref(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir,
+                                     lower_clip_halfz_deref,
+                                     nir_metadata_control_flow,
+                                     NULL);
+}
+
+/* nir_lower_clip_halfz for lowered outputs (whole vec4 stores only). */
+bool pvr_nir_lower_clip_halfz_io(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir,
+                                     lower_clip_halfz_io,
+                                     nir_metadata_control_flow,
+                                     NULL);
+}
+
 /* poly's rasterization shader comes out with lowered outputs; the vertex
  * pipeline allocates varyings from variables, so rebuild them.
  */
