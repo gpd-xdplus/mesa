@@ -1040,6 +1040,16 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
       new_def = lower_shuffle(b, intr, state);
       break;
 
+   /* The hardware votes count lanes that already left a loop: ballot. */
+   case nir_intrinsic_vote_any:
+      new_def = nir_ine_imm(b, emit_ballot(b, state, intr->src[0].ssa), 0);
+      break;
+
+   case nir_intrinsic_vote_all:
+      new_def = nir_ieq_imm(
+         b, emit_ballot(b, state, nir_inot(b, intr->src[0].ssa)), 0);
+      break;
+
    default:
       return false;
    }
