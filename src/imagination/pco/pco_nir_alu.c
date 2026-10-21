@@ -131,7 +131,9 @@ lower_small_conversion(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       nir_def *f = st == nir_type_bool  ? nir_b2f32(b, src)
                    : st == nir_type_int ? nir_i2f32(b, src)
                                         : nir_u2f32(b, src);
-      res = nir_f2f16(b, f);
+      /* The RTZ form, which plain f2f16 translates to anyway: the folds
+       * of f2f16(u2f32(x)) back to u2f16(x) would undo this every round. */
+      res = nir_f2f16_rtz(b, f);
    } else if (from_f16) {
       res = nir_build_alu1(b, alu->op, nir_f2f32(b, src));
    } else {
