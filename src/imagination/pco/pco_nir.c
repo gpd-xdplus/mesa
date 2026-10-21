@@ -1664,6 +1664,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    lower_mem_access(nir);
 
+   /* Ahead of the 64-bit integer lowering, which the soft library feeds. */
+   NIR_PASS(_, nir, pco_nir_lower_fp64, ctx);
+
    pco_nir_opt(ctx, nir, data, true);
 
    NIR_PASS(_,

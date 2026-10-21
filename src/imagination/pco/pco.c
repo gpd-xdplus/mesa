@@ -29,8 +29,11 @@
  *
  * \param[in,out] ptr PCO compiler context pointer.
  */
-static void pco_ctx_destructor(UNUSED void *ptr)
+static void pco_ctx_destructor(void *ptr)
 {
+   pco_ctx *ctx = ptr;
+
+   simple_mtx_destroy(&ctx->fp64_lock);
    glsl_type_singleton_decref();
 }
 
@@ -50,6 +53,7 @@ pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info,
 
    ctx->dev_info = dev_info;
    ctx->dev_runtime_info = dev_runtime_info;
+   simple_mtx_init(&ctx->fp64_lock, mtx_plain);
 
    pco_debug_init();
 

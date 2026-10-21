@@ -18,6 +18,7 @@ libpowervr_compiler_files = files(
   'pco_nir.c',
   'pco_nir_alu.c',
   'pco_nir_compute.c',
+  'pco_nir_fp64.c',
   'pco_nir_io.c',
   'pco_nir_lower_null_descriptors.c',
   'pco_nir_preamble.c',
@@ -108,6 +109,21 @@ pco_pygen_c_files = [pco_info_c]
 
 subdir('usclib')
 
+pco_float64_spv_h = custom_target(
+  'float64_spv.h',
+  input : [glsl2spirv, float64_glsl_file],
+  output : 'float64_spv.h',
+  command : [
+    prog_python, '@INPUT@', '@OUTPUT@',
+    prog_glslang,
+    '--vn', 'float64_spv_source',
+    '--glsl-version', '450',
+    '-Olib',
+    glslang_depfile,
+  ],
+  depfile : 'float64_spv.h.d',
+)
+
 pco_nir_algebraic_c = custom_target(
   'pco_nir_algebraic.c',
   input : 'pco_nir_algebraic.py',
@@ -121,7 +137,8 @@ pco_nir_algebraic_c = custom_target(
 
 libpowervr_compiler = static_library(
   'powervr_compiler',
-  [libpowervr_compiler_files, pco_pygen_c_files, pco_nir_algebraic_c],
+  [libpowervr_compiler_files, pco_pygen_c_files, pco_nir_algebraic_c,
+   pco_float64_spv_h],
   include_directories : [
     inc_imagination,
     inc_powervr_compiler,

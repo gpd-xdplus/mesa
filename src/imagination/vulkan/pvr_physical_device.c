@@ -380,7 +380,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderStorageImageArrayDynamicIndexing = true,
       .shaderClipDistance = true,
       .shaderCullDistance = true,
-      .shaderFloat64 = false,
+      .shaderFloat64 = true,
       .shaderInt64 = true,
       .shaderInt16 = true,
       .shaderResourceResidency = false,
