@@ -23,6 +23,7 @@
 #include "util/register_allocate.h"
 #include "util/sparse_array.h"
 #include "util/u_dynarray.h"
+#include "util/u_qsort.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -36,6 +37,20 @@ struct live_range {
    unsigned start;
    unsigned end;
 };
+
+static int cmp_live_start(const void *a, const void *b, void *data)
+{
+   const struct live_range *live_ranges = data;
+   const unsigned sa = live_ranges[*(const unsigned *)a].start;
+   const unsigned sb = live_ranges[*(const unsigned *)b].start;
+
+   if (sa != sb)
+      return sa < sb ? -1 : 1;
+
+   const unsigned va = *(const unsigned *)a;
+   const unsigned vb = *(const unsigned *)b;
+   return va < vb ? -1 : va > vb;
+}
 
 /** Vector override information. */
 struct vec_override {
@@ -835,16 +850,45 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (live_ranges[var].start != ~0U && live_ranges[var].end == 0)
          live_ranges[var].end = live_ranges[var].start;
 
-   /* Build interference graph from overlapping live ranges. */
-   for (unsigned var0 = 0; var0 < num_vars; ++var0) {
-      for (unsigned var1 = var0 + 1; var1 < num_vars; ++var1) {
-         /* If the live ranges overlap, the register nodes interfere. */
-         if ((live_ranges[var0].start != ~0U && live_ranges[var1].end != ~0U) &&
-             !(live_ranges[var0].start >= live_ranges[var1].end ||
-               live_ranges[var1].start >= live_ranges[var0].end)) {
-            ra_add_node_interference(ra_graph, var0, var1);
+   /* Build interference graph from overlapping live ranges, sweeping them in
+    * start order against those still live.
+    */
+   unsigned *by_start = ralloc_array(ra_regs, unsigned, num_vars);
+   unsigned *active = ralloc_array(ra_regs, unsigned, num_vars);
+   unsigned num_live = 0;
+   for (unsigned var = 0; var < num_vars; ++var)
+      if (live_ranges[var].start != ~0U)
+         by_start[num_live++] = var;
+
+   util_qsort_r(by_start,
+                num_live,
+                sizeof(*by_start),
+                cmp_live_start,
+                live_ranges);
+
+   unsigned num_active = 0;
+   for (unsigned i = 0; i < num_live; ++i) {
+      const unsigned var0 = by_start[i];
+      const struct live_range *lr0 = &live_ranges[var0];
+      unsigned kept = 0;
+
+      for (unsigned a = 0; a < num_active; ++a) {
+         const unsigned var1 = active[a];
+         const struct live_range *lr1 = &live_ranges[var1];
+
+         if (lr1->end <= lr0->start)
+            continue;
+
+         active[kept++] = var1;
+         if (lr1->start < lr0->end) {
+            ra_add_node_interference(ra_graph,
+                                     MIN2(var0, var1),
+                                     MAX2(var0, var1));
          }
       }
+
+      num_active = kept;
+      active[num_active++] = var0;
    }
 
    pco_foreach_instr_in_func_rev (vec, func) {
