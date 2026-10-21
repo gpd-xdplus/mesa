@@ -1415,6 +1415,18 @@ static void pvr_alloc_vs_attribs(pco_data *data, nir_shader *nir)
    nir_foreach_shader_in_variable (var, nir) {
       allocate_var(data->vs.attribs, &data->common.vtxins, var, 1);
    }
+
+   /* A 64-bit attribute past 4 dwords is read as its next slot too. */
+   for (unsigned l = VERT_ATTRIB_GENERIC0; l < VERT_ATTRIB_GENERIC15; l++) {
+      const pco_range *r = &data->vs.attribs[l];
+
+      if (r->count > 4 && !data->vs.attribs[l + 1].count) {
+         data->vs.attribs[l + 1] = (pco_range){
+            .start = r->start + 4,
+            .count = r->count - 4,
+         };
+      }
+   }
 }
 
 static void pvr_alloc_vs_varyings(pco_data *data, nir_shader *nir)
