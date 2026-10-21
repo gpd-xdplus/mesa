@@ -297,6 +297,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_shader_module_identifier = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
+      .EXT_shader_subgroup_partitioned = true,
       .EXT_shader_subgroup_vote = true,
       .EXT_shader_tile_image = true,
       .EXT_subgroup_size_control = true,
@@ -321,6 +322,7 @@ static void pvr_physical_device_get_supported_extensions(
                                                      &instance->drirc.options),
 #endif
       .IMG_filter_linear_2d = true,
+      .NV_shader_subgroup_partitioned = true,
       .VALVE_mutable_descriptor_type = true,
    };
 }
@@ -723,6 +725,9 @@ static void pvr_physical_device_get_supported_features(
       /* VK_EXT_shader_replicated_composites */
       .shaderReplicatedComposites = true,
 
+      /* VK_EXT_shader_subgroup_partitioned */
+      .shaderSubgroupPartitioned = true,
+
       /* VK_KHR_shader_terminate_invocation */
       .shaderTerminateInvocation = true,
 
@@ -1087,7 +1092,8 @@ static bool pvr_physical_device_get_properties(
                                      VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
                                      VK_SUBGROUP_FEATURE_ROTATE_BIT |
                                      VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT |
-                                     VK_SUBGROUP_FEATURE_QUAD_BIT,
+                                     VK_SUBGROUP_FEATURE_QUAD_BIT |
+                                     VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV,
       .subgroupQuadOperationsInAllStages = false,
       .protectedNoFault = false,
 
