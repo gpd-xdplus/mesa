@@ -28,6 +28,27 @@
 static bool
 pco_nir_lower_alu_instr(nir_builder *b, nir_alu_instr *alu, void *cb_data)
 {
+   /* The hardware sign tests the sign bit: -0.0 would give -1. Select
+    * instead, so zeros and NaN pass through. */
+   if (alu->op == nir_op_fsign && alu->def.bit_size <= 32) {
+      unsigned bits = alu->def.bit_size;
+      uint32_t saved_fp_math_ctrl = b->fp_math_ctrl;
+      b->cursor = nir_before_instr(&alu->instr);
+      b->fp_math_ctrl = alu->fp_math_ctrl;
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *res =
+         nir_bcsel(b,
+                   nir_flt(b, nir_imm_floatN_t(b, 0.0, bits), x),
+                   nir_imm_floatN_t(b, 1.0, bits),
+                   nir_bcsel(b,
+                             nir_flt(b, x, nir_imm_floatN_t(b, 0.0, bits)),
+                             nir_imm_floatN_t(b, -1.0, bits),
+                             x));
+      nir_def_replace(&alu->def, res);
+      b->fp_math_ctrl = saved_fp_math_ctrl;
+      return true;
+   }
+
    if (!nir_alu_instr_is_signed_zero_inf_nan_preserve(alu))
       return false;
 
