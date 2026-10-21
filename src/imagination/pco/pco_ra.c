@@ -370,22 +370,13 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 
    pco_foreach_instr_in_func (instr, func) {
       pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
+      /* Spill code in a predicated body must be predicated like it. */
+      enum pco_exec_cnd cnd = pco_instr_has_exec_cnd(instr)
+                                 ? pco_instr_get_exec_cnd(instr)
+                                 : PCO_EXEC_CND_E1_ZX;
       pco_foreach_instr_dest_ssa (pdest, instr) {
          if (pdest->val != spill_index)
             continue;
-
-         pco_ref imm_off = pco_ref_imm32(spill_offset);
-         pco_movi32(&b, ctx->spill_data, imm_off);
-         pco_imadd64(&b,
-                     ctx->spill_addr_comps[0],
-                     ctx->spill_addr_comps[1],
-                     ctx->spill_data,
-                     pco_4,
-                     ctx->spill_inst_addr_comps[0],
-                     ctx->spill_inst_addr_comps[1],
-                     pco_ref_null());
-
-         /**/
 
          pco_ref spilled = ctx->spill_data;
          pco_ref_xfer_mods(&spilled, pdest, false);
@@ -397,12 +388,27 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
          else
             b.cursor = pco_cursor_after_instr(instr);
 
+         /* The address is built after the def: the instruction may still
+          * read a value reloaded into the data register. */
+         pco_ref imm_off = pco_ref_imm32(spill_offset);
+         pco_movi32(&b, ctx->spill_addr_comps[0], imm_off, .exec_cnd = cnd);
+         pco_imadd64(&b,
+                     ctx->spill_addr_comps[0],
+                     ctx->spill_addr_comps[1],
+                     ctx->spill_addr_comps[0],
+                     pco_4,
+                     ctx->spill_inst_addr_comps[0],
+                     ctx->spill_inst_addr_comps[1],
+                     pco_ref_null(),
+                     .exec_cnd = cnd);
+
          pco_st32(&b,
                   ctx->spill_data,
                   pco_ref_drc(PCO_DRC_0),
                   pco_ref_imm8(1),
                   ctx->spill_addr_data,
                   pco_ref_null(),
+                  .exec_cnd = cnd,
                   .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH);
 
          pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
@@ -418,7 +424,7 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
 
          if (!load_done) {
             pco_ref imm_off = pco_ref_imm32(spill_offset);
-            pco_movi32(&b, ctx->spill_data, imm_off);
+            pco_movi32(&b, ctx->spill_data, imm_off, .exec_cnd = cnd);
             pco_imadd64(&b,
                         ctx->spill_addr_comps[0],
                         ctx->spill_addr_comps[1],
@@ -426,13 +432,15 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
                         pco_4,
                         ctx->spill_inst_addr_comps[0],
                         ctx->spill_inst_addr_comps[1],
-                        pco_ref_null());
+                        pco_ref_null(),
+                        .exec_cnd = cnd);
 
             pco_ld(&b,
                    ctx->spill_data,
                    pco_ref_drc(PCO_DRC_0),
                    pco_ref_imm8(1),
                    ctx->spill_addr,
+                   .exec_cnd = cnd,
                    .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
 
             pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
