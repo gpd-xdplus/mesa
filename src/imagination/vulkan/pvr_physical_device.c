@@ -1230,10 +1230,11 @@ static bool pvr_physical_device_get_properties(
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = usc_alu_roundingmode_rne,
       .shaderRoundingModeRTEFloat32 = usc_alu_roundingmode_rne,
-      .shaderRoundingModeRTEFloat64 = usc_alu_roundingmode_rne,
+      /* The soft-fp64 library always rounds to nearest even. */
+      .shaderRoundingModeRTEFloat64 = false,
       .shaderRoundingModeRTZFloat16 = !usc_alu_roundingmode_rne,
       .shaderRoundingModeRTZFloat32 = !usc_alu_roundingmode_rne,
-      .shaderRoundingModeRTZFloat64 = !usc_alu_roundingmode_rne,
+      .shaderRoundingModeRTZFloat64 = false,
 
       /* Vulkan 1.3 / VK_KHR_shader_integer_dot_product */
       .integerDotProduct8BitUnsignedAccelerated = false,
