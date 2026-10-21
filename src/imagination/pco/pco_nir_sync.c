@@ -799,11 +799,17 @@ lower_reduction(nir_builder *b,
 {
    nir_def *value = intr->src[0].ssa;
 
+   nir_op reduction_op = nir_intrinsic_reduction_op(intr);
+
+   /* F16 sums and products accumulate in F32, narrowed toward zero each
+    * step like other F16 arithmetic here. */
+   bool is_f16 = value->bit_size == 16;
+   if (is_f16)
+      value = nir_f2f32(b, value);
+
    unsigned bit_size = value->bit_size;
    assert(bit_size == 32 || bit_size == 64);
    bool is_64 = bit_size == 64;
-
-   nir_op reduction_op = nir_intrinsic_reduction_op(intr);
 
    nir_def *subgroup_id =
       nir_udiv_imm(b,
@@ -916,10 +922,11 @@ lower_reduction(nir_builder *b,
       nir_def *lane_active =
          nir_ine_imm(b, nir_iand_imm(b, nir_ushr(b, cluster_active, i), 1), 0);
 
-      accum = nir_bcsel(b,
-                        lane_active,
-                        do_reduction_op(b, reduction_op, accum, iter_value),
-                        accum);
+      nir_def *step = do_reduction_op(b, reduction_op, accum, iter_value);
+      if (is_f16)
+         step = nir_f2f32(b, nir_f2f16_rtz(b, step));
+
+      accum = nir_bcsel(b, lane_active, step, accum);
 
       nir_store_var(b, accum_var, accum, 1);
 
@@ -927,7 +934,8 @@ lower_reduction(nir_builder *b,
    }
    nir_pop_loop(b, loop);
 
-   return nir_load_var(b, accum_var);
+   nir_def *res = nir_load_var(b, accum_var);
+   return is_f16 ? nir_f2f16_rtz(b, res) : res;
 }
 
 static nir_def *
