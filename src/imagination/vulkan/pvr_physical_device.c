@@ -276,6 +276,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_memory_budget = true,
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
+      .EXT_nested_command_buffer = true,
       /* The TPU on GX6250 ignores cemedge_dontfilter: cubes are always seamless. */
       .EXT_non_seamless_cube_map = false,
       .EXT_physical_device_drm = true,
@@ -560,6 +561,11 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
+
+      /* VK_EXT_nested_command_buffer */
+      .nestedCommandBuffer = true,
+      .nestedCommandBufferRendering = true,
+      .nestedCommandBufferSimultaneousUse = true,
 
       /* VK_EXT_mutable_descriptor_type */
       .mutableDescriptorType = true,
@@ -1152,6 +1158,9 @@ static bool pvr_physical_device_get_properties(
 
       /* VK_KHR_copy_memory_indirect */
       .supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+
+      /* VK_EXT_nested_command_buffer */
+      .maxCommandBufferNestingLevel = UINT32_MAX,
 
       /* VK_EXT_shader_tile_image */
       .shaderTileImageCoherentReadAccelerated = true,

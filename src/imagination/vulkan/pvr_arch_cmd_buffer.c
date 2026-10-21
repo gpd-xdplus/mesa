@@ -4344,7 +4344,9 @@ pvr_fullscreen_obj_layers(const struct pvr_cmd_buffer *const cmd_buffer)
    if (multiview)
       return 1;
 
-   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+       (cmd_buffer->usage_flags &
+        VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT))
       return 0;
 
    return rp_info->rstate ? MAX2(rp_info->rstate->layers, 1) : 1;
@@ -9273,7 +9275,9 @@ static VkResult pvr_emit_ppp_state(struct pvr_cmd_buffer *const cmd_buffer,
             .type = PVR_DEFERRED_CS_COMMAND_TYPE_DBSC,
             .dbsc = {
                .state = ppp_state->depthbias_scissor_indices,
-               .vdm_state = vdm_state,
+               .sub_cmd = sub_cmd,
+               .offset = (uint8_t *)vdm_state -
+                         (uint8_t *)control_stream->deferred_cs_mem.data,
             },
          };
       } else {
@@ -13405,12 +13409,17 @@ pvr_execute_deferred_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          if (result != VK_SUCCESS)
             return result;
 
-         pvr_csb_pack (&cmd->dbsc.vdm_state[0], VDMCTRL_PPP_STATE0, state) {
+         uint32_t *const vdm_state =
+            (uint32_t *)((uint8_t *)cmd->dbsc.sub_cmd->control_stream
+                            .deferred_cs_mem.data +
+                         cmd->dbsc.offset);
+
+         pvr_csb_pack (&vdm_state[0], VDMCTRL_PPP_STATE0, state) {
             state.word_count = num_dwords;
             state.addrmsb = suballoc_bo->dev_addr;
          }
 
-         pvr_csb_pack (&cmd->dbsc.vdm_state[1], VDMCTRL_PPP_STATE1, state) {
+         pvr_csb_pack (&vdm_state[1], VDMCTRL_PPP_STATE1, state) {
             state.addrlsb = suballoc_bo->dev_addr;
          }
 
@@ -13534,6 +13543,7 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_sub_cmd *primary_sub_cmd = state->current_sub_cmd;
    struct pvr_sub_cmd *first_sec_cmd;
+   bool deferred_patched = false;
    VkResult result;
 
    /* Inherited queries are not supported. */
@@ -13619,26 +13629,29 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
          }
       }
 
-      if (pvr_cmd_uses_deferred_cs_cmds(sec_cmd_buffer)) {
+      /* Patched in place, so tables appended once serve every part. */
+      if (!deferred_patched) {
+         result = pvr_execute_deferred_cmd_buffer(cmd_buffer, sec_cmd_buffer);
+         if (result != VK_SUCCESS)
+            return result;
+
+         deferred_patched = true;
+      }
+
+      /* A nested secondary keeps its own stream type. */
+      if (sec_sub_cmd->gfx.control_stream.stream_type ==
+          PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
          /* TODO: In case if secondary buffer is created with
           * VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT, then we patch the
           * stream and copy it to primary stream using pvr_arch_csb_copy below.
           * This will need locking if the same secondary command buffer is
           * executed in multiple primary buffers at the same time.
           */
-         result = pvr_execute_deferred_cmd_buffer(cmd_buffer, sec_cmd_buffer);
-         if (result != VK_SUCCESS)
-            return result;
-
          result = pvr_arch_csb_copy(&primary_sub_cmd->gfx.control_stream,
                                     &sec_sub_cmd->gfx.control_stream);
          if (result != VK_SUCCESS)
             return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       } else {
-         result = pvr_execute_deferred_cmd_buffer(cmd_buffer, sec_cmd_buffer);
-         if (result != VK_SUCCESS)
-            return result;
-
          pvr_arch_csb_emit_link(
             &primary_sub_cmd->gfx.control_stream,
             pvr_csb_get_start_address(&sec_sub_cmd->gfx.control_stream),
@@ -13716,6 +13729,7 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
             return result;
 
          primary_sub_cmd = state->current_sub_cmd;
+         deferred_patched = false;
 
          /* Use existing render setup, but load color attachments from HW
           * Background object.
@@ -13736,6 +13750,86 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+/* A secondary inside a render takes the nested one's parts as its own, so
+ * every stream is still called from the render's owner, one level deep.
+ */
+static VkResult
+pvr_execute_nested_cont_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
+                                   struct pvr_cmd_buffer *sec_cmd_buffer)
+{
+   struct vk_dynamic_graphics_state *const dynamic_state =
+      &cmd_buffer->vk.dynamic_graphics_state;
+   uint32_t db_base, sc_base;
+   VkResult result;
+
+   result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   list_for_each_entry (struct pvr_sub_cmd,
+                        sec_sub_cmd,
+                        &sec_cmd_buffer->sub_cmds,
+                        link) {
+      result =
+         pvr_execute_sub_cmd(cmd_buffer, sec_sub_cmd, &cmd_buffer->sub_cmds);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   db_base = util_dynarray_num_elements(&cmd_buffer->depth_bias_array,
+                                        struct pvr_depth_bias_state);
+   sc_base = util_dynarray_num_elements(&cmd_buffer->scissor_array,
+                                        struct pvr_scissor_words);
+
+   /* Patched when the render's owner executes this one. */
+   util_dynarray_foreach (&sec_cmd_buffer->deferred_csb_commands,
+                          struct pvr_deferred_cs_command,
+                          sec_cmd) {
+      struct pvr_deferred_cs_command cmd = *sec_cmd;
+
+      switch (cmd.type) {
+      case PVR_DEFERRED_CS_COMMAND_TYPE_DBSC:
+         cmd.dbsc.state.scissor_index += sc_base;
+         cmd.dbsc.state.depthbias_index += db_base;
+         break;
+
+      case PVR_DEFERRED_CS_COMMAND_TYPE_DBSC2:
+         cmd.dbsc2.state.scissor_index += sc_base;
+         cmd.dbsc2.state.depthbias_index += db_base;
+         break;
+
+      default:
+         break;
+      }
+
+      util_dynarray_append(&cmd_buffer->deferred_csb_commands, cmd);
+   }
+
+   util_dynarray_append_dynarray(&cmd_buffer->depth_bias_array,
+                                 &sec_cmd_buffer->depth_bias_array);
+   util_dynarray_append_dynarray(&cmd_buffer->scissor_array,
+                                 &sec_cmd_buffer->scissor_array);
+
+   BITSET_SET(dynamic_state->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
+   cmd_buffer->scissor_words = (struct pvr_scissor_words){ 0 };
+
+   for (uint32_t i = 0; i != PVR_NUM_SYNC_PIPELINE_STAGES; i++) {
+      cmd_buffer->state.barriers_needed[i] |=
+         sec_cmd_buffer->state.barriers_needed[i] &
+         PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS;
+   }
+
+   result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
+                                              PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (!cmd_buffer->state.render_pass_info.pass)
+      cmd_buffer->state.current_sub_cmd->is_dynamic_render = true;
+
+   return VK_SUCCESS;
+}
+
 void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
                                       uint32_t commandBufferCount,
                                       const VkCommandBuffer *pCommandBuffers)
@@ -13746,8 +13840,6 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
-
-   assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
 
    /* Reset the CPU copy of the most recent PPP state of the primary command
     * buffer.
@@ -13760,8 +13852,19 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
     */
    pvr_arch_reset_graphics_dirty_state(cmd_buffer, false);
 
-   if (state->current_sub_cmd &&
-       state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+       (cmd_buffer->usage_flags &
+        VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
+      for (uint32_t i = 0; i < commandBufferCount; i++) {
+         VK_FROM_HANDLE(pvr_cmd_buffer, sec_cmd_buffer, pCommandBuffers[i]);
+
+         result = pvr_execute_nested_cont_cmd_buffer(cmd_buffer,
+                                                     sec_cmd_buffer);
+         if (result != VK_SUCCESS)
+            return;
+      }
+   } else if (state->current_sub_cmd &&
+              state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
       for (uint32_t i = 0; i < commandBufferCount; i++) {
          VK_FROM_HANDLE(pvr_cmd_buffer, sec_cmd_buffer, pCommandBuffers[i]);
 

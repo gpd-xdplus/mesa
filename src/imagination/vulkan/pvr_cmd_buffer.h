@@ -456,10 +456,12 @@ struct pvr_ppp_state {
 struct pvr_deferred_cs_command {
    enum pvr_deferred_cs_command_type type;
    union {
+      /* The PPP state words in a deferred stream, found by offset. */
       struct {
          struct pvr_ppp_dbsc state;
 
-         uint32_t *vdm_state;
+         struct pvr_sub_cmd_gfx *sub_cmd;
+         uint32_t offset;
       } dbsc;
 
       struct {
