@@ -200,6 +200,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
+      .KHR_shader_atomic_int64 = true,
       .KHR_shader_clock = true,
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
@@ -412,8 +413,8 @@ static void pvr_physical_device_get_supported_features(
       .storageBuffer8BitAccess = true,
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,
-      .shaderBufferInt64Atomics = false,
-      .shaderSharedInt64Atomics = false,
+      .shaderBufferInt64Atomics = true,
+      .shaderSharedInt64Atomics = true,
       .shaderFloat16 = true,
       .shaderInt8 = true,
       .descriptorIndexing = false,
@@ -1668,6 +1669,12 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
                                                 &pdevice->dev_info);
    pvr_physical_device_get_supported_features(&pdevice->dev_info,
                                               &supported_features);
+   /* 64-bit atomics run under the compare-and-swap lock words. */
+   if (!pdevice->ws->cas_lock_addr.addr) {
+      supported_extensions.KHR_shader_atomic_int64 = false;
+      supported_features.shaderBufferInt64Atomics = false;
+      supported_features.shaderSharedInt64Atomics = false;
+   }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,
                          VK_ERROR_INITIALIZATION_FAILED,

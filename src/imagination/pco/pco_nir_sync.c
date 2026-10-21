@@ -157,44 +157,54 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data)
 #define CAS_LOCK_STEAL_TURNS (1U << 18)
 
 /**
- * \brief Emits a 32-bit compare-and-swap on global memory.
+ * \brief Emits an atomic read-modify-write on global memory under a lock word.
  *
- * The DMA atomics have no compare-exchange, and the USC mutex does not exclude
- * the tasks of one workgroup, so the load/compare/store runs under a lock word
- * hashed from the address, taken with an MCU exchange. Each turn, every waiting
- * instance tries once; the winner loads, stores only on a match, and releases
- * in the same turn. Nobody holds a lock while waiting for anything, so no
- * instance, task or cluster can wait on one that cannot proceed.
+ * The DMA atomics have no compare-exchange and nothing 64-bit, and the USC
+ * mutex does not exclude the tasks of one workgroup, so the load/op/store runs
+ * under a lock word hashed from the address, taken with an MCU exchange. Each
+ * turn, every waiting instance tries once; the winner loads, stores only on a
+ * change, and releases in the same turn. Nobody holds a lock while waiting for
+ * anything, so no instance, task or cluster can wait on one that cannot
+ * proceed.
  *
  * \param[in] b NIR builder.
  * \param[in] addr Address of the word (lo, hi).
- * \param[in] compare Compare value.
- * \param[in] data Swap value.
+ * \param[in] op Atomic op.
+ * \param[in] data Operand, or swap value for compare-exchange.
+ * \param[in] compare Compare value, compare-exchange only.
  * \param[in] lock_base Address of the lock words.
  * \return The value the word held.
  */
-static nir_def *emit_locked_cas(nir_builder *b,
-                                nir_def *addr,
-                                nir_def *compare,
-                                nir_def *data,
-                                uint64_t lock_base)
+static nir_def *emit_locked_atomic(nir_builder *b,
+                                   nir_def *addr,
+                                   nir_atomic_op op,
+                                   nir_def *data,
+                                   nir_def *compare,
+                                   uint64_t lock_base)
 {
+   const unsigned bit_size = data->bit_size;
+   assert(bit_size == 32 || bit_size == 64);
+
    nir_variable *done_var =
       nir_local_variable_create(b->impl, glsl_bool_type(), "cas_done");
    nir_variable *result_var =
-      nir_local_variable_create(b->impl, glsl_uint_type(), "cas_result");
+      nir_local_variable_create(b->impl,
+                                bit_size == 64 ? glsl_uint64_t_type()
+                                               : glsl_uint_type(),
+                                "cas_result");
    nir_variable *turn_var =
       nir_local_variable_create(b->impl, glsl_uint_type(), "cas_turn");
 
    nir_store_var(b, done_var, nir_imm_false(b), 0x1);
-   nir_store_var(b, result_var, nir_imm_int(b, 0), 0x1);
+   nir_store_var(b, result_var, nir_imm_intN_t(b, 0, bit_size), 0x1);
    nir_store_var(b, turn_var, nir_imm_int(b, 0), 0x1);
 
    nir_def *addr_lo = nir_channel(b, addr, 0);
    nir_def *addr_hi = nir_channel(b, addr, 1);
 
+   const unsigned word_shift = bit_size == 64 ? 3 : 2;
    nir_def *slot = nir_iand_imm(b,
-                                nir_ushr_imm(b, addr_lo, 2),
+                                nir_ushr_imm(b, addr_lo, word_shift),
                                 PCO_CAS_LOCK_COUNT - 1);
    nir_def *lock_addr = nir_uadd64_32(b,
                                       nir_imm_int(b, (uint32_t)lock_base),
@@ -222,15 +232,38 @@ static nir_def *emit_locked_cas(nir_builder *b,
 
       nir_push_if(b, owned);
       {
-         nir_def *old = nir_dma_ld_pco(b, 1, addr);
+         nir_def *old = nir_dma_ld_pco(b, bit_size / 32, addr);
+         if (bit_size == 64)
+            old = nir_pack_64_2x32(b, old);
 
-         /* A failed compare writes nothing, so it cannot undo another
-          * atomic's update of the word.
+         nir_def *new;
+         switch (op) {
+         case nir_atomic_op_cmpxchg:
+            new = nir_bcsel(b, nir_ieq(b, old, compare), data, old);
+            break;
+         case nir_atomic_op_xchg:
+            new = data;
+            break;
+         default:
+            new = nir_build_alu2(b, nir_atomic_op_to_alu(op), old, data);
+            break;
+         }
+
+         /* An unchanged word is not written, so it cannot undo another
+          * atomic's update of it.
           */
-         nir_push_if(b, nir_ieq(b, old, compare));
+         nir_push_if(b, nir_ine(b, new, old));
          {
+            nir_def *words =
+               bit_size == 64 ? nir_unpack_64_2x32(b, new) : new;
+            nir_def *comps[4] = { addr_lo, addr_hi };
+            for (unsigned c = 0; c < words->num_components; c++)
+               comps[2 + c] = nir_channel(b, words, c);
+
             /* idf: the store lands before the lock is released. */
-            nir_dma_st_pco(b, nir_vec3(b, addr_lo, addr_hi, data), .flags = 1);
+            nir_dma_st_pco(b,
+                           nir_vec(b, comps, 2 + words->num_components),
+                           .flags = 1);
          }
          nir_pop_if(b, NULL);
 
@@ -248,6 +281,59 @@ static nir_def *emit_locked_cas(nir_builder *b,
    nir_pop_loop(b, loop);
 
    return nir_load_var(b, result_var);
+}
+
+/* 64-bit atomics have no MCU op: all of them run under the lock words. */
+static bool
+lower_int64_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_global_atomic_2x32:
+   case nir_intrinsic_global_atomic_swap_2x32:
+      break;
+   default:
+      return false;
+   }
+
+   if (intr->def.bit_size != 64)
+      return false;
+
+   const uint64_t *lock_base = cb_data;
+   assert(*lock_base);
+   assert(intr->def.num_components == 1);
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   nir_def *addr;
+   nir_def *data;
+   nir_def *compare = NULL;
+   if (intr->intrinsic == nir_intrinsic_ssbo_atomic ||
+       intr->intrinsic == nir_intrinsic_ssbo_atomic_swap) {
+      addr = nir_load_ssbo_address(b,
+                                   2,
+                                   32,
+                                   intr->src[0].ssa,
+                                   intr->src[1].ssa);
+      data = intr->src[2].ssa;
+      if (intr->intrinsic == nir_intrinsic_ssbo_atomic_swap) {
+         compare = data;
+         data = intr->src[3].ssa;
+      }
+   } else {
+      addr = intr->src[0].ssa;
+      data = intr->src[1].ssa;
+      if (intr->intrinsic == nir_intrinsic_global_atomic_swap_2x32) {
+         compare = data;
+         data = intr->src[2].ssa;
+      }
+   }
+
+   nir_def *res = emit_locked_atomic(b, addr, op, data, compare, *lock_base);
+   nir_def_replace(&intr->def, res);
+   return true;
 }
 
 struct usclib_atomic_state {
@@ -282,11 +368,12 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       nir_def *emulated;
       if (state->cas_lock_addr) {
          nir_def *addr = nir_load_ssbo_address(b, 2, 32, buffer, offset);
-         emulated = emit_locked_cas(b,
-                                    addr,
-                                    value,
-                                    value_swap,
-                                    state->cas_lock_addr);
+         emulated = emit_locked_atomic(b,
+                                       addr,
+                                       nir_atomic_op_cmpxchg,
+                                       value_swap,
+                                       value,
+                                       state->cas_lock_addr);
       } else {
          *uses_usclib = true;
          emulated = usclib_emu_ssbo_atomic_comp_swap(b,
@@ -311,8 +398,12 @@ lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    nir_def *emulated;
    if (state->cas_lock_addr) {
-      emulated =
-         emit_locked_cas(b, addr, value, value_swap, state->cas_lock_addr);
+      emulated = emit_locked_atomic(b,
+                                    addr,
+                                    nir_atomic_op_cmpxchg,
+                                    value_swap,
+                                    value,
+                                    state->cas_lock_addr);
    } else {
       *uses_usclib = true;
       emulated = usclib_emu_global_atomic_comp_swap(b, addr, value, value_swap);
@@ -381,6 +472,11 @@ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data, pco_ctx *ctx)
 {
    bool progress = false;
 
+   uint64_t lock_base = ctx->cas_lock_addr;
+   progress |= nir_shader_intrinsics_pass(shader,
+                                          lower_int64_atomic,
+                                          nir_metadata_none,
+                                          &lock_base);
    progress |= nir_shader_intrinsics_pass(shader,
                                           lower_global_atomic_intrinsic,
                                           nir_metadata_control_flow,

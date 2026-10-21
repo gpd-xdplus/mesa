@@ -2295,6 +2295,27 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    return false;
 }
 
+/* 64-bit shared atomics take the global lock words: shmem goes global. */
+static bool has_int64_shared_atomics(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_shared_atomic ||
+                 intr->intrinsic == nir_intrinsic_shared_atomic_swap) &&
+                intr->def.bit_size == 64)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 /**
  * \brief Returns if shared memory should be spilled according to the threshold.
  *
@@ -2538,7 +2559,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
        (PCO_DEBUG(GLOBAL_SHMEM) ||
-        should_spill_shmem(ctx, nir->info.shared_size))) {
+        should_spill_shmem(ctx, nir->info.shared_size) ||
+        has_int64_shared_atomics(nir))) {
       unsigned usc_slots = PVR_GET_FEATURE_VALUE(ctx->dev_info, usc_slots, 0U);
       NIR_PASS(_, nir, pco_nir_lower_shared_io_to_global, usc_slots);
       data->cs.global_shmem = true;
