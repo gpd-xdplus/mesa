@@ -1843,6 +1843,13 @@ pvr_can_combine_with_render(const struct pvr_device_info *dev_info,
       return false;
    }
 
+   /* Without attachments the draws set the sample count, not the render. */
+   if (ctx->hw_render && ctx->hw_render->subpass_count &&
+       ctx->subpasses[0].input_subpass->no_attachments !=
+          subpass->no_attachments) {
+      return false;
+   }
+
    /* If the depth is used by both the render and the incoming subpass and
     * either the existing depth must be saved or the new depth must be loaded
     * then we can't merge.

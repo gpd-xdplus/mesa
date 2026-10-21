@@ -2202,6 +2202,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
        * register exists even without any, so it cannot be the test.
        */
       job->samples = hw_render->sample_count;
+   } else if (sub_cmd->draw_samples) {
+      job->samples = sub_cmd->draw_samples;
    } else if (!dynamic_state->rs.rasterizer_discard_enable) {
       /* If the HW render pass has no color or depth/stencil attachments, we
        * determine the sample count from the count given during pipeline
@@ -10287,6 +10289,75 @@ static void pvr_cmd_order_sw_vs_inputs(struct pvr_cmd_buffer *cmd_buffer)
    pvr_cmd_split_geom_kick(cmd_buffer, compute);
 }
 
+static VkResult
+pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
+                                             uint32_t src_stage_mask,
+                                             uint32_t dst_stage_mask,
+                                             bool to_images);
+
+/* Ends the render and reopens it, reloading what it stored when kept. */
+static VkResult pvr_cmd_restart_render(struct pvr_cmd_buffer *cmd_buffer,
+                                       bool keep)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_sub_cmd *prev = state->current_sub_cmd;
+   const bool is_dynamic_render = prev->is_dynamic_render;
+   const bool is_suspend = prev->is_suspend;
+   VkResult result;
+
+   if (keep) {
+      return pvr_cmd_buffer_insert_mid_frag_barrier_event(
+         cmd_buffer,
+         PVR_PIPELINE_STAGE_FRAG_BIT,
+         PVR_PIPELINE_STAGE_FRAG_BIT,
+         false);
+   }
+
+   result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result =
+      pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
+   if (result != VK_SUCCESS)
+      return result;
+
+   state->current_sub_cmd->is_dynamic_render = is_dynamic_render;
+   state->current_sub_cmd->is_suspend = is_suspend;
+
+   return VK_SUCCESS;
+}
+
+/* The sample count of a render without attachments is per render: a draw
+ * changing it starts a new one.
+ */
+static VkResult pvr_cmd_split_render_for_draw(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct vk_dynamic_graphics_state *dynamic_state =
+      &cmd_buffer->vk.dynamic_graphics_state;
+   struct pvr_sub_cmd_gfx *gfx = &state->current_sub_cmd->gfx;
+   const uint32_t samples = dynamic_state->rs.rasterizer_discard_enable
+                               ? 0
+                               : dynamic_state->ms.rasterization_samples;
+   VkResult result = VK_SUCCESS;
+
+   if (!gfx->multiview_enabled) {
+      if (samples && gfx->draw_samples && samples != gfx->draw_samples)
+         result = pvr_cmd_restart_render(cmd_buffer, false);
+
+      if (result != VK_SUCCESS)
+         return result;
+
+      gfx = &state->current_sub_cmd->gfx;
+   }
+
+   if (!gfx->draw_samples)
+      gfx->draw_samples = samples;
+
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
@@ -10305,6 +10376,10 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
 
    result = pvr_arch_validate_xfb_state(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_cmd_split_render_for_draw(cmd_buffer);
    if (result != VK_SUCCESS)
       return result;
 
@@ -12653,6 +12728,13 @@ static void pvr_cmd_count_draw_prims(struct pvr_cmd_buffer *cmd_buffer,
 static void pvr_cmd_draw_sw_vs(struct pvr_cmd_buffer *cmd_buffer,
                                const struct pvr_tess_draw *draw)
 {
+   const struct pvr_sub_cmd *sub_cmd = cmd_buffer->state.current_sub_cmd;
+
+   /* Split ahead of the compute work that feeds the render. */
+   if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+       pvr_cmd_split_render_for_draw(cmd_buffer) != VK_SUCCESS)
+      return;
+
    pvr_cmd_order_sw_vs_inputs(cmd_buffer);
 
    if (cmd_buffer->state.counted_queries.stats_flags) {
@@ -14230,6 +14312,31 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
          continue;
       }
+
+      /* Per-render state the secondary's part disagrees with: split. */
+      const struct pvr_sub_cmd_gfx *sec_gfx = &sec_sub_cmd->gfx;
+      struct pvr_sub_cmd_gfx *pri_gfx = &primary_sub_cmd->gfx;
+      if (!pri_gfx->multiview_enabled) {
+         bool split = false, keep = false;
+
+         if (sec_gfx->draw_samples && pri_gfx->draw_samples &&
+             sec_gfx->draw_samples != pri_gfx->draw_samples) {
+            split = true;
+         }
+
+         if (split) {
+            result = pvr_cmd_restart_render(cmd_buffer, keep);
+            if (result != VK_SUCCESS)
+               return result;
+
+            primary_sub_cmd = state->current_sub_cmd;
+            pri_gfx = &primary_sub_cmd->gfx;
+            deferred_patched = false;
+         }
+      }
+
+      if (sec_gfx->draw_samples)
+         pri_gfx->draw_samples = sec_gfx->draw_samples;
 
       if (!sec_sub_cmd->gfx.empty_cmd)
          primary_sub_cmd->gfx.empty_cmd = false;

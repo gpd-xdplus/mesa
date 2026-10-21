@@ -394,7 +394,7 @@ static void pvr_physical_device_get_supported_features(
       .sparseResidency8Samples = false,
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false,
-      .variableMultisampleRate = false,
+      .variableMultisampleRate = true,
       .inheritedQueries = false,
 
       /* Vulkan 1.1 */
