@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+#include "pvr_limits.h"
 #include "vk_object.h"
 
 struct pvr_cmd_buffer;
@@ -35,7 +36,7 @@ struct pvr_shader_object {
    uint32_t required_subgroup_size;
 
    uint32_t set_layout_count;
-   VkDescriptorSetLayout set_layouts[8];
+   VkDescriptorSetLayout set_layouts[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t push_range_count;
    VkPushConstantRange push_ranges[8];
 
