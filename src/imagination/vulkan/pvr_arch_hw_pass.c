@@ -1843,6 +1843,12 @@ pvr_can_combine_with_render(const struct pvr_device_info *dev_info,
       return false;
    }
 
+   /* Implicit attachments load from their resolves before their render. */
+   if (ctx->hw_render && ctx->hw_render->subpass_count &&
+       (subpass->mrtss || ctx->subpasses[0].input_subpass->mrtss)) {
+      return false;
+   }
+
    /* Without attachments the draws set the sample count, not the render. */
    if (ctx->hw_render && ctx->hw_render->subpass_count &&
        ctx->subpasses[0].input_subpass->no_attachments !=

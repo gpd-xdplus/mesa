@@ -16,6 +16,7 @@
 
 #include <stdint.h>
 
+#include "util/simple_mtx.h"
 #include "vk_image.h"
 
 #include "pvr_common.h"
@@ -216,6 +217,16 @@ struct pvr_image_view {
    /* Per-plane sample states of a YCbCr view converted in the shader. */
    uint8_t plane_count;
    struct pvr_image_descriptor plane_state[PVR_MAX_PLANE_COUNT];
+
+   /* Implicit 2, 4 and 8 sample attachments of a single-sampled view
+    * rendered multisampled, made on first use.
+    */
+   simple_mtx_t mrtss_mtx;
+   struct {
+      VkImage image;
+      VkDeviceMemory memory;
+      struct pvr_image_view *view;
+   } mrtss[3];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
@@ -245,6 +256,14 @@ void pvr_image_init(struct pvr_device *device,
                     const VkImageCreateInfo *pCreateInfo,
                     struct pvr_image *image);
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
+
+#ifdef PVR_PER_ARCH
+VkResult PVR_PER_ARCH(image_view_get_mrtss)(struct pvr_device *device,
+                                            struct pvr_image_view *iview,
+                                            uint32_t samples,
+                                            struct pvr_image_view **view_out);
+#   define pvr_arch_image_view_get_mrtss PVR_PER_ARCH(image_view_get_mrtss)
+#endif
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
 struct AHardwareBuffer;
