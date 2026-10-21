@@ -196,7 +196,7 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
 
    sampler->border_alt_table_index =
       sampler->vk.border_color == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
-         ? PVR_BORDER_COLOR_TABLE_OPAQUE_BLACK_ALT
+         ? device->border_color_table->opaque_black_alt
          : sampler->border_color_table_index;
 
    pvr_csb_pack (&sampler->descriptor.words[0], TEXSTATE_SAMPLER_WORD0, word) {
