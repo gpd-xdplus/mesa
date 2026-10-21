@@ -1286,6 +1286,52 @@ static nir_def *a2_from_float(nir_builder *b, nir_def *a, bool snorm)
    return nir_f2u32(b, nir_fround_even(b, nir_fmul_imm(b, nir_fsat(b, a), 3.0)));
 }
 
+/* Float image atomics have no MCU op: compare-and-swap until the word holds
+ * the expected value. The first guess is zero, which saves a load.
+ */
+static nir_def *emit_float_image_atomic(nir_builder *b,
+                                        nir_intrinsic_instr *intr,
+                                        nir_def *addr_lo,
+                                        nir_def *addr_hi,
+                                        nir_def *data)
+{
+   assert(intr->def.num_components == 1 && intr->def.bit_size == 32);
+
+   nir_def *init = nir_imm_int(b, 0);
+   nir_loop *loop = nir_push_loop(b);
+   nir_def *xchg;
+   {
+      nir_phi_instr *phi = nir_phi_instr_create(b->shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(phi, nir_def_block(init), init);
+      nir_def *before = &phi->def;
+
+      nir_def *expected =
+         nir_build_alu2(b,
+                        nir_atomic_op_to_alu(nir_intrinsic_atomic_op(intr)),
+                        before,
+                        data);
+      nir_alu_instr *alu = nir_def_as_alu(expected);
+      alu->fp_math_ctrl =
+         nir_op_valid_fp_math_ctrl(alu->op, nir_fp_no_fast_math);
+
+      xchg = nir_global_atomic_swap_pco(
+         b,
+         1,
+         nir_vec4(b, addr_lo, addr_hi, before, expected),
+         .access = nir_intrinsic_access(intr),
+         .atomic_op = nir_atomic_op_cmpxchg);
+
+      nir_break_if(b, nir_ieq(b, xchg, before));
+      nir_phi_instr_add_src(phi, nir_loop_last_block(loop), xchg);
+      b->cursor = nir_before_block(nir_loop_first_block(loop));
+      nir_builder_instr_insert(b, &phi->instr);
+   }
+   nir_pop_loop(b, loop);
+
+   return xchg;
+}
+
 static bool
 lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -1780,9 +1826,14 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       assert(util_format_is_plain(format));
 
+      const bool float_op = atomic_op == nir_atomic_op_fadd ||
+                            atomic_op == nir_atomic_op_fmin ||
+                            atomic_op == nir_atomic_op_fmax;
+
       /* xchg doesn't care about format/type. */
       assert(util_format_is_pure_integer(format) ||
-             atomic_op == nir_atomic_op_xchg);
+             atomic_op == nir_atomic_op_xchg ||
+             (float_op && util_format_is_float(format)));
 
       assert(util_format_get_nr_components(format) == 1);
       assert(util_format_get_blockwidth(format) == 1);
@@ -1931,6 +1982,18 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       }
 
       nir_def *dma_data = intr->src[3].ssa;
+
+      if (float_op) {
+         nir_def *atomic =
+            emit_float_image_atomic(b, intr, addr_lo, addr_hi, dma_data);
+         nir_def_rewrite_uses(&intr->def, atomic);
+         nir_instr_remove(&intr->instr);
+
+         if (image_desc_has_nonatomic_io(b->shader, desc_set, binding))
+            nir_dma_flush_pco(b, addr);
+
+         return true;
+      }
 
       nir_def *addr_data = nir_vec3(b, addr_lo, addr_hi, dma_data);
 
