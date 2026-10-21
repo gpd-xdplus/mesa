@@ -1152,7 +1152,8 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
        * bias factor of 1.0 equates to 1 ULP of increase to the depth value.
        */
       value.dbias_is_int = PVR_HAS_ENHANCEMENT(dev_info, 42307) &&
-                           pvr_zls_format_type_is_int(job->ds.zls_format);
+                           (pvr_zls_format_type_is_int(job->ds.zls_format) ||
+                            job->dbias_is_int);
 
       if (PVR_HAS_FEATURE(dev_info, gpu_multicore_support) &&
           PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format)) {
