@@ -1060,6 +1060,15 @@ bool PVR_PER_ARCH(border_color_view_needs_alt)(VkFormat view_format)
    if (!tex_format_is_supported(tex_format))
       return false;
 
+   /* The alternate entry holds only the A8 and VK 4444 slots; compressed
+    * codes overlap the uncompressed ones. */
+   if (vk_format_is_compressed(view_format))
+      return false;
+   if (tex_format != PVR_PER_ARCH(get_tex_format)(VK_FORMAT_A8_UNORM) &&
+       tex_format != PVR_PER_ARCH(get_tex_format)(VK_FORMAT_A4R4G4B4_UNORM_PACK16) &&
+       tex_format != PVR_PER_ARCH(get_tex_format)(VK_FORMAT_A4B4G4R4_UNORM_PACK16))
+      return false;
+
    const uint8_t a_view = pvr_get_format_swizzle_for_tpu(
       vk_format_description(view_format))[3];
    const uint8_t a_slot = util_format_description(
