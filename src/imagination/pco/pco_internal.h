@@ -24,6 +24,7 @@
 #include "util/hash_table.h"
 #include "util/macros.h"
 #include "util/list.h"
+#include "util/simple_mtx.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
@@ -51,6 +52,10 @@ typedef struct _pco_ctx {
 
    /** Address of the compare-and-swap lock words, or 0. */
    uint64_t cas_lock_addr;
+
+   /** Software fp64 library, built on first use under fp64_lock. */
+   nir_shader *fp64_lib;
+   simple_mtx_t fp64_lock;
 } pco_ctx;
 
 void pco_setup_spirv_options(
@@ -1886,6 +1891,7 @@ bool pco_nir_lower_algebraic_late(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
 bool pco_nir_lower_alu(nir_shader *shader);
 bool pco_nir_lower_small_conversions(nir_shader *shader);
+bool pco_nir_lower_fp64(nir_shader *shader, pco_ctx *ctx);
 bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_blend_sop(nir_shader *shader,
