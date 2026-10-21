@@ -528,6 +528,14 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
    const struct util_format_description *desc;
    VkFormatFeatureFlags2 flags = 0;
 
+   /* 64-bit channels are fetched raw, two dwords each; nothing else reads them. */
+   if (vk_format_is_color(vk_format) &&
+       vk_format_get_component_bits(vk_format, UTIL_FORMAT_COLORSPACE_RGB, 0) ==
+          64 &&
+       vk_format_description(vk_format)->layout == UTIL_FORMAT_LAYOUT_PLAIN) {
+      return VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+   }
+
    const struct pvr_format *pvr_format = pvr_get_format(pdevice, vk_format);
    if (!pvr_format)
       return 0;
