@@ -2155,6 +2155,9 @@ static void pvr_init_descriptors(pco_data *data,
                                  struct vk_pipeline_layout *layout)
 {
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
+      if (!layout->set_layouts[desc_set])
+         continue;
+
       const struct pvr_descriptor_set_layout *set_layout =
          vk_to_pvr_descriptor_set_layout(layout->set_layouts[desc_set]);
       pco_descriptor_set_data *desc_set_data =
@@ -2283,6 +2286,9 @@ static void pvr_setup_descriptors(pco_data *data,
 
    /* Allocate shareds for the dynamic descriptors. */
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
+      if (!layout->set_layouts[desc_set])
+         continue;
+
       const struct pvr_descriptor_set_layout *set_layout =
          vk_to_pvr_descriptor_set_layout(layout->set_layouts[desc_set]);
       const unsigned desc_set_dynamic_size_dw =
@@ -2336,6 +2342,9 @@ static void pvr_setup_descriptors(pco_data *data,
 
    /* Allocate shareds for the descriptors. */
    for (unsigned desc_set = 0; desc_set < layout->set_count; ++desc_set) {
+      if (!layout->set_layouts[desc_set])
+         continue;
+
       const struct pvr_descriptor_set_layout *set_layout =
          vk_to_pvr_descriptor_set_layout(layout->set_layouts[desc_set]);
       const unsigned desc_set_size_dw = set_layout->size / sizeof(uint32_t);
