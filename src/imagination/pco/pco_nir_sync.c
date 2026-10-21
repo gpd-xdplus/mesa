@@ -474,17 +474,15 @@ static void sg_store(nir_builder *b, nir_deref_instr *deref, nir_def *value)
 }
 
 static nir_def *
-lower_read_invocation(nir_builder *b,
-                      nir_intrinsic_instr *intr,
-                      struct subgroup_state *state)
+read_invocation_32(nir_builder *b,
+                   nir_def *value,
+                   nir_def *invoc,
+                   struct subgroup_state *state)
 {
    nir_def *subgroup_id =
       nir_udiv_imm(b,
                    nir_load_local_invocation_index(b),
                    ROGUE_MAX_INSTANCES_PER_TASK);
-
-   nir_def *value = intr->src[0].ssa;
-   nir_def *invoc = intr->src[1].ssa;
 
    nir_variable *var = subgroup_var(b->shader, state, false);
    nir_deref_instr *deref = nir_build_deref_var(b, var);
@@ -500,6 +498,25 @@ lower_read_invocation(nir_builder *b,
 
    /* Retrieve the value. */
    return nir_load_deref(b, deref);
+}
+
+static nir_def *
+lower_read_invocation(nir_builder *b,
+                      nir_intrinsic_instr *intr,
+                      struct subgroup_state *state)
+{
+   nir_def *value = intr->src[0].ssa;
+   nir_def *invoc = intr->src[1].ssa;
+
+   if (value->bit_size != 64)
+      return read_invocation_32(b, value, invoc, state);
+
+   /* The slots hold words: move 64-bit values in halves. */
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, value);
+   nir_def *hi = nir_unpack_64_2x32_split_y(b, value);
+   return nir_pack_64_2x32_split(b,
+                                 read_invocation_32(b, lo, invoc, state),
+                                 read_invocation_32(b, hi, invoc, state));
 }
 
 static nir_def *ballot_slot(nir_builder *b)
