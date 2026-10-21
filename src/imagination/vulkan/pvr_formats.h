@@ -321,10 +321,13 @@ pvr_vk_format_get_common_color_channel_count(VkFormat src_format,
    return count;
 }
 
-/* A plain colour format whose texel size has a raw copy format. */
+/* A plain colour format whose texel size has a raw copy format. A format
+ * without a pipe format, like R12X4G12X4B12X4A12X4, has no texel size.
+ */
 static inline bool pvr_format_is_raw_copyable(VkFormat vk_format)
 {
-   if (!vk_format_is_color(vk_format) || vk_format_is_compressed(vk_format) ||
+   if (vk_format_to_pipe_format(vk_format) == PIPE_FORMAT_NONE ||
+       !vk_format_is_color(vk_format) || vk_format_is_compressed(vk_format) ||
        vk_format_get_ycbcr_info(vk_format) ||
        vk_format_description(vk_format)->layout != UTIL_FORMAT_LAYOUT_PLAIN)
       return false;

@@ -347,12 +347,9 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
    if (pvr_ycbcr_format_is_sw(vk_format))
       return pvr_get_ycbcr_format_features2(pdevice, vk_format);
 
-   /* X6/X4 formats: sampled and copied, never rendered or stored to. The
-    * 64-bit 4PACK16 copies wrongly.
-    */
+   /* X6/X4 formats: sampled and copied, never rendered or stored to. */
    const VkFormat view_format = pvr_ycbcr_plane_view_format(vk_format);
-   if (view_format != vk_format && pvr_format_is_raw_copyable(vk_format) &&
-       vk_format != VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16) {
+   if (view_format != vk_format && pvr_format_is_raw_copyable(vk_format)) {
       return pvr_get_image_format_features2(pdevice, view_format, vk_tiling) &
              (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
               VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
