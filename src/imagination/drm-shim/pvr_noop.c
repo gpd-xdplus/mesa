@@ -4,8 +4,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <errno.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "common/pvr_device_info.h"
@@ -14,6 +17,7 @@
 #include "hwdef/rogue_hw_utils.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
+#include "util/u_dynarray.h"
 
 #define DEFAULT_DEVICE_BVNC PVR_BVNC_PACK(36, 53, 104, 796)
 static struct pvr_device_info device_info;
@@ -436,14 +440,119 @@ pvr_ioctl_get_bo_mmap_offset(int fd, UNUSED unsigned long request, void *arg)
 
 #define PVR_IOC_NR(_name) (_IOC_NR(DRM_IOCTL_PVR_##_name) - DRM_COMMAND_BASE)
 
+/* Device VM mappings, kept with the kernel's rules: a map replaces what
+ * it overlaps, splitting mappings at its edges; an unmap names one exactly.
+ */
+struct pvr_shim_vm_mapping {
+   int fd;
+   uint64_t addr;
+   uint64_t size;
+};
+
+static struct util_dynarray vm_mappings;
+
+#define PVR_SHIM_PAGE_SIZE 4096U
+
+static int
+pvr_shim_vm_fail(int err, const char *what, uint64_t addr, uint64_t size)
+{
+   fprintf(stderr,
+           "PVR_SHIM: %s 0x%" PRIx64 " + 0x%" PRIx64 "\n",
+           what,
+           addr,
+           size);
+   errno = err;
+   return -1;
+}
+
+static int pvr_ioctl_vm_map(int fd, UNUSED unsigned long request, void *arg)
+{
+   struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
+   struct drm_pvr_ioctl_vm_map_args *args = arg;
+   const uint64_t end = args->device_addr + args->size;
+   struct pvr_shim_vm_mapping new_map = { fd, args->device_addr, args->size };
+   struct util_dynarray kept;
+   struct shim_bo *bo;
+
+   if (!args->size || ((args->device_addr | args->size | args->offset) &
+                       (PVR_SHIM_PAGE_SIZE - 1))) {
+      return pvr_shim_vm_fail(EINVAL,
+                              "unaligned map",
+                              args->device_addr,
+                              args->size);
+   }
+
+   bo = drm_shim_bo_lookup(shim_fd, args->handle);
+   if (!bo)
+      return pvr_shim_vm_fail(EINVAL,
+                              "map of no bo",
+                              args->device_addr,
+                              args->size);
+
+   if (args->offset + args->size > bo->size) {
+      drm_shim_bo_put(bo);
+      return pvr_shim_vm_fail(EINVAL,
+                              "map past bo",
+                              args->device_addr,
+                              args->size);
+   }
+   drm_shim_bo_put(bo);
+
+   util_dynarray_init(&kept, NULL);
+   util_dynarray_foreach (&vm_mappings, struct pvr_shim_vm_mapping, m) {
+      const uint64_t m_end = m->addr + m->size;
+
+      if (m->fd != fd || m_end <= args->device_addr || m->addr >= end) {
+         util_dynarray_append(&kept, *m);
+         continue;
+      }
+
+      if (m->addr < args->device_addr) {
+         struct pvr_shim_vm_mapping head = { fd,
+                                             m->addr,
+                                             args->device_addr - m->addr };
+         util_dynarray_append(&kept, head);
+      }
+
+      if (m_end > end) {
+         struct pvr_shim_vm_mapping tail = { fd, end, m_end - end };
+         util_dynarray_append(&kept, tail);
+      }
+   }
+
+   util_dynarray_append(&kept, new_map);
+   util_dynarray_fini(&vm_mappings);
+   vm_mappings = kept;
+
+   return 0;
+}
+
+static int pvr_ioctl_vm_unmap(int fd, UNUSED unsigned long request, void *arg)
+{
+   struct drm_pvr_ioctl_vm_unmap_args *args = arg;
+
+   util_dynarray_foreach (&vm_mappings, struct pvr_shim_vm_mapping, m) {
+      if (m->fd == fd && m->addr == args->device_addr &&
+          m->size == args->size) {
+         *m = util_dynarray_pop(&vm_mappings, struct pvr_shim_vm_mapping);
+         return 0;
+      }
+   }
+
+   return pvr_shim_vm_fail(ENOENT,
+                           "no mapping at",
+                           args->device_addr,
+                           args->size);
+}
+
 static ioctl_fn_t driver_ioctls[] = {
    [PVR_IOC_NR(DEV_QUERY)] = pvr_ioctl_dev_query,
    [PVR_IOC_NR(CREATE_BO)] = pvr_ioctl_create_bo,
    [PVR_IOC_NR(GET_BO_MMAP_OFFSET)] = pvr_ioctl_get_bo_mmap_offset,
    [PVR_IOC_NR(CREATE_VM_CONTEXT)] = pvr_ioctl_noop,
    [PVR_IOC_NR(DESTROY_VM_CONTEXT)] = pvr_ioctl_noop,
-   [PVR_IOC_NR(VM_MAP)] = pvr_ioctl_noop,
-   [PVR_IOC_NR(VM_UNMAP)] = pvr_ioctl_noop,
+   [PVR_IOC_NR(VM_MAP)] = pvr_ioctl_vm_map,
+   [PVR_IOC_NR(VM_UNMAP)] = pvr_ioctl_vm_unmap,
    [PVR_IOC_NR(CREATE_CONTEXT)] = pvr_ioctl_noop,
    [PVR_IOC_NR(DESTROY_CONTEXT)] = pvr_ioctl_noop,
    [PVR_IOC_NR(CREATE_FREE_LIST)] = pvr_ioctl_noop,
@@ -539,6 +648,7 @@ static void drm_shim_driver_fini(void)
 {
    free(enhancements);
    free(quirks);
+   util_dynarray_fini(&vm_mappings);
 }
 
 void drm_shim_driver_init(void)
