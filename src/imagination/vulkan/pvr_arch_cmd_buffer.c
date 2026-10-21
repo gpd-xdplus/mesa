@@ -3686,11 +3686,16 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
                      pBindDescriptorSetsInfo->pDescriptorSets[u]);
       unsigned desc_set = u + pBindDescriptorSetsInfo->firstSet;
 
+      /* Independent-set layouts may leave the slot empty. */
       const struct pvr_descriptor_set_layout *set_layout =
-         vk_to_pvr_descriptor_set_layout(
-            pipeline_layout->set_layouts[desc_set]);
+         pipeline_layout->set_layouts[desc_set]
+            ? vk_to_pvr_descriptor_set_layout(
+                 pipeline_layout->set_layouts[desc_set])
+            : set ? set->layout : NULL;
+      const unsigned dynamic_buffer_count =
+         set && set_layout ? set_layout->dynamic_buffer_count : 0;
 
-      for (unsigned u = 0; u < set_layout->dynamic_buffer_count; ++u) {
+      for (unsigned u = 0; u < dynamic_buffer_count; ++u) {
          set->dynamic_buffers[u].offset =
             has_dyn_offs ? pBindDescriptorSetsInfo->pDynamicOffsets[dyn_off++]
                          : 0;
@@ -6635,49 +6640,27 @@ static VkResult pvr_setup_descriptor_mappings_for(
                                 data->common.preamble_offset).addr;
    }
 
-   unsigned buffer = 0;
+   /* The sets and dynamic descriptors go in last: over the program's DMA
+    * slots they are merged, the dynamic ones first.
+    */
+   uint32_t set_mask = 0;
+   uint32_t dynamic_mask = 0;
    for (unsigned desc_set = 0; desc_set < layout->set_count; desc_set++) {
       const pco_descriptor_set_data *desc_set_data =
          &data->common.desc_sets[desc_set];
-      const pco_range *desc_set_range = &desc_set_data->range;
-      const pco_range *desc_set_dynamic_range = &desc_set_data->dynamic_range;
 
       /* If the descriptor set isn't for this stage or is unused, skip it. */
       if (!desc_set_data->used)
          continue;
 
-      if (desc_set_range->count) {
-         args.buffer[buffer].addr = desc_state->sets[desc_set]->dev_addr.addr;
-         args.buffer[buffer].start = desc_set_range->start;
-         args.buffer[buffer].count = desc_set_range->count;
-         buffer++;
-      }
+      if (desc_set_data->range.count)
+         set_mask |= BITFIELD_BIT(desc_set);
 
-      if (desc_set_dynamic_range->count) {
-         const struct pvr_descriptor_set *descriptor_set;
-         struct pvr_suballoc_bo *dynamic_desc_bo;
-
-         assert(desc_set < PVR_MAX_DESCRIPTOR_SETS);
-
-         descriptor_set = desc_state->sets[desc_set];
-         assert(descriptor_set);
-
-         result = pvr_arch_cmd_buffer_upload_general(
-            cmd_buffer,
-            descriptor_set->dynamic_buffers,
-            desc_set_dynamic_range->count * sizeof(uint32_t),
-            &dynamic_desc_bo);
-
-         if (result != VK_SUCCESS)
-            return result;
-
-         args.buffer[buffer].addr = dynamic_desc_bo->dev_addr.addr;
-         args.buffer[buffer].start = desc_set_dynamic_range->start;
-         args.buffer[buffer].count = desc_set_dynamic_range->count;
-         buffer++;
-      }
+      if (desc_set_data->dynamic_range.count)
+         dynamic_mask |= BITFIELD_BIT(desc_set);
    }
 
+   unsigned buffer = 0;
    if (data->common.push_consts.range.count) {
       /* Handle running with undefined push constants. */
       if (!state->push_consts[stage].dev_addr.addr) {
@@ -7094,6 +7077,120 @@ static VkResult pvr_setup_descriptor_mappings_for(
       args.buffer[buffer].start = data->cs.shmem.start;
       args.buffer[buffer].count = sizeof(uint64_t) / sizeof(uint32_t);
       buffer++;
+   }
+
+   const unsigned max_buffers = PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS;
+   const bool merge_dynamic =
+      util_bitcount(dynamic_mask) > 1 &&
+      buffer + util_bitcount(set_mask) + util_bitcount(dynamic_mask) >
+         max_buffers;
+   const bool merge_sets =
+      util_bitcount(set_mask) > 1 &&
+      buffer + util_bitcount(set_mask) +
+            (merge_dynamic ? 1 : util_bitcount(dynamic_mask)) >
+         max_buffers;
+
+   for (unsigned dynamic = 0; dynamic < 2; dynamic++) {
+      const uint32_t mask = dynamic ? dynamic_mask : set_mask;
+      const bool merge = dynamic ? merge_dynamic : merge_sets;
+
+      if (!mask)
+         continue;
+
+      if (merge) {
+         /* Each set's range sits at its shared offset from the first; the
+          * merged sets are read now, which an update-after-bind would miss.
+          */
+         const unsigned first = ffs(mask) - 1;
+         const unsigned last = util_last_bit(mask) - 1;
+         const pco_descriptor_set_data *first_data =
+            &data->common.desc_sets[first];
+         const pco_descriptor_set_data *last_data =
+            &data->common.desc_sets[last];
+         const pco_range *first_range =
+            dynamic ? &first_data->dynamic_range : &first_data->range;
+         const pco_range *last_range =
+            dynamic ? &last_data->dynamic_range : &last_data->range;
+         const uint32_t base = first_range->start;
+         const uint32_t count =
+            last_range->start + last_range->count - first_range->start;
+         struct pvr_suballoc_bo *sets_bo;
+
+         result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                     NULL,
+                                                     PVR_DW_TO_BYTES(count),
+                                                     &sets_bo);
+         if (result != VK_SUCCESS)
+            return result;
+
+         uint8_t *map = pvr_bo_suballoc_get_map_addr(sets_bo);
+         memset(map, 0, PVR_DW_TO_BYTES(count));
+
+         u_foreach_bit (desc_set, mask) {
+            const pco_descriptor_set_data *set_data =
+               &data->common.desc_sets[desc_set];
+            const pco_range *range =
+               dynamic ? &set_data->dynamic_range : &set_data->range;
+            const struct pvr_descriptor_set *set = desc_state->sets[desc_set];
+
+            if (!set)
+               continue;
+
+            const void *src = dynamic ? (const void *)set->dynamic_buffers
+                                      : set->host;
+            const uint32_t set_size =
+               dynamic ? set->layout->dynamic_buffer_count *
+                            sizeof(struct pvr_buffer_descriptor)
+                       : set->size;
+            const uint32_t offset = PVR_DW_TO_BYTES(range->start - base);
+
+            assert(range->start >= base);
+            assert(offset + PVR_DW_TO_BYTES(range->count) <=
+                   PVR_DW_TO_BYTES(count));
+            memcpy(map + offset,
+                   src,
+                   MIN2(set_size, PVR_DW_TO_BYTES(range->count)));
+         }
+
+         assert(buffer < max_buffers);
+         args.buffer[buffer].addr = sets_bo->dev_addr.addr;
+         args.buffer[buffer].start = base;
+         args.buffer[buffer].count = count;
+         buffer++;
+         continue;
+      }
+
+      u_foreach_bit (desc_set, mask) {
+         const pco_descriptor_set_data *set_data =
+            &data->common.desc_sets[desc_set];
+         const struct pvr_descriptor_set *descriptor_set =
+            desc_state->sets[desc_set];
+
+         assert(descriptor_set);
+         assert(buffer < max_buffers);
+
+         if (!dynamic) {
+            args.buffer[buffer].addr = descriptor_set->dev_addr.addr;
+            args.buffer[buffer].start = set_data->range.start;
+            args.buffer[buffer].count = set_data->range.count;
+            buffer++;
+            continue;
+         }
+
+         struct pvr_suballoc_bo *dynamic_desc_bo;
+         result = pvr_arch_cmd_buffer_upload_general(
+            cmd_buffer,
+            descriptor_set->dynamic_buffers,
+            set_data->dynamic_range.count * sizeof(uint32_t),
+            &dynamic_desc_bo);
+         if (result != VK_SUCCESS)
+            return result;
+
+         args.buffer[buffer].addr = dynamic_desc_bo->dev_addr.addr;
+         args.buffer[buffer].start = set_data->dynamic_range.start;
+         args.buffer[buffer].count = set_data->dynamic_range.count;
+         buffer++;
+      }
    }
 
    struct pvr_pds_upload pds_upload;
