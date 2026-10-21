@@ -97,6 +97,19 @@ struct pvr_fragment_shader_state {
 
    struct pvr_varying_state varyings;
 
+   /* The main entry's packed USC task control. */
+   uint32_t doutu[2];
+
+   /* The invocation-counting prologue ahead of the main entry, when the
+    * device can count: its size, and the task's temps and shareds with it.
+    */
+   struct {
+      uint32_t size;
+      uint32_t temps;
+      uint32_t shareds;
+      struct pvr_stage_allocation_descriptor_state descriptor_state;
+   } count;
+
    bool is_passthrough;
 };
 

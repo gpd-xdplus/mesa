@@ -28,6 +28,9 @@ struct pvr_query_pool {
    /* Counters per query when the type is counted by kernels, not hardware. */
    uint32_t value_count;
 
+   /* For pipeline statistics, one counter per bit in bit order. */
+   VkQueryPipelineStatisticFlags pipeline_statistics;
+
    /* Stride of result_buffer to get to the start of the results for the next
     * Phantom.
     */
