@@ -165,6 +165,11 @@ static bool prep_fp64_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
    case nir_op_fisnormal:
    case nir_op_fcanonicalize:
       break;
+   case nir_op_f2f32:
+      if (!nir_is_rounding_mode_rtz(b->shader->info.float_controls_execution_mode,
+                                    32))
+         return false;
+      break;
    default:
       if (!is_odd_fp64_conversion(alu))
          return false;
@@ -220,6 +225,14 @@ static bool prep_fp64_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       /* fp64 denormals are always preserved. */
       res = x;
       break;
+
+   case nir_op_f2f32: {
+      /* The library rounds to nearest: step back toward zero if it rounded away. */
+      nir_def *y = nir_f2f32(b, x);
+      nir_def *away = nir_flt(b, nir_fabs(b, x), nir_fabs(b, nir_f2f64(b, y)));
+      res = nir_bcsel(b, away, nir_iadd_imm(b, y, -1), y);
+      break;
+   }
 
    case nir_op_f2f16:
    case nir_op_f2f16_rtz:
