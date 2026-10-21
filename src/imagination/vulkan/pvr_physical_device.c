@@ -414,7 +414,8 @@ static void pvr_physical_device_get_supported_features(
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,
       .shaderBufferInt64Atomics = true,
-      .shaderSharedInt64Atomics = true,
+      /* Shared 64-bit atomics hang in the global-shared path. */
+      .shaderSharedInt64Atomics = false,
       .shaderFloat16 = true,
       .shaderInt8 = true,
       .descriptorIndexing = false,
