@@ -461,7 +461,7 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
       if (vk_format_is_color(vk_format) &&
           vk_format_get_nr_components(vk_format) == 1 &&
           vk_format_get_blocksizebits(vk_format) == 32 &&
-          vk_format_is_int(vk_format)) {
+          (vk_format_is_int(vk_format) || vk_format == VK_FORMAT_R32_SFLOAT)) {
          flags |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
                   VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
       }
@@ -563,7 +563,7 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
    if (vk_format_is_color(vk_format) &&
        vk_format_get_nr_components(vk_format) == 1 &&
        vk_format_get_blocksizebits(vk_format) == 32 &&
-       vk_format_is_int(vk_format)) {
+       (vk_format_is_int(vk_format) || vk_format == VK_FORMAT_R32_SFLOAT)) {
       flags |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
                VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
    }

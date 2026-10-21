@@ -713,6 +713,9 @@ static void pvr_physical_device_get_supported_features(
       .shaderSharedFloat32AtomicAdd = true,
       .shaderBufferFloat32AtomicMinMax = true,
       .shaderSharedFloat32AtomicMinMax = true,
+      .shaderImageFloat32Atomics = true,
+      .shaderImageFloat32AtomicAdd = true,
+      .shaderImageFloat32AtomicMinMax = true,
 
       /* VK_EXT_shader_demote_to_helper_invocation */
       .shaderDemoteToHelperInvocation = true,
