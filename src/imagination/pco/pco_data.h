@@ -112,6 +112,12 @@ typedef struct _pco_fs_data {
 
    pco_range sample_locations;
 
+   /* Invocation counter address, for the counting prologue. */
+   pco_range stats_addr;
+
+   /* A prologue: no end of its own, it runs into the shader placed after. */
+   bool prologue;
+
    gl_varying_slot view_index_slot;
 
    /** No stage ahead of the fragment shader can pick a layer. */
