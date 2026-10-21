@@ -11429,10 +11429,14 @@ static VkResult pvr_sw_vs_input(struct pvr_cmd_buffer *cmd_buffer,
       if (!indirect)
          offset += (uint64_t)draw->first * index_size_B;
 
-      index_buffer = ib->dev_addr.addr + offset;
-      const uint64_t ib_end = pvr_index_buffer_end(cmd_buffer);
-      if (ib_end > offset) {
-         index_range_el = MIN2((ib_end - offset) / index_size_B, UINT32_MAX);
+      /* An unrolled plain draw has no index buffer; the caller sets it. */
+      if (ib) {
+         index_buffer = ib->dev_addr.addr + offset;
+         const uint64_t ib_end = pvr_index_buffer_end(cmd_buffer);
+         if (ib_end > offset) {
+            index_range_el =
+               MIN2((ib_end - offset) / index_size_B, UINT32_MAX);
+         }
       }
    }
 
