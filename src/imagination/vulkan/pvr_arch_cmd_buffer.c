@@ -3322,8 +3322,36 @@ void PVR_PER_ARCH(CmdBindShadersEXT)(VkCommandBuffer commandBuffer,
    }
 }
 
-/* A pipeline with dynamic vertex input draws through the variant compiled
- * for the current vertex input.
+/* Whether the render's colour formats are those the pipeline was built for,
+ * an attachment past either count being one with no format.
+ */
+static bool
+pvr_cmd_rp_formats_match(const struct pvr_cmd_buffer_state *state,
+                         const struct pvr_graphics_pipeline *pipeline)
+{
+   const uint32_t count =
+      MAX2(pipeline->rp_color_count, state->so_rp.color_count);
+
+   if (!pipeline->rp_dynamic || state->render_pass_info.pass)
+      return true;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const VkFormat p = i < pipeline->rp_color_count
+                            ? pipeline->rp_color_formats[i]
+                            : VK_FORMAT_UNDEFINED;
+      const VkFormat r = i < state->so_rp.color_count
+                            ? state->so_rp.color_formats[i]
+                            : VK_FORMAT_UNDEFINED;
+
+      if (p != r)
+         return false;
+   }
+
+   return true;
+}
+
+/* A pipeline with dynamic vertex input, or bound in a render whose colour
+ * formats differ from its own, draws through a variant compiled for them.
  */
 static bool pvr_cmd_flush_vi_variant(struct pvr_cmd_buffer *cmd_buffer)
 {
@@ -3337,18 +3365,32 @@ static bool pvr_cmd_flush_vi_variant(struct pvr_cmd_buffer *cmd_buffer)
       return true;
 
    if (state->gfx_pipeline != pipeline &&
-       !BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI))
+       !BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI) && !state->so_rp.changed)
       return true;
+
+   state->so_rp.changed = false;
+
+   const bool match = pvr_cmd_rp_formats_match(state, pipeline);
+   if (match && !pipeline->vi_dynamic) {
+      if (state->gfx_pipeline != pipeline) {
+         state->gfx_pipeline = pipeline;
+         state->dirty.gfx_pipeline_binding = true;
+      }
+
+      return true;
+   }
 
    const struct pvr_render_pass *pass =
       state->render_pass_info.dynamic_render ? NULL
                                              : state->render_pass_info.pass;
-   VkResult result =
-      PVR_PER_ARCH(graphics_pipeline_vi_variant)(cmd_buffer->device,
-                                                 pipeline,
-                                                 dyn->vi,
-                                                 pass,
-                                                 &variant);
+   VkResult result = PVR_PER_ARCH(graphics_pipeline_vi_variant)(
+      cmd_buffer->device,
+      pipeline,
+      dyn->vi,
+      pass,
+      state->so_rp.color_count,
+      match ? NULL : state->so_rp.color_formats,
+      &variant);
    if (result != VK_SUCCESS) {
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       return false;
@@ -5681,6 +5723,8 @@ static void pvr_so_record_rendering(struct pvr_cmd_buffer *cmd_buffer,
       VK_FROM_HANDLE(pvr_image_view, iview, info->pStencilAttachment->imageView);
       state->so_rp.stencil_format = iview->vk.format;
    }
+
+   state->so_rp.changed = true;
 }
 
 static void
@@ -5697,6 +5741,7 @@ pvr_so_record_inheritance(struct pvr_cmd_buffer *cmd_buffer,
       state->so_rp.color_formats[i] = info->pColorAttachmentFormats[i];
    state->so_rp.depth_format = info->depthAttachmentFormat;
    state->so_rp.stencil_format = info->stencilAttachmentFormat;
+   state->so_rp.changed = true;
 }
 
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
