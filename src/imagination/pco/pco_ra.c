@@ -74,6 +74,7 @@ typedef struct _pco_ra_ctx {
 
    unsigned temp_alloc_offset;
    unsigned spill_rounds;
+   unsigned peak_live; /* Most values live at once, a lower bound on pressure. */
    unsigned spilled_temps;
 
    pco_ref spill_inst_addr_comps[2];
@@ -101,37 +102,6 @@ static bool vec_has_repeated_ssas(pco_instr *vec)
    }
 
    return false;
-}
-
-static void pco_extend_live_range(pco_ref origin,
-                                  pco_ref current_ref,
-                                  pco_instr *current_instr,
-                                  struct hash_table_u64 *overrides,
-                                  struct live_range *live_ranges)
-{
-   pco_foreach_instr_in_func_from (instr, current_instr) {
-      pco_foreach_instr_src_ssa (psrc, instr) {
-         if (current_ref.val != psrc->val)
-            continue;
-
-         pco_foreach_instr_dest_ssa (pdest, instr) {
-            struct vec_override *override =
-               _mesa_hash_table_u64_search(overrides, pdest->val);
-
-            if (override) {
-               live_ranges[origin.val].end =
-                  MAX2(live_ranges[origin.val].end,
-                       live_ranges[override->ref.val].end);
-               break;
-            }
-
-            live_ranges[origin.val].end =
-               MAX2(live_ranges[origin.val].end, instr->index);
-         }
-
-         break;
-      }
-   }
 }
 
 typedef struct _pco_use {
@@ -794,6 +764,45 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
+   /* Per SSA value, its furthest use by an instruction with a plain dest,
+    * and the overrides its other users write.
+    */
+   unsigned *use_end = rzalloc_array(ra_regs, unsigned, num_ssas);
+   unsigned *ovr_head = ralloc_array(ra_regs, unsigned, num_ssas);
+   memset(ovr_head, 0xff, sizeof(*ovr_head) * num_ssas);
+   struct util_dynarray ovr_uses;
+   util_dynarray_init(&ovr_uses, ra_regs);
+
+   pco_foreach_instr_in_func (instr, func) {
+      unsigned ovr_ref = ~0U;
+      bool plain = false;
+
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         struct vec_override *override =
+            _mesa_hash_table_u64_search(overrides, pdest->val);
+
+         if (override) {
+            ovr_ref = override->ref.val;
+            break;
+         }
+
+         plain = true;
+      }
+
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (plain)
+            use_end[psrc->val] = MAX2(use_end[psrc->val], instr->index);
+
+         if (ovr_ref != ~0U) {
+            const unsigned idx =
+               util_dynarray_num_elements(&ovr_uses, unsigned) / 2;
+            util_dynarray_append(&ovr_uses, ovr_ref);
+            util_dynarray_append(&ovr_uses, ovr_head[psrc->val]);
+            ovr_head[psrc->val] = idx;
+         }
+      }
+   }
+
    /* Extend lifetimes of non-overriden vecs that have comp instructions. */
    pco_foreach_instr_in_func (instr, func) {
       if (instr->op != PCO_OP_COMP)
@@ -815,7 +824,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
       }
 
-      pco_extend_live_range(src_vec, dest, instr, overrides, live_ranges);
+      unsigned end = MAX2(live_ranges[src_vec.val].end, use_end[dest.val]);
+      const unsigned *uses = util_dynarray_begin(&ovr_uses);
+      for (unsigned u = ovr_head[dest.val]; u != ~0U; u = uses[2 * u + 1])
+         end = MAX2(end, live_ranges[uses[2 * u]].end);
+
+      live_ranges[src_vec.val].end = end;
    }
 
    /* Extend lifetimes of vars in loops. */
@@ -867,6 +881,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                 live_ranges);
 
    unsigned num_active = 0;
+   ctx->peak_live = 0;
    for (unsigned i = 0; i < num_live; ++i) {
       const unsigned var0 = by_start[i];
       const struct live_range *lr0 = &live_ranges[var0];
@@ -889,6 +904,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       num_active = kept;
       active[num_active++] = var0;
+      ctx->peak_live = MAX2(ctx->peak_live, num_active);
    }
 
    pco_foreach_instr_in_func_rev (vec, func) {
@@ -981,6 +997,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * rebuilds the whole interference graph.
        */
       unsigned batch = 1u << MIN2(ctx->spill_rounds++ / 2, 10);
+      if (ctx->peak_live > ctx->allocable_temps)
+         batch = MAX2(batch, 2 * (ctx->peak_live - ctx->allocable_temps));
       for (unsigned n = 0; n < batch; ++n) {
          unsigned spill_index = ra_get_best_spill_node(ra_graph);
          if (spill_index == ~0 && !n) {
