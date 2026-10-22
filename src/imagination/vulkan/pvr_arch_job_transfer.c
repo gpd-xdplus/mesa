@@ -1900,6 +1900,21 @@ static bool pvr_int_pbe_pixel_requires_usc_filter(
  * instance rate shaders are used to emulate the filter or to select the
  * specified sample. The sample number is static in the programs.
  */
+
+/* Depth-compatible resolves (D24S8 into X8_D24, D32S8 into D32) keep the
+ * depth bits: min and max compare them the same way. */
+static bool pvr_same_depth_component(VkFormat a, VkFormat b)
+{
+   const bool a24 = a == VK_FORMAT_D24_UNORM_S8_UINT ||
+                    a == VK_FORMAT_X8_D24_UNORM_PACK32;
+   const bool b24 = b == VK_FORMAT_D24_UNORM_S8_UINT ||
+                    b == VK_FORMAT_X8_D24_UNORM_PACK32;
+   const bool a32 = a == VK_FORMAT_D32_SFLOAT || a == VK_FORMAT_D32_SFLOAT_S8_UINT;
+   const bool b32 = b == VK_FORMAT_D32_SFLOAT || b == VK_FORMAT_D32_SFLOAT_S8_UINT;
+
+   return (a24 && b24) || (a32 && b32);
+}
+
 static VkResult pvr_msaa_state(const struct pvr_device_info *dev_info,
                                const struct pvr_transfer_cmd *transfer_cmd,
                                struct pvr_transfer_3d_state *state,
@@ -1966,7 +1981,10 @@ static VkResult pvr_msaa_state(const struct pvr_device_info *dev_info,
             if (!(transfer_cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) &&
                 transfer_cmd->sources[source].surface.vk_format !=
                    transfer_cmd->dst.vk_format &&
-                transfer_cmd->dst.vk_format != VK_FORMAT_S8_UINT) {
+                transfer_cmd->dst.vk_format != VK_FORMAT_S8_UINT &&
+                !pvr_same_depth_component(
+                   transfer_cmd->sources[source].surface.vk_format,
+                   transfer_cmd->dst.vk_format)) {
                return vk_error(transfer_cmd->cmd_buffer,
                                VK_ERROR_FORMAT_NOT_SUPPORTED);
             }
