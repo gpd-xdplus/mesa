@@ -571,6 +571,126 @@ lower_dyn_buffer_desc(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    return true;
 }
 
+/* The TPU takes one texture state per pixel group, so a texture index that
+ * differs within a group cannot index the states directly: branch on each
+ * element of the array instead, each branch with a constant index.
+ */
+#define PCO_NONUNIFORM_MAX_ELEMS 16
+
+static unsigned nonuniform_elems(nir_deref_instr *parent)
+{
+   unsigned n = glsl_type_is_array(parent->type) ? glsl_get_length(parent->type)
+                                                 : 0;
+   return n && n <= PCO_NONUNIFORM_MAX_ELEMS ? n : PCO_NONUNIFORM_MAX_ELEMS;
+}
+
+static nir_deref_instr *nonuniform_deref(nir_src *src)
+{
+   nir_deref_instr *deref = nir_src_as_deref(*src);
+   if (!deref || deref->deref_type != nir_deref_type_array ||
+       nir_src_is_const(deref->arr.index))
+      return NULL;
+
+   return deref;
+}
+
+static void unroll_nonuniform(nir_builder *b,
+                              nir_instr *instr,
+                              nir_deref_instr *deref,
+                              nir_def *def)
+{
+   nir_deref_instr *parent = nir_deref_instr_parent(deref);
+   nir_def *index = deref->arr.index.ssa;
+   unsigned n = nonuniform_elems(parent);
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *res = def ? nir_undef(b, def->num_components, def->bit_size) : NULL;
+
+   for (unsigned e = 0; e < n; e++) {
+      nir_push_if(b, nir_ieq_imm(b, index, e));
+      nir_instr *clone = nir_instr_clone(b->shader, instr);
+      nir_deref_instr *elem = nir_build_deref_array_imm(b, parent, e);
+
+      if (clone->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(clone);
+         tex->texture_non_uniform = false;
+         for (unsigned s = 0; s < tex->num_srcs; s++) {
+            if (tex->src[s].src.ssa == &deref->def)
+               tex->src[s].src = nir_src_for_ssa(&elem->def);
+         }
+      } else {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(clone);
+         nir_intrinsic_set_access(intr,
+                                  nir_intrinsic_access(intr) &
+                                     ~ACCESS_NON_UNIFORM);
+         intr->src[0] = nir_src_for_ssa(&elem->def);
+      }
+
+      nir_builder_instr_insert(b, clone);
+      nir_pop_if(b, NULL);
+
+      if (def) {
+         nir_def *clone_def = clone->type == nir_instr_type_tex
+                                 ? &nir_instr_as_tex(clone)->def
+                                 : &nir_instr_as_intrinsic(clone)->def;
+         res = nir_if_phi(b, clone_def, res);
+      }
+   }
+
+   if (def)
+      nir_def_rewrite_uses(def, res);
+   nir_instr_remove(instr);
+}
+
+static bool unroll_nonuniform_instr(nir_builder *b,
+                                    nir_instr *instr,
+                                    UNUSED void *cb_data)
+{
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (!tex->texture_non_uniform)
+         return false;
+
+      int s = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      nir_deref_instr *deref = s < 0 ? NULL : nonuniform_deref(&tex->src[s].src);
+      if (!deref)
+         return false;
+
+      unroll_nonuniform(b, instr, deref, &tex->def);
+      return true;
+   }
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      break;
+   default:
+      return false;
+   }
+
+   /* Only texel buffers go through the texture state path. */
+   if (!(nir_intrinsic_access(intr) & ACCESS_NON_UNIFORM) ||
+       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
+      return false;
+
+   nir_deref_instr *deref = nonuniform_deref(&intr->src[0]);
+   if (!deref)
+      return false;
+
+   unroll_nonuniform(b,
+                     instr,
+                     deref,
+                     nir_intrinsic_infos[intr->intrinsic].has_dest ? &intr->def
+                                                                   : NULL);
+   return true;
+}
+
 /**
  * \brief Vulkan lowering pass.
  *
@@ -582,6 +702,10 @@ bool pco_nir_lower_vk(nir_shader *shader, pco_data *data)
 {
    bool progress = false;
 
+   progress |= nir_shader_instructions_pass(shader,
+                                            unroll_nonuniform_instr,
+                                            nir_metadata_none,
+                                            NULL);
    progress |= nir_shader_intrinsics_pass(shader,
                                           lower_vk_intr,
                                           nir_metadata_control_flow,
