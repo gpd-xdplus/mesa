@@ -164,6 +164,10 @@ static bool prep_fp64_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
    case nir_op_ldexp:
    case nir_op_fisnormal:
    case nir_op_fcanonicalize:
+   case nir_op_slt:
+   case nir_op_sge:
+   case nir_op_seq:
+   case nir_op_sne:
       break;
    case nir_op_f2f32:
       if (!nir_is_rounding_mode_rtz(b->shader->info.float_controls_execution_mode,
@@ -195,6 +199,20 @@ static bool prep_fp64_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
                      nir_ssa_for_alu_src(b, alu, 1),
                      nir_ssa_for_alu_src(b, alu, 2));
       break;
+
+   /* Set-on-compare: a soft compare and a select of 1.0 or 0.0. */
+   case nir_op_slt:
+   case nir_op_sge:
+   case nir_op_seq:
+   case nir_op_sne: {
+      nir_def *y = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *c = alu->op == nir_op_slt   ? nir_flt(b, x, y)
+                   : alu->op == nir_op_sge ? nir_fge(b, x, y)
+                   : alu->op == nir_op_seq ? nir_feq(b, x, y)
+                                           : nir_fneu(b, x, y);
+      res = nir_b2fN(b, c, dst_bits);
+      break;
+   }
 
    case nir_op_frem: {
       nir_def *y = nir_ssa_for_alu_src(b, alu, 1);
