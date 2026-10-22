@@ -967,34 +967,25 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       unsigned *uses = rzalloc_array_size(ra_regs, sizeof(*uses), num_ssas);
       BITSET_WORD *pinned = rzalloc_array_size(ra_regs, sizeof(BITSET_WORD), BITSET_WORDS(num_ssas));
-      /* Never spillable this round: a second reload or a second spilled def
-       * on one instruction would share the data register. */
-      BITSET_WORD *clash = rzalloc_array_size(ra_regs, sizeof(BITSET_WORD), BITSET_WORDS(num_ssas));
       pco_foreach_instr_in_func (instr, func) {
-         bool src_spill = false, dest_spill = false;
+         bool has_spill = false;
          pco_foreach_instr_src (psrc, instr) {
             if (pco_refs_are_equal(*psrc, ctx->spill_data, true))
-               src_spill = true;
+               has_spill = true;
          }
          pco_foreach_instr_dest (pdest, instr) {
             if (pco_refs_are_equal(*pdest, ctx->spill_data, true))
-               dest_spill = true;
+               has_spill = true;
          }
-         bool has_spill = src_spill || dest_spill;
 
          if (has_spill) {
-            pco_foreach_instr_dest_ssa (pdest, instr) {
+            pco_foreach_instr_dest_ssa (pdest, instr)
                BITSET_SET(pinned, pdest->val);
-               if (dest_spill)
-                  BITSET_SET(clash, pdest->val);
-            }
          }
 
          pco_foreach_instr_src_ssa (psrc, instr) {
             if (has_spill)
                BITSET_SET(pinned, psrc->val);
-            if (src_spill)
-               BITSET_SET(clash, psrc->val);
 
             if (pco_ref_get_chans(*psrc) > 1)
                continue;
@@ -1021,9 +1012,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          if (spill_index == ~0 && !n) {
             /* Everything left shares an instruction with a spill. */
             for (unsigned u = 0; u < num_ssas; ++u)
-               ra_set_node_spill_cost(ra_graph, u,
-                                      BITSET_TEST(clash, u) ? -1.0f
-                                                            : (float)uses[u]);
+               ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
             spill_index = ra_get_best_spill_node(ra_graph);
          }
 
