@@ -1673,9 +1673,6 @@ __fround64(uint64_t __a)
 
    if (unbiasedExp < 20) {
       if (unbiasedExp < 0) {
-         if ((aHi & 0x80000000u) != 0u && aLo == 0u) {
-            return 0ul;
-         }
          aHi &= 0x80000000u;
          if ((a.y & 0x000FFFFFu) == 0u && a.x == 0u) {
             aLo = 0u;
