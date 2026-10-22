@@ -1632,7 +1632,7 @@ __ftrunc64(uint64_t __a)
    zHi = maskHi & a.y;
 
    zLo = mix(zLo, 0u, unbiasedExp < 0);
-   zHi = mix(zHi, 0u, unbiasedExp < 0);
+   zHi = mix(zHi, a.y & 0x80000000u, unbiasedExp < 0);
    zLo = mix(zLo, a.x, unbiasedExp > 52);
    zHi = mix(zHi, a.y, unbiasedExp > 52);
    return packUint2x32(uvec2(zLo, zHi));
