@@ -5075,7 +5075,6 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
                                    nir_shaders[MESA_SHADER_FRAGMENT]);
       }
 
-      if (stage == MESA_SHADER_VERTEX)
       /* A vertex shader alone captures through the hardware, unless its
        * position is converted for the viewport after the capture. */
       if (!tess && !gs_api && stage == MESA_SHADER_VERTEX &&

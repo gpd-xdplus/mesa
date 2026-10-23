@@ -7,18 +7,27 @@
 #include "compiler/shader_enums.h"
 
 /* Counter-based queries: `values` u32 counters per query, then availability
- * in a separate array.
+ * in a separate array. Hardware counters, when given, sit `hw_stride` words
+ * apart and are added to the first `hw_values` counters.
  */
 KERNEL(1)
 cs_query_reset(global uint32_t *results,
                global uint32_t *availability,
+               global uint32_t *hw,
                uint32_t first,
                uint32_t count,
-               uint32_t values)
+               uint32_t values,
+               uint32_t hw_stride,
+               uint32_t hw_values)
 {
    for (uint32_t q = first; q < first + count; ++q) {
       for (uint32_t v = 0; v < values; ++v)
          results[q * values + v] = 0;
+
+      if (hw) {
+         for (uint32_t v = 0; v < hw_values; ++v)
+            hw[q * hw_stride + v] = 0;
+      }
 
       availability[q] = 0;
    }
@@ -27,12 +36,15 @@ cs_query_reset(global uint32_t *results,
 KERNEL(1)
 cs_query_copy(constant uint32_t *results,
               constant uint32_t *availability,
+              constant uint32_t *hw,
               uint64_t dst,
               uint64_t stride,
               uint32_t first,
               uint32_t count,
               uint32_t values,
-              uint32_t flags)
+              uint32_t flags,
+              uint32_t hw_stride,
+              uint32_t hw_values)
 {
    for (uint32_t i = 0; i < count; ++i) {
       uint32_t q = first + i;
@@ -40,8 +52,14 @@ cs_query_copy(constant uint32_t *results,
       uintptr_t out = dst + i * stride;
 
       if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
-         for (uint32_t v = 0; v < values; ++v)
-            vk_write_query(out, v, flags, results[q * values + v]);
+         for (uint32_t v = 0; v < values; ++v) {
+            uint32_t value = results[q * values + v];
+
+            if (hw && v < hw_values)
+               value += hw[q * hw_stride + v];
+
+            vk_write_query(out, v, flags, value);
+         }
       }
 
       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)

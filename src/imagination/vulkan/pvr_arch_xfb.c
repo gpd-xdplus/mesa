@@ -894,14 +894,26 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
                                     pCounterBuffers,
                                     pCounterBufferOffsets);
 
-   if (state->gfx_pipeline &&
-       state->gfx_pipeline->shader_state.xfb_shader_state.varying_count) {
-      xfb_state->is_active = true;
-      xfb_state->output_primitive_vertex_count =
-         pvr_get_output_primitive_vertex_count(
-            cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology);
-      pvr_xfb_start(cmd_buffer);
-   }
+   xfb_state->begun = true;
+}
+
+/* Starts the hardware capture at the first draw whose pipeline captures
+ * through it.
+ */
+void PVR_PER_ARCH(xfb_draw_start)(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_cmd_buffer_xfb_state *xfb_state = &state->xfb_state;
+
+   if (!xfb_state->begun || xfb_state->is_active ||
+       !state->gfx_pipeline->shader_state.xfb_shader_state.varying_count)
+      return;
+
+   xfb_state->is_active = true;
+   xfb_state->output_primitive_vertex_count =
+      pvr_get_output_primitive_vertex_count(
+         cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology);
+   pvr_xfb_start(cmd_buffer);
 }
 
 void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
@@ -919,8 +931,10 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   xfb_state->begun = false;
+
    /* Poly captures ran as compute ahead of the render: no split needed. */
-   if (state->xfb.used) {
+   if (!xfb_state->is_active) {
       PVR_PER_ARCH(cmd_poly_xfb_end)(commandBuffer,
                                      firstCounterBuffer,
                                      counterBufferCount,
