@@ -3633,7 +3633,7 @@ pvr_cmd_push_descriptor_set(struct pvr_cmd_buffer *cmd_buffer,
 
    desc_state->sets[info->set] = &push_set->instantiate_set;
    PVR_PER_ARCH(push_descriptor_set_update)(push_set, layout, info->descriptorWriteCount,
-                                            info->pDescriptorWrites, &device->pdevice->dev_info);
+                                            info->pDescriptorWrites, device);
 }
 
 static void
@@ -3657,7 +3657,7 @@ pvr_cmd_push_descriptor_set_template(struct pvr_cmd_buffer *cmd_buffer,
    desc_state->sets[info->set] = &push_set->instantiate_set;
 
    PVR_PER_ARCH(push_descriptor_set_update_template)(push_set, layout, info,
-                                                     &device->pdevice->dev_info);
+                                                     device);
 }
 
 void PVR_PER_ARCH(CmdPushDescriptorSet2KHR)(VkCommandBuffer commandBuffer,
@@ -10119,7 +10119,7 @@ static void pvr_cmd_split_geom_kick(struct pvr_cmd_buffer *cmd_buffer,
    gfx->kick_fetched.count = 0;
    gfx->kick_fetched.overflow = false;
 
-   if (pvr_cmd_buffer_emit_ppp_state(cmd_buffer, csb) != VK_SUCCESS ||
+   if (pvr_cmd_buffer_emit_ppp_state(cmd_buffer, csb, false) != VK_SUCCESS ||
        pvr_arch_csb_emit_terminate(csb) != VK_SUCCESS)
       return;
 
@@ -10163,8 +10163,10 @@ static void pvr_captured_add(struct pvr_captured_ranges *ranges,
  */
 static void pvr_cmd_note_capture(struct pvr_cmd_buffer *cmd_buffer)
 {
-   const struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_sub_cmd_gfx *gfx = &state->current_sub_cmd->gfx;
+
+   state->xfb.used |= state->xfb.active;
 
    if (PVR_IS_DEBUG_SET(NO_XFB_KICK) || !state->xfb.active ||
        gfx->control_stream.stream_type != PVR_CMD_STREAM_TYPE_GRAPHICS ||
@@ -10313,7 +10315,7 @@ static void pvr_cmd_order_sw_vs_inputs(struct pvr_cmd_buffer *cmd_buffer)
 }
 
 static VkResult
-pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
+pvr_cmd_buffer_insert_mid_frag_barrier_event_images(struct pvr_cmd_buffer *cmd_buffer,
                                              uint32_t src_stage_mask,
                                              uint32_t dst_stage_mask,
                                              bool to_images);
@@ -10329,7 +10331,7 @@ static VkResult pvr_cmd_restart_render(struct pvr_cmd_buffer *cmd_buffer,
    VkResult result;
 
    if (keep) {
-      return pvr_cmd_buffer_insert_mid_frag_barrier_event(
+      return pvr_cmd_buffer_insert_mid_frag_barrier_event_images(
          cmd_buffer,
          PVR_PIPELINE_STAGE_FRAG_BIT,
          PVR_PIPELINE_STAGE_FRAG_BIT,
@@ -13845,7 +13847,8 @@ void PVR_PER_ARCH(CmdEndConditionalRenderingEXT)(VkCommandBuffer commandBuffer)
    Transform feedback
  ******************************************************************************/
 
-void PVR_PER_ARCH(CmdBindTransformFeedbackBuffersEXT)(
+/* The poly capture path behind the entry point in pvr_arch_xfb.c. */
+void PVR_PER_ARCH(cmd_poly_xfb_bind)(
    VkCommandBuffer commandBuffer,
    uint32_t firstBinding,
    uint32_t bindingCount,
@@ -13856,7 +13859,6 @@ void PVR_PER_ARCH(CmdBindTransformFeedbackBuffersEXT)(
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
 
-   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(pvr_buffer, buffer, pBuffers[i]);
@@ -13892,7 +13894,8 @@ static void pvr_xfb_counters(uint64_t counters[static PVR_MAX_XFB_BUFFERS],
    }
 }
 
-void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
+/* The poly capture path behind the entry point in pvr_arch_xfb.c. */
+void PVR_PER_ARCH(cmd_poly_xfb_begin)(
    VkCommandBuffer commandBuffer,
    uint32_t firstCounterBuffer,
    uint32_t counterBufferCount,
@@ -13903,7 +13906,6 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    uint64_t counters[PVR_MAX_XFB_BUFFERS];
 
-   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (pvr_tess_alloc(cmd_buffer,
                       PVR_MAX_XFB_BUFFERS * sizeof(uint32_t),
@@ -13931,9 +13933,11 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
                                    sizeof(args));
 
    state->xfb.active = true;
+   state->xfb.used = false;
 }
 
-void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
+/* The poly capture path behind the entry point in pvr_arch_xfb.c. */
+void PVR_PER_ARCH(cmd_poly_xfb_end)(
    VkCommandBuffer commandBuffer,
    uint32_t firstCounterBuffer,
    uint32_t counterBufferCount,
@@ -13944,7 +13948,6 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    uint64_t counters[PVR_MAX_XFB_BUFFERS];
 
-   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    state->xfb.active = false;
 
@@ -13971,18 +13974,6 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
                                    CS_XFB_END,
                                    &args,
                                    sizeof(args));
-}
-
-void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
-                                               uint32_t instanceCount,
-                                               uint32_t firstInstance,
-                                               VkBuffer counterBuffer,
-                                               VkDeviceSize counterBufferOffset,
-                                               uint32_t counterOffset,
-                                               uint32_t vertexStride)
-{
-   /* Not reachable: transformFeedbackDraw is not advertised. */
-   UNREACHABLE("vkCmdDrawIndirectByteCountEXT");
 }
 
 void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
@@ -15115,8 +15106,8 @@ static bool pvr_is_stencil_store_load_needed(
    return false;
 }
 
-VkResult
-PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cmd_buffer,
+static VkResult
+pvr_cmd_buffer_insert_mid_frag_barrier_event_images(struct pvr_cmd_buffer *cmd_buffer,
                                              uint32_t src_stage_mask,
                                              uint32_t dst_stage_mask,
                                              bool to_images)
@@ -15188,6 +15179,17 @@ PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cm
    return VK_SUCCESS;
 }
 
+VkResult
+PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(struct pvr_cmd_buffer *cmd_buffer,
+                                             uint32_t src_stage_mask,
+                                             uint32_t dst_stage_mask)
+{
+   return pvr_cmd_buffer_insert_mid_frag_barrier_event_images(cmd_buffer,
+                                                              src_stage_mask,
+                                                              dst_stage_mask,
+                                                              false);
+}
+
 static bool pvr_dep_writes_ds_for_ia(VkAccessFlags2 src, VkAccessFlags2 dst)
 {
    const VkAccessFlags2 ds_write =
@@ -15244,7 +15246,7 @@ pvr_dynamic_render_barrier(struct pvr_cmd_buffer *cmd_buffer,
             dr_info->hw_render.sample_count > 1;
 
    if (color && !gfx->multiview_enabled) {
-      if (pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
+      if (pvr_cmd_buffer_insert_mid_frag_barrier_event_images(cmd_buffer,
                                                        PVR_PIPELINE_STAGE_FRAG_BIT,
                                                        PVR_PIPELINE_STAGE_FRAG_BIT,
                                                        true) !=
@@ -15255,7 +15257,7 @@ pvr_dynamic_render_barrier(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    if (ds && !gfx->multiview_enabled) {
-      if (pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
+      if (pvr_cmd_buffer_insert_mid_frag_barrier_event_images(cmd_buffer,
                                                        PVR_PIPELINE_STAGE_FRAG_BIT,
                                                        PVR_PIPELINE_STAGE_FRAG_BIT,
                                                        false) !=
@@ -15300,7 +15302,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
        state->current_sub_cmd &&
        state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
        !state->current_sub_cmd->gfx.multiview_enabled) {
-      result = pvr_cmd_buffer_insert_mid_frag_barrier_event(
+      result = pvr_cmd_buffer_insert_mid_frag_barrier_event_images(
          cmd_buffer,
          PVR_PIPELINE_STAGE_FRAG_BIT,
          PVR_PIPELINE_STAGE_FRAG_BIT,
@@ -15433,7 +15435,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 
    if (is_stencil_store_load_needed) {
       assert(render_pass);
-      result = pvr_arch_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
+      result = pvr_cmd_buffer_insert_mid_frag_barrier_event_images(cmd_buffer,
                                                             src_stage_mask,
                                                             dst_stage_mask,
                                                             false);

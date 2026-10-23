@@ -326,6 +326,7 @@ static void gather_vs_data(nir_shader *nir, pco_data *data)
 {
    pco_vs_data *vs_data = &data->vs;
    gather_vs_xfb_data(nir, vs_data);
+   data->common.has_xfb_info = vs_data->xfb_info != NULL;
 
    vs_data->clip_count = nir->info.clip_distance_array_size;
    vs_data->cull_count = nir->info.cull_distance_array_size;

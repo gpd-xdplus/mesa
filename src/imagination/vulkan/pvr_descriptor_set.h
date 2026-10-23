@@ -119,6 +119,8 @@ vk_to_pvr_descriptor_set_layout(struct vk_descriptor_set_layout *layout)
    return container_of(layout, struct pvr_descriptor_set_layout, vk);
 }
 
+struct pvr_device;
+
 #ifdef PVR_PER_ARCH
 
 void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
@@ -130,13 +132,13 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
    struct pvr_descriptor_set_layout *layout,
    uint32_t descriptorWriteCount,
    const VkWriteDescriptorSet *pDescriptorWrites,
-   const struct pvr_device_info *dev_info);
+   struct pvr_device *device);
 
 void PVR_PER_ARCH(push_descriptor_set_update_template)(
    struct pvr_push_descriptor_set *push_set,
    struct pvr_descriptor_set_layout *layout,
    const VkPushDescriptorSetWithTemplateInfoKHR *info,
-   const struct pvr_device_info *dev_info);
+   struct pvr_device *device);
 
 #endif
 

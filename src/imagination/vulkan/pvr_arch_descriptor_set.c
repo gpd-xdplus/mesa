@@ -33,7 +33,8 @@ desc_put(const struct pvr_descriptor_set *set,
    else
       memset(host, 0, size);
 
-   memcpy((uint8_t *)set->mapping + offset, host, size);
+   if (set->mapping != set->host)
+      memcpy((uint8_t *)set->mapping + offset, host, size);
 }
 
 static struct pvr_buffer_descriptor
@@ -722,8 +723,9 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
    struct pvr_descriptor_set_layout *layout,
    uint32_t descriptorWriteCount,
    const VkWriteDescriptorSet *pDescriptorWrites,
-   const struct pvr_device_info *dev_info)
+   struct pvr_device *device)
 {
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    push_set->layout = layout;
    size_t set_size = sizeof(struct pvr_descriptor_set) + sizeof(struct pvr_buffer_descriptor);
    struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)alloca(set_size);
@@ -731,7 +733,10 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
    memset(set, 0, set_size);
    set->layout = layout;
    set->size = layout->size;
+   set->base.device = &device->vk;
    set->mapping = push_set->data;
+   /* The pushed data is the host copy itself. */
+   set->host = push_set->data;
 
    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[i];
@@ -754,6 +759,7 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
             write_buffer(set,
                          &write->pBufferInfo[j],
                          binding,
+                         write->descriptorType,
                          write->dstArrayElement + j);
          }
          break;
@@ -838,8 +844,9 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
    struct pvr_push_descriptor_set *push_set,
    struct pvr_descriptor_set_layout *layout,
    const VkPushDescriptorSetWithTemplateInfoKHR *info,
-   const struct pvr_device_info *dev_info)
+   struct pvr_device *device)
 {
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    const void *pData = info->pData;
    VK_FROM_HANDLE(vk_descriptor_update_template,
                   template,
@@ -852,7 +859,10 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
    memset(set, 0, set_size);
    set->layout = layout;
    set->size = layout->size;
+   set->base.device = &device->vk;
    set->mapping = push_set->data;
+   /* The pushed data is the host copy itself. */
+   set->host = push_set->data;
 
    for (uint32_t i = 0; i < template->entry_count; i++) {
       const struct vk_descriptor_template_entry *entry = &template->entries[i];
@@ -867,7 +877,11 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
             const VkDescriptorBufferInfo *info =
                (const VkDescriptorBufferInfo *)(data + j * entry->stride);
 
-            write_buffer(set, info, layout_binding, entry->array_element + j);
+            write_buffer(set,
+                         info,
+                         layout_binding,
+                         entry->type,
+                         entry->array_element + j);
          }
          break;
 
