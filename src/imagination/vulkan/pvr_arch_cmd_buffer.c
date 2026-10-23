@@ -10435,6 +10435,8 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    if (!dynamic_state->rs.rasterizer_discard_enable)
       sub_cmd->rasterizes = true;
 
+   PVR_PER_ARCH(xfb_draw_start)(cmd_buffer);
+
    if (pvr_cmd_needs_geom_split(cmd_buffer))
       pvr_cmd_split_geom_kick(cmd_buffer, NULL);
    pvr_cmd_note_fetch(cmd_buffer);
@@ -14729,7 +14731,7 @@ static void pvr_inherit_render_vis(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    if (state->vis_test_enabled)
-      sub_cmd->gfx.query_pool = state->query_pool;
+      sub_cmd->gfx.query_pool = state->query_pools[PVR_QUERY_POOL_INDEX_OCCLUSION];
    else
       sub_cmd->gfx.job.get_vis_results = false;
 }

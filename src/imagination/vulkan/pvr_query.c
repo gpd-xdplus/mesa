@@ -43,6 +43,7 @@
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_xfb.h"
+#include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "vk_log.h"
@@ -57,6 +58,12 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       /* {prims written, prims needed} */
       return 2u;
+
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+      return 1u;
+
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      return util_bitcount(pool->pipeline_statistics);
 
    default:
       break;
@@ -115,17 +122,27 @@ static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
                           &pool->result_buffer);
 }
 
+/* Kernel-counted values: the geometry shader, tessellation and draw
+ * counting paths add into these, apart from any hardware counters.
+ */
+static VkResult pvr_counted_query_pool_setup(struct pvr_device *device,
+                                             struct pvr_query_pool *pool)
+{
+   pool->value_count = pool->query_report_count;
+
+   return pvr_bo_suballoc(&device->suballoc_general,
+                          MAX2(pool->query_count * pool->value_count *
+                                  sizeof(uint32_t),
+                               sizeof(uint32_t)),
+                          sizeof(uint32_t),
+                          true,
+                          &pool->counted_buffer);
+}
+
 static VkResult pvr_query_pool_setup(struct pvr_device *device,
                                      struct pvr_query_pool *pool)
 {
-   /* Vulkan 1.0 supports only occlusion, timestamp, and pipeline statistics
-    * query.
-    * We don't currently support timestamp queries.
-    * VkQueueFamilyProperties->timestampValidBits = 0.
-    * We don't currently support pipeline statistics queries.
-    * VkPhysicalDeviceFeatures->pipelineStatisticsQuery = false.
-    */
-   assert(!device->vk.enabled_features.pipelineStatisticsQuery);
+   VkResult result;
 
    pool->query_report_count = pvr_reports_per_query(pool);
 
@@ -134,7 +151,19 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
       return pvr_occlusion_query_pool_setup(device, pool);
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
-      return pvr_xfb_query_pool_setup(device, pool);
+      result = pvr_xfb_query_pool_setup(device, pool);
+      if (result != VK_SUCCESS)
+         return result;
+
+      result = pvr_counted_query_pool_setup(device, pool);
+      if (result != VK_SUCCESS)
+         pvr_bo_suballoc_free(pool->result_buffer);
+
+      return result;
+
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      return pvr_counted_query_pool_setup(device, pool);
 
    default:
       UNREACHABLE("Unsupported query type");
@@ -151,6 +180,7 @@ static inline void
 pvr_xfb_query_pool_cleanup(const struct pvr_query_pool *pool)
 {
    pvr_bo_suballoc_free(pool->result_buffer);
+   pvr_bo_suballoc_free(pool->counted_buffer);
 }
 
 static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
@@ -165,6 +195,11 @@ static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       pvr_xfb_query_pool_cleanup(pool);
+      break;
+
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      pvr_bo_suballoc_free(pool->counted_buffer);
       break;
 
    default:
@@ -191,6 +226,8 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
 
    pool->query_count = pCreateInfo->queryCount;
    pool->query_type = pCreateInfo->queryType;
+   if (pool->query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS)
+      pool->pipeline_statistics = pCreateInfo->pipelineStatistics;
    query_size = pCreateInfo->queryCount * sizeof(uint32_t);
 
    result = pvr_query_pool_setup(device, pool);
@@ -316,22 +353,66 @@ pvr_occlusion_query_pool_get_result(struct pvr_device *device,
    *count_out = count;
 }
 
-static void
-pvr_xfb_query_pool_get_result(struct pvr_device *device,
-                              const struct pvr_query_pool *pool,
-                              uint32_t query_idx,
-                              uint64_t *result_out)
+/* A counted value, plus the hardware's count of it if it has one. */
+static uint64_t pvr_counted_query_pool_get_value(const struct pvr_query_pool *pool,
+                                                 uint32_t query_idx,
+                                                 uint32_t value)
 {
-   const volatile uint32_t *counter_data =
-      pvr_bo_suballoc_get_map_addr(pool->result_buffer);
-   uint32_t offset =
-      query_idx * pool->result_elem_stride / sizeof(*counter_data);
-   uint64_t result = 0;
+   const volatile uint32_t *counted =
+      pvr_bo_suballoc_get_map_addr(pool->counted_buffer);
+   uint64_t result = counted[query_idx * pool->value_count + value];
 
-   for (uint32_t i = 0; i < pool->query_report_count; i++)
-      result += counter_data[offset + i];
+   if (pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+      const volatile uint32_t *hw =
+         pvr_bo_suballoc_get_map_addr(pool->result_buffer);
 
-   *result_out = result;
+      result += hw[query_idx * pool->result_elem_stride / sizeof(*hw) + value];
+   }
+
+   return result;
+}
+
+static VkResult pvr_get_counted_query_results(struct pvr_device *device,
+                                              struct pvr_query_pool *pool,
+                                              uint32_t first_query,
+                                              uint32_t query_count,
+                                              uint8_t *data,
+                                              VkDeviceSize stride,
+                                              VkQueryResultFlags flags)
+{
+   VkResult result = VK_SUCCESS;
+
+   for (uint32_t i = 0; i < query_count; i++) {
+      const uint32_t query = first_query + i;
+      bool is_available = pvr_query_is_available(pool, query);
+
+      if (flags & VK_QUERY_RESULT_WAIT_BIT && !is_available) {
+         result = pvr_wait_for_available(device, pool, query);
+         if (result != VK_SUCCESS)
+            return result;
+
+         is_available = true;
+      }
+
+      if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+         for (uint32_t v = 0; v < pool->value_count; v++) {
+            pvr_write_query_to_buffer(
+               data,
+               flags,
+               v,
+               pvr_counted_query_pool_get_value(pool, query, v));
+         }
+      } else {
+         result = VK_NOT_READY;
+      }
+
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+         pvr_write_query_to_buffer(data, flags, pool->value_count, is_available);
+
+      data += stride;
+   }
+
+   return result;
 }
 
 VkResult pvr_GetQueryPoolResults(VkDevice _device,
@@ -345,6 +426,17 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
 {
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
    VK_FROM_HANDLE(pvr_device, device, _device);
+
+   if (pvr_query_pool_is_counted(pool)) {
+      return pvr_get_counted_query_results(device,
+                                           pool,
+                                           firstQuery,
+                                           queryCount,
+                                           pData,
+                                           stride,
+                                           flags);
+   }
+
    VG(volatile uint32_t *available =
          pvr_bo_suballoc_get_map_addr(pool->availability_buffer));
    VG(volatile uint32_t *query_results =
@@ -381,18 +473,7 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
          is_available = true;
       }
 
-      switch (pool->query_type) {
-      case VK_QUERY_TYPE_OCCLUSION:
-         pvr_occlusion_query_pool_get_result(device, pool, query_idx, &count);
-         break;
-
-      case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
-         pvr_xfb_query_pool_get_result(device, pool, query_idx, &count);
-         break;
-
-      default:
-         UNREACHABLE("Unsupported query type");
-      }
+      pvr_occlusion_query_pool_get_result(device, pool, query_idx, &count);
 
       if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))
          pvr_write_query_to_buffer(data, flags, 0, count);
@@ -427,4 +508,20 @@ void pvr_ResetQueryPool(VkDevice _device,
       pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
 
    memset(availability + firstQuery, 0, sizeof(uint32_t) * queryCount);
+
+   if (pvr_query_pool_is_counted(pool)) {
+      uint32_t *counted = pvr_bo_suballoc_get_map_addr(pool->counted_buffer);
+
+      memset(counted + firstQuery * pool->value_count,
+             0,
+             sizeof(uint32_t) * queryCount * pool->value_count);
+   }
+
+   if (pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+      uint8_t *hw = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+
+      memset(hw + (size_t)firstQuery * pool->result_elem_stride,
+             0,
+             (size_t)queryCount * pool->result_elem_stride);
+   }
 }

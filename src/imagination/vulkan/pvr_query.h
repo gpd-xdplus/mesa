@@ -14,6 +14,7 @@
 #ifndef PVR_QUERY_H
 #define PVR_QUERY_H
 
+#include "pvr_bo.h"
 #include "vk_object.h"
 
 #include "pvr_common.h"
@@ -23,10 +24,11 @@ struct pvr_device;
 struct pvr_query_pool {
    struct vk_object_base base;
 
-   VkQueryType type;
-
-   /* Counters per query when the type is counted by kernels, not hardware. */
+   /* Values per query counted by kernels, in counted_buffer; the hardware
+    * counts of result_buffer, if any, are added to the first of them.
+    */
    uint32_t value_count;
+   struct pvr_suballoc_bo *counted_buffer;
 
    /* For pipeline statistics, one counter per bit in bit order. */
    VkQueryPipelineStatisticFlags pipeline_statistics;
@@ -49,7 +51,15 @@ struct pvr_query_pool {
 
 static inline bool pvr_query_pool_is_counted(const struct pvr_query_pool *pool)
 {
-   return pool->type != VK_QUERY_TYPE_OCCLUSION;
+   return pool->query_type != VK_QUERY_TYPE_OCCLUSION;
+}
+
+/* The hardware's transform feedback counters, which kernels add in. */
+static inline uint64_t pvr_query_pool_hw_addr(const struct pvr_query_pool *pool)
+{
+   return pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
+             ? pool->result_buffer->dev_addr.addr
+             : 0;
 }
 
 struct pvr_query_info {

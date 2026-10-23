@@ -285,7 +285,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_non_seamless_cube_map = false,
       .EXT_physical_device_drm = true,
       .EXT_primitive_topology_list_restart = true,
-      .EXT_primitives_generated_query = false,
+      .EXT_primitives_generated_query = xfb,
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
@@ -367,7 +367,7 @@ static void pvr_physical_device_get_supported_features(
          PVR_HAS_FEATURE(dev_info, astc) && !PVR_IS_DEBUG_SET(NO_ASTC),
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
-      .pipelineStatisticsQuery = false,
+      .pipelineStatisticsQuery = pvr_precomp_supported(dev_info),
       .vertexPipelineStoresAndAtomics = true,
       .fragmentStoresAndAtomics = true,
       .shaderTessellationAndGeometryPointSize = tess || gs,
@@ -397,7 +397,7 @@ static void pvr_physical_device_get_supported_features(
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false,
       .variableMultisampleRate = true,
-      .inheritedQueries = false,
+      .inheritedQueries = pvr_precomp_supported(dev_info),
 
       /* Vulkan 1.1 */
       .storageBuffer16BitAccess = true,
@@ -695,9 +695,9 @@ static void pvr_physical_device_get_supported_features(
       .geometryStreams = xfb && gs,
 
       /* VK_EXT_primitives_generated_query */
-      .primitivesGeneratedQuery = false,
-      .primitivesGeneratedQueryWithRasterizerDiscard = false,
-      .primitivesGeneratedQueryWithNonZeroStreams = false,
+      .primitivesGeneratedQuery = xfb,
+      .primitivesGeneratedQueryWithRasterizerDiscard = xfb,
+      .primitivesGeneratedQueryWithNonZeroStreams = xfb && gs,
 
       /* Vulkan 1.2 / VK_EXT_scalar_block_layout */
       .scalarBlockLayout = true,
@@ -1291,7 +1291,9 @@ static bool pvr_physical_device_get_properties(
          get_custom_border_color_samplers(&pdevice->dev_info),
 
       /* EXT_transform_feedback */
-      .maxTransformFeedbackStreams = PVR_XFB_MAX_STREAMS,
+      /* Streams other than 0 are geometry shader captures. */
+      .maxTransformFeedbackStreams = gs ? PVR_MAX_XFB_STREAMS
+                                        : PVR_XFB_MAX_STREAMS,
       .maxTransformFeedbackBuffers = PVR_XFB_MAX_BUFFERS,
       .maxTransformFeedbackBufferSize = UINT32_MAX,
       .maxTransformFeedbackStreamDataSize = PVR_XFB_MAX_DATA_SIZE,
@@ -1299,7 +1301,7 @@ static bool pvr_physical_device_get_properties(
       .maxTransformFeedbackBufferDataStride = PVR_XFB_MAX_DATA_STRIDE,
       .transformFeedbackQueries = true,
       .transformFeedbackStreamsLinesTriangles = false,
-      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackRasterizationStreamSelect = gs,
       .transformFeedbackDraw = true,
 
       /* VK_EXT_physical_device_drm */
