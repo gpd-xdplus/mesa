@@ -559,6 +559,9 @@ struct pvr_cmd_buffer_xfb_state {
    /* Cached output primitive vertex count used for active XFB programs. */
    uint32_t output_primitive_vertex_count;
 
+   /* Begun, with the hardware started by the first draw that captures. */
+   bool begun;
+
    struct pvr_xfb_binding bindings[PVR_XFB_MAX_BUFFERS];
 
    uint32_t counter_buffer_count;
@@ -673,7 +676,6 @@ struct pvr_cmd_buffer_state {
       const struct pvr_pds_info *info;
    } pds_shader;
 
-   const struct pvr_query_pool *query_pool;
    struct pvr_cmd_buffer_xfb_state xfb_state;
 
    /* Query pool pointers indexed by query type */

@@ -125,5 +125,7 @@ void PVR_PER_ARCH(xfb_query_pool_end)(struct pvr_cmd_buffer *cmd_buffer,
                                       struct pvr_query_pool *pool,
                                       uint32_t query_idx);
 
+void PVR_PER_ARCH(xfb_draw_start)(struct pvr_cmd_buffer *cmd_buffer);
+
 #endif /* PVR_PER_ARCH */
 #endif /* PVR_XFB_H */
