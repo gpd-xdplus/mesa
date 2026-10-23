@@ -3611,6 +3611,7 @@ pvr_get_push_descriptors(struct pvr_cmd_buffer *cmd,
    /* Pushing descriptors replaces the set that was bound */
    desc->sets[set] = NULL;
    desc->push_set_dirty = true;
+   desc->dirty_sets |= BITFIELD_BIT(set);
    return desc->push_set;
 }
 
