@@ -4207,15 +4207,13 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
          pco_ref_new_ssa32(tctx->func),
       };
 
-      if (alu->op == nir_op_uadd_with_carry_out) {
-         pco_uadd_carry(&tctx->b, dest_comps[0], dest_comps[1], src[0], src[1]);
-      } else {
-         pco_uadd_carry(&tctx->b,
-                        dest_comps[0],
-                        dest_comps[1],
-                        pco_ref_neg(src[1]),
-                        src[0]);
-      }
+      const bool sub = alu->op == nir_op_usub_with_borrow_out;
+      pco_ref a = sub ? pco_ref_neg(src[1]) : src[0];
+      pco_ref c = sub ? src[0] : src[1];
+
+      /* With both outputs live in one op, GX6250 computes them wrong. */
+      pco_iadd32(&tctx->b, dest_comps[0], a, c, pco_ref_null());
+      pco_uadd_carry(&tctx->b, pco_ref_null(), dest_comps[1], a, c);
 
       instr = pco_trans_nir_vec(tctx, dest, 2, dest_comps);
       break;
