@@ -69,7 +69,7 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
    poly_vertex_params_set_draw(vp, count, instance_count);
    uint32_t vb_offs = poly_heap_alloc_offs(
       heap,
-      poly_tcs_in_size(count * instance_count, vp->outputs));
+      poly_tcs_in_size(count * instance_count, vp->outputs), 16);
    vp->output_buffer = (uintptr_t)(heap->base + vb_offs);
    bool oom = poly_heap_alloc_failed(heap, vb_offs);
 
@@ -83,7 +83,7 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
    if (prefix_sum) {
       uint32_t offs = poly_heap_alloc_offs(
          heap,
-         p->input_primitives * p->count_buffer_stride);
+         p->input_primitives * p->count_buffer_stride, 16);
       p->count_buffer = (global uint *)(heap->base + offs);
       oom |= poly_heap_alloc_failed(heap, offs);
    }
@@ -92,7 +92,7 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
       uint32_t offs = poly_heap_alloc_offs(
          heap,
-         p->input_primitives * max_indices * sizeof(uint32_t));
+         p->input_primitives * max_indices * sizeof(uint32_t), 16);
 
       p->output_index_buffer = (global uint *)(heap->base + offs);
       p->draw.first_index = offs / sizeof(uint32_t);
@@ -169,7 +169,7 @@ cs_gs_unroll_restart(global uint32_t *out_draw,
    /* Restarts only shrink the list, so size it as if there were none. */
    uint32_t offs = poly_heap_alloc_offs(
       heap,
-      u_decomposed_prims_for_vertices(mode, count) * per_prim * 4);
+      u_decomposed_prims_for_vertices(mode, count) * per_prim * 4, 16);
    global uint32_t *out = (global uint32_t *)(heap->base + offs);
 
    out_draw[1] = in_draw[1];
@@ -248,7 +248,7 @@ cs_xfb_setup_tess(constant uint32_t *tess_draw,
 
    poly_vertex_params_set_draw(vp, count, 1);
    uint32_t vb_offs =
-      poly_heap_alloc_offs(heap, poly_tcs_in_size(count, vp->outputs));
+      poly_heap_alloc_offs(heap, poly_tcs_in_size(count, vp->outputs), 16);
    vp->output_buffer = (uintptr_t)(heap->base + vb_offs);
    bool oom = poly_heap_alloc_failed(heap, vb_offs);
 
@@ -257,7 +257,7 @@ cs_xfb_setup_tess(constant uint32_t *tess_draw,
    if (prefix_sum) {
       uint32_t offs = poly_heap_alloc_offs(
          heap,
-         p->input_primitives * p->count_buffer_stride);
+         p->input_primitives * p->count_buffer_stride, 16);
       p->count_buffer = (global uint *)(heap->base + offs);
       oom |= poly_heap_alloc_failed(heap, offs);
    }
@@ -265,7 +265,7 @@ cs_xfb_setup_tess(constant uint32_t *tess_draw,
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
       uint32_t offs = poly_heap_alloc_offs(
          heap,
-         p->input_primitives * max_indices * sizeof(uint32_t));
+         p->input_primitives * max_indices * sizeof(uint32_t), 16);
 
       p->output_index_buffer = (global uint *)(heap->base + offs);
       p->draw.first_index = offs / sizeof(uint32_t);

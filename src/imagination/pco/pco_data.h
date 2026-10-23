@@ -294,6 +294,9 @@ typedef struct _pco_common_data {
    /* Stage whose descriptors and push constants the shader uses. */
    mesa_shader_stage api_stage;
 
+   /* vs.xfb_info is set: the union holds vertex data that owns it. */
+   bool has_xfb_info;
+
    bool robust_buffer_access;
    /* robustBufferAccess2: out-of-bounds loads read zero, not in-bounds data. */
    bool robust_ubo2, robust_ssbo2;

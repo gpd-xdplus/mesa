@@ -285,7 +285,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_non_seamless_cube_map = false,
       .EXT_physical_device_drm = true,
       .EXT_primitive_topology_list_restart = true,
-      .EXT_primitives_generated_query = xfb,
+      .EXT_primitives_generated_query = false,
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
@@ -695,9 +695,9 @@ static void pvr_physical_device_get_supported_features(
       .geometryStreams = xfb && gs,
 
       /* VK_EXT_primitives_generated_query */
-      .primitivesGeneratedQuery = xfb,
-      .primitivesGeneratedQueryWithRasterizerDiscard = xfb,
-      .primitivesGeneratedQueryWithNonZeroStreams = xfb && gs,
+      .primitivesGeneratedQuery = false,
+      .primitivesGeneratedQueryWithRasterizerDiscard = false,
+      .primitivesGeneratedQueryWithNonZeroStreams = false,
 
       /* Vulkan 1.2 / VK_EXT_scalar_block_layout */
       .scalarBlockLayout = true,
@@ -1198,18 +1198,6 @@ static bool pvr_physical_device_get_properties(
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,
       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
-
-      /* VK_EXT_transform_feedback */
-      .maxTransformFeedbackStreams = PVR_MAX_XFB_STREAMS,
-      .maxTransformFeedbackBuffers = PVR_MAX_XFB_BUFFERS,
-      .maxTransformFeedbackBufferSize = UINT32_MAX,
-      .maxTransformFeedbackStreamDataSize = 512,
-      .maxTransformFeedbackBufferDataSize = 512,
-      .maxTransformFeedbackBufferDataStride = 512,
-      .transformFeedbackQueries = true,
-      .transformFeedbackStreamsLinesTriangles = false,
-      .transformFeedbackRasterizationStreamSelect = true,
-      .transformFeedbackDraw = false,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustStorageBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
