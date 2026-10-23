@@ -2028,6 +2028,8 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    /* A buffer load past the view's last texel reads zero. */
    nir_def *buf_in_bounds = NULL;
+   /* A store the hardware would not clip is skipped outside the view. */
+   nir_def *store_in_bounds = NULL;
 
    /* Special case, override buffers to be 2D. */
    if (image_dim == GLSL_SAMPLER_DIM_BUF) {
@@ -2118,6 +2120,21 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       nir_def *z_slice = nir_channel(b, tex_meta, PCO_IMAGE_META_Z_SLICE);
 
+      /* The 3D write is not clipped to the view's level. */
+      if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+         nir_def *size = usclib_tex_state_size(b,
+                                               tex_state,
+                                               nir_imm_int(b, 2),
+                                               nir_imm_int(b, GLSL_SAMPLER_DIM_3D),
+                                               nir_imm_bool(b, false),
+                                               nir_imm_bool(b, true),
+                                               lod);
+         data->common.uses.usclib = true;
+         store_in_bounds =
+            nir_ball(b, nir_ult(b, nir_trim_vector(b, coords, 2),
+                                nir_trim_vector(b, size, 2)));
+      }
+
       coords = nir_pad_vector(b, coords, 3);
       coords = nir_vector_insert_imm(b, coords, z_slice, 2);
    }
@@ -2201,9 +2218,15 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    if (lod_zero && !params.addr_lo)
       params.lod_zero = true;
 
+   if (store_in_bounds)
+      nir_push_if(b, store_in_bounds);
+
    nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
 
    nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
+
+   if (store_in_bounds)
+      nir_pop_if(b, NULL);
 
    if (is_load) {
       nir_def *loaded = &smp->def;
