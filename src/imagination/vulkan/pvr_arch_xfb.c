@@ -816,6 +816,13 @@ void PVR_PER_ARCH(CmdBindTransformFeedbackBuffersEXT)(
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   PVR_PER_ARCH(cmd_poly_xfb_bind)(commandBuffer,
+                                   firstBinding,
+                                   bindingCount,
+                                   pBuffers,
+                                   pOffsets,
+                                   pSizes);
+
    for (uint32_t i = 0; i < ARRAY_SIZE(xfb_state->bindings); i++) {
       struct pvr_xfb_binding *binding = &xfb_state->bindings[i];
 
@@ -880,7 +887,15 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
       }
    }
 
-   if (state->gfx_pipeline->shader_state.xfb_shader_state.varying_count) {
+   /* The pipeline that captures may be bound after Begin. */
+   PVR_PER_ARCH(cmd_poly_xfb_begin)(commandBuffer,
+                                    firstCounterBuffer,
+                                    counterBufferCount,
+                                    pCounterBuffers,
+                                    pCounterBufferOffsets);
+
+   if (state->gfx_pipeline &&
+       state->gfx_pipeline->shader_state.xfb_shader_state.varying_count) {
       xfb_state->is_active = true;
       xfb_state->output_primitive_vertex_count =
          pvr_get_output_primitive_vertex_count(
@@ -903,6 +918,16 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   /* Poly captures ran as compute ahead of the render: no split needed. */
+   if (state->xfb.used) {
+      PVR_PER_ARCH(cmd_poly_xfb_end)(commandBuffer,
+                                     firstCounterBuffer,
+                                     counterBufferCount,
+                                     pCounterBuffers,
+                                     pCounterBufferOffsets);
+      return;
+   }
 
    xfb_state->counter_buffer_count = counterBufferCount;
 
@@ -962,8 +987,10 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
       }
    }
 
-   if (state->gfx_pipeline->shader_state.xfb_shader_state.varying_count)
+   if (state->gfx_pipeline &&
+       state->gfx_pipeline->shader_state.xfb_shader_state.varying_count)
       pvr_xfb_end(cmd_buffer);
+   state->xfb.active = false;
 }
 
 static void

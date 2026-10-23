@@ -738,6 +738,8 @@ struct pvr_cmd_buffer_state {
       /* One u32 byte offset per binding, advanced on the GPU. */
       pvr_dev_addr_t offsets;
       bool active;
+      /* A poly capture ran since Begin: End writes the counters back. */
+      bool used;
 
       /* PVR_SINK_SIZE bytes for poly's read-only zeros and scratch. */
       pvr_dev_addr_t sink;
@@ -1116,5 +1118,27 @@ VkResult PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(
       PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)
 
 #endif /* PVR_PER_ARCH */
+
+#ifdef PVR_PER_ARCH
+/* Transform feedback captured by the poly path (tessellation, geometry, and a
+ * vertex shader whose position is converted after capture).
+ */
+void PVR_PER_ARCH(cmd_poly_xfb_bind)(VkCommandBuffer commandBuffer,
+                                     uint32_t firstBinding,
+                                     uint32_t bindingCount,
+                                     const VkBuffer *pBuffers,
+                                     const VkDeviceSize *pOffsets,
+                                     const VkDeviceSize *pSizes);
+void PVR_PER_ARCH(cmd_poly_xfb_begin)(VkCommandBuffer commandBuffer,
+                                      uint32_t firstCounterBuffer,
+                                      uint32_t counterBufferCount,
+                                      const VkBuffer *pCounterBuffers,
+                                      const VkDeviceSize *pCounterBufferOffsets);
+void PVR_PER_ARCH(cmd_poly_xfb_end)(VkCommandBuffer commandBuffer,
+                                    uint32_t firstCounterBuffer,
+                                    uint32_t counterBufferCount,
+                                    const VkBuffer *pCounterBuffers,
+                                    const VkDeviceSize *pCounterBufferOffsets);
+#endif
 
 #endif /* PVR_CMD_BUFFER_H */

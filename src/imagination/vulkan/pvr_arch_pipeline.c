@@ -2998,6 +2998,10 @@ err_free_xfb_state:
    pvr_bo_suballoc_free(new_state.indirect_byte_count);
    pvr_bo_suballoc_free(new_state.counter_buffer_offsets);
    vk_free2(&device->vk.alloc, allocator, new_state.varyings);
+
+   return result;
+}
+
 /******************************************************************************
    Emulated tessellation
  ******************************************************************************/
@@ -3423,12 +3427,48 @@ static void pvr_tess_lower_tes(struct pvr_graphics_pipeline *gfx_pipeline,
 /* Shader data without the descriptor binding arrays: only compilation reads
  * them, and the compile-time copies are freed once it is done.
  */
+static size_t pvr_pco_data_xfb_size(const pco_data *data)
+{
+   return data->common.has_xfb_info
+             ? nir_xfb_info_size(data->vs.xfb_info->output_count)
+             : 0;
+}
+
+/* Every holder of shader data owns its own xfb info. */
 static void pvr_pco_data_copy(pco_data *dst, const pco_data *src)
 {
    memcpy(dst, src, sizeof(*dst));
 
    for (unsigned u = 0; u < ARRAY_SIZE(dst->common.desc_sets); ++u)
       dst->common.desc_sets[u].bindings = NULL;
+
+   if (src->common.has_xfb_info) {
+      dst->vs.xfb_info =
+         ralloc_memdup(NULL, src->vs.xfb_info, pvr_pco_data_xfb_size(src));
+   }
+}
+
+static void pvr_pco_data_fini(pco_data *data)
+{
+   if (data->common.has_xfb_info)
+      ralloc_free(data->vs.xfb_info);
+}
+
+static bool pvr_pco_data_equal(const pco_data *a, const pco_data *b)
+{
+   pco_data ta = *a, tb = *b;
+
+   if (a->common.has_xfb_info != b->common.has_xfb_info)
+      return false;
+
+   if (a->common.has_xfb_info) {
+      if (pvr_pco_data_xfb_size(a) != pvr_pco_data_xfb_size(b) ||
+          memcmp(a->vs.xfb_info, b->vs.xfb_info, pvr_pco_data_xfb_size(a)))
+         return false;
+      ta.vs.xfb_info = tb.vs.xfb_info = NULL;
+   }
+
+   return !memcmp(&ta, &tb, sizeof(ta));
 }
 
 /* A compiled graphics pipeline in a pipeline cache: every slot's binary and
@@ -3533,8 +3573,10 @@ static void pvr_pcache_obj_destroy(struct vk_device *vk_device,
       container_of(object, struct pvr_pcache_obj, base);
 
    for (unsigned s = 0; s < PVR_SLOTS; ++s) {
-      if (obj->slots[s])
+      if (obj->slots[s]) {
          free(obj->slots[s]->binary);
+         pvr_pco_data_fini(&obj->slots[s]->data);
+      }
       free(obj->slots[s]);
    }
 
@@ -3548,7 +3590,7 @@ static struct pvr_pcache_obj *pvr_pcache_obj_create(struct pvr_device *device,
 /* Raw structs are safe to store: the cache UUID includes the driver's build
  * id, so data only ever comes back to the binary that wrote it.
  */
-#define PVR_PCACHE_VERSION 3
+#define PVR_PCACHE_VERSION 4
 
 /* Shader data is mostly zeros, and Android's blob cache takes at most 64 KiB
  * per entry: store it as (zero run, literal run, literal bytes) pairs.
@@ -3609,6 +3651,12 @@ static bool pvr_pcache_obj_serialize(struct vk_pipeline_cache_object *object,
 
       blob_write_bytes(blob, slot->binary, slot->size);
       pvr_blob_write_sparse(blob, &slot->data, sizeof(slot->data));
+      blob_write_uint32(blob, pvr_pco_data_xfb_size(&slot->data));
+      if (slot->data.common.has_xfb_info) {
+         blob_write_bytes(blob,
+                          slot->data.vs.xfb_info,
+                          pvr_pco_data_xfb_size(&slot->data));
+      }
    }
 
    blob_write_uint64(blob, obj->fs_inputs_read);
@@ -3661,7 +3709,20 @@ pvr_pcache_obj_deserialize(struct vk_pipeline_cache *cache,
       slot->size = size;
       memcpy(slot->binary, binary, size);
       pvr_blob_read_sparse(blob, &slot->data, sizeof(slot->data));
-      pvr_pco_data_copy(&slot->data, &slot->data);
+      for (unsigned u = 0; u < ARRAY_SIZE(slot->data.common.desc_sets); ++u)
+         slot->data.common.desc_sets[u].bindings = NULL;
+
+      /* The stored pointer is stale: the xfb info follows the data. */
+      const uint32_t xfb_size = blob_read_uint32(blob);
+      if (slot->data.common.has_xfb_info) {
+         slot->data.vs.xfb_info = NULL;
+         const void *xfb = blob_read_bytes(blob, xfb_size);
+         if (blob->overrun || !xfb_size) {
+            slot->data.common.has_xfb_info = false;
+            goto err_unref;
+         }
+         slot->data.vs.xfb_info = ralloc_memdup(NULL, xfb, xfb_size);
+      }
    }
 
    obj->fs_inputs_read = blob_read_uint64(blob);
@@ -4092,14 +4153,23 @@ static void pvr_scache_put(struct pvr_device *device,
                            uint64_t fs_inputs_read,
                            const uint8_t *fs_interp)
 {
-   struct pvr_scache_entry *e = malloc(sizeof(*e) + slot->size);
+   const size_t xfb_offset = ALIGN_POT(slot->size, 8);
+   const size_t xfb_size = pvr_pco_data_xfb_size(&slot->data);
+   struct pvr_scache_entry *e = malloc(sizeof(*e) + xfb_offset + xfb_size);
    if (!e)
       return;
 
    memcpy(e->key, key, sizeof(e->key));
    e->fs_inputs_read = fs_inputs_read;
    memcpy(e->fs_interp, fs_interp, sizeof(e->fs_interp));
-   pvr_pco_data_copy(&e->data, &slot->data);
+   /* The entry is freed whole, so its xfb info lives inline. */
+   memcpy(&e->data, &slot->data, sizeof(e->data));
+   for (unsigned u = 0; u < ARRAY_SIZE(e->data.common.desc_sets); ++u)
+      e->data.common.desc_sets[u].bindings = NULL;
+   if (xfb_size) {
+      e->data.vs.xfb_info = (nir_xfb_info *)(e->binary + xfb_offset);
+      memcpy(e->data.vs.xfb_info, slot->data.vs.xfb_info, xfb_size);
+   }
    e->size = slot->size;
    memcpy(e->binary, slot->binary, slot->size);
 
@@ -4123,8 +4193,10 @@ static void pvr_scache_put(struct pvr_device *device,
 
 static void pvr_scache_slot_free(struct pvr_pcache_slot **slot)
 {
-   if (*slot)
+   if (*slot) {
       free((*slot)->binary);
+      pvr_pco_data_fini(&(*slot)->data);
+   }
    free(*slot);
    *slot = NULL;
 }
@@ -4270,7 +4342,7 @@ static void pvr_scache_store(struct pvr_device *device,
       if (b) {
          const bool same =
             a->size == b->size && !memcmp(a->binary, b->binary, a->size) &&
-            !memcmp(&a->data, &b->data, sizeof(a->data)) &&
+            pvr_pco_data_equal(&a->data, &b->data) &&
             (!fs || (obj->fs_inputs_read == sc->expect_fs_inputs_read &&
                      !memcmp(obj->fs_interp,
                              sc->expect_fs_interp,
@@ -4756,6 +4828,7 @@ static void pvr_tess_cs_destroy(struct pvr_device *device,
 {
    pvr_bo_suballoc_free(cs_pipeline->shader_state.shader_bo);
    cs_pipeline->shader_state.shader_bo = NULL;
+   pvr_pipeline_destroy_shader_data(&cs_pipeline->cs_data, false);
 }
 
 static bool pvr_build_fs_passthrough(bool no_fragment_shader,
@@ -5002,9 +5075,13 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
                                    nir_shaders[MESA_SHADER_FRAGMENT]);
       }
 
+      if (stage == MESA_SHADER_VERTEX)
+      /* A vertex shader alone captures through the hardware, unless its
+       * position is converted for the viewport after the capture. */
       if (!tess && !gs_api && stage == MESA_SHADER_VERTEX &&
           (fs_prim_id || bary_gs ||
-           pvr_pipeline_wants_xfb(device, nir_shaders[stage]))) {
+           (pvr_pipeline_wants_xfb(device, nir_shaders[stage]) && state->vp &&
+            state->vp->depth_clip_negative_one_to_one))) {
          gfx_pipeline->gs.enabled = true;
          xfb_src.prim = u_decomposed_prim(
             vk_topology_to_mesa(state->ia->primitive_topology));
@@ -5331,7 +5408,8 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
 err_free_build_context:
    /* obj holds its own copies of the descriptor binding arrays. */
    for (unsigned slot = 0; slot < PVR_SLOTS; ++slot) {
-      pvr_pipeline_destroy_shader_data(&shader_data[slot]);
+      pvr_pipeline_destroy_shader_data(&shader_data[slot],
+                                       shader_data[slot].common.has_xfb_info);
       pvr_scache_slot_free(&sc.expect[slot]);
    }
    ralloc_free(shader_mem_ctx);
@@ -5872,7 +5950,7 @@ pvr_compute_pipeline_build(struct pvr_device *const device,
    result = VK_SUCCESS;
 
 err_free_build_context:
-   pvr_pipeline_destroy_shader_data(&shader_data);
+   pvr_pipeline_destroy_shader_data(&shader_data, false);
    ralloc_free(shader_mem_ctx);
    return result;
 }
