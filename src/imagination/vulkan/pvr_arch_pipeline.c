@@ -2147,8 +2147,8 @@ static void pvr_alloc_cs_shmem(pco_data *data, nir_shader *nir)
       /* Reserve space in coefficients for use as shared memory. */
       data->cs.shmem.start = data->common.coeffs;
 
-      /* DWORD granularity. */
-      data->cs.shmem.count >>= 2;
+      /* DWORD granularity; a partial last dword still needs its register. */
+      data->cs.shmem.count = DIV_ROUND_UP(data->cs.shmem.count, 4);
       data->common.coeffs += data->cs.shmem.count;
    }
 }
