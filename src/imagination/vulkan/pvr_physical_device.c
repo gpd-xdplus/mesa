@@ -1302,7 +1302,8 @@ static bool pvr_physical_device_get_properties(
       .transformFeedbackQueries = true,
       .transformFeedbackStreamsLinesTriangles = false,
       .transformFeedbackRasterizationStreamSelect = gs,
-      .transformFeedbackDraw = true,
+      /* The byte-count draw reads hardware capture state that poly lacks. */
+      .transformFeedbackDraw = false,
 
       /* VK_EXT_physical_device_drm */
       .drmHasPrimary = pdevice->has_primary,

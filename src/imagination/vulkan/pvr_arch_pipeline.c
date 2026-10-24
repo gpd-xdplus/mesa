@@ -5075,12 +5075,11 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
                                    nir_shaders[MESA_SHADER_FRAGMENT]);
       }
 
-      /* A vertex shader alone captures through the hardware, unless its
-       * position is converted for the viewport after the capture. */
+      /* The hardware capture neither stops at the buffer limit nor counts
+       * primitives needed: a vertex shader alone captures through poly too. */
       if (!tess && !gs_api && stage == MESA_SHADER_VERTEX &&
           (fs_prim_id || bary_gs ||
-           (pvr_pipeline_wants_xfb(device, nir_shaders[stage]) && state->vp &&
-            state->vp->depth_clip_negative_one_to_one))) {
+           pvr_pipeline_wants_xfb(device, nir_shaders[stage]))) {
          gfx_pipeline->gs.enabled = true;
          xfb_src.prim = u_decomposed_prim(
             vk_topology_to_mesa(state->ia->primitive_topology));
