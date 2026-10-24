@@ -13327,6 +13327,82 @@ void PVR_PER_ARCH(CmdDrawMultiIndexedEXT)(
    }
 }
 
+/* Robust indices past the bound range read as zero: split the records on the
+ * GPU into an in-range draw and a zero-buffer draw, as direct draws do.
+ */
+static bool pvr_cmd_draw_indexed_indirect_robust(struct pvr_cmd_buffer *cmd_buffer,
+                                                 const struct pvr_buffer *buffer,
+                                                 VkDeviceSize offset,
+                                                 uint32_t draw_count,
+                                                 uint32_t stride)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct vk_features *features = &cmd_buffer->device->vk.enabled_features;
+   const struct pvr_buffer *null_ib =
+      &cmd_buffer->device->null_state.null_index_buffer;
+   struct pvr_suballoc_bo *records;
+
+   if (state->index_robust || !draw_count ||
+       !(features->robustBufferAccess || features->robustBufferAccess2) ||
+       !state->index_buffer_binding.buffer ||
+       state->index_buffer_binding.buffer == null_ib) {
+      return false;
+   }
+
+   const uint32_t el_B = vk_index_type_to_bytes(state->index_buffer_binding.type);
+   const uint64_t size = (uint64_t)draw_count * 2 * 5 * 4;
+
+   if (pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                     cmd_buffer->device->heaps.general_heap,
+                                     size,
+                                     &records) != VK_SUCCESS) {
+      return true;
+   }
+
+   const struct cs_index_robust_args args = {
+      .dst = records->dev_addr.addr,
+      .src = buffer->dev_addr.addr + offset,
+      .src_stride_B = stride,
+      .max_records = draw_count,
+      .range_el = MIN2(state->index_buffer_binding.size / el_B, UINT32_MAX),
+      .zero_el = null_ib->vk.size / el_B,
+   };
+
+   pvr_arch_cmd_precomp_pre_render(cmd_buffer,
+                                   CS_INDEX_ROBUST,
+                                   &args,
+                                   sizeof(args));
+
+   struct pvr_buffer copy = {
+      .vk.size = size,
+      .dev_addr = records->dev_addr,
+   };
+   VkBuffer copy_handle = pvr_buffer_to_handle(&copy);
+   VkCommandBuffer cmd_handle = pvr_cmd_buffer_to_handle(cmd_buffer);
+   const __typeof__(state->index_buffer_binding) saved =
+      state->index_buffer_binding;
+
+   state->index_robust = true;
+
+   PVR_PER_ARCH(CmdDrawIndexedIndirect)(cmd_handle, copy_handle, 0,
+                                        draw_count, 5 * 4);
+
+   state->index_buffer_binding.buffer = (struct pvr_buffer *)null_ib;
+   state->index_buffer_binding.offset = 0;
+   state->index_buffer_binding.size = null_ib->vk.size;
+   state->dirty.index_buffer_binding = true;
+
+   PVR_PER_ARCH(CmdDrawIndexedIndirect)(cmd_handle, copy_handle,
+                                        (VkDeviceSize)draw_count * 5 * 4,
+                                        draw_count, 5 * 4);
+
+   state->index_buffer_binding = saved;
+   state->dirty.index_buffer_binding = true;
+   state->index_robust = false;
+
+   return true;
+}
+
 void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
                                           VkBuffer _buffer,
                                           VkDeviceSize offset,
@@ -13369,6 +13445,14 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
                                  true);
       return;
    }
+   if (pvr_cmd_draw_indexed_indirect_robust(cmd_buffer,
+                                            buffer,
+                                            offset,
+                                            drawCount,
+                                            stride)) {
+      return;
+   }
+
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
 
    pvr_update_draw_state(state, &draw_state);
