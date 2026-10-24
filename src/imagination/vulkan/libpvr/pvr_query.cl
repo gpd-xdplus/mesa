@@ -348,3 +348,38 @@ cs_cond_records(volatile global uint32_t *dst,
          dst[d * dwords + w] = d < n ? rec[w] : 0;
    }
 }
+
+/* Splits indexed records at the end of the index range: max_records in-range
+ * records, then max_records drawing the rest from up to zero_el zero indices.
+ */
+KERNEL(1)
+cs_index_robust(volatile global uint32_t *dst,
+                constant uint32_t *src,
+                uint32_t src_stride_B,
+                uint32_t max_records,
+                uint32_t range_el,
+                uint32_t zero_el)
+{
+   for (uint32_t d = 0; d < max_records; ++d) {
+      constant uint32_t *rec =
+         (constant uint32_t *)((uintptr_t)src + d * src_stride_B);
+      volatile global uint32_t *in_rec = dst + d * 5;
+      volatile global uint32_t *out_rec = dst + (max_records + d) * 5;
+
+      uint32_t count = rec[0];
+      uint32_t first = rec[2];
+      uint32_t in = first < range_el ? min(count, range_el - first) : 0;
+
+      in_rec[0] = in;
+      out_rec[0] = min(count - in, zero_el);
+      out_rec[2] = 0;
+      in_rec[2] = first;
+
+      for (uint32_t w = 1; w < 5; ++w) {
+         if (w == 2)
+            continue;
+         in_rec[w] = rec[w];
+         out_rec[w] = rec[w];
+      }
+   }
+}

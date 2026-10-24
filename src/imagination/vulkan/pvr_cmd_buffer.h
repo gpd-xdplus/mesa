@@ -628,6 +628,9 @@ struct pvr_cmd_buffer_state {
       VkIndexType type;
    } index_buffer_binding;
 
+   /* Set while an indexed indirect draw runs as its in-range and zero parts. */
+   bool index_robust;
+
    /* Array size of barriers_needed is based on number of sync pipeline
     * stages.
     */
