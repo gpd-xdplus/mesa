@@ -2204,7 +2204,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->samples = hw_render->sample_count;
    } else if (sub_cmd->draw_samples) {
       job->samples = sub_cmd->draw_samples;
-   } else if (!dynamic_state->rs.rasterizer_discard_enable) {
+   } else if (!dynamic_state->rs.rasterizer_discard_enable &&
+              dynamic_state->ms.rasterization_samples) {
       /* If the HW render pass has no color or depth/stencil attachments, we
        * determine the sample count from the count given during pipeline
        * creation.
@@ -2217,6 +2218,9 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
        * specified by the render pass attachment descriptions.
        */
       job->samples = render_pass_info->pass->max_sample_count;
+   } else if (hw_render->sample_count) {
+      /* A resumed render with nothing recorded here: the pass's own count. */
+      job->samples = hw_render->sample_count;
    } else {
       /* No appropriate framebuffer attachment is available. */
       mesa_logw("Defaulting render job sample count to 1.");
