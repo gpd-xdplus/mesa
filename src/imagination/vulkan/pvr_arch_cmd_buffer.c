@@ -6300,6 +6300,24 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
             pvr_cmd_buffer_state_from_dynamic_inheritance(cmd_buffer,
                                                           dyn_inheritance_info);
             pvr_so_record_inheritance(cmd_buffer, dyn_inheritance_info);
+
+            /* The local-read maps of the render are inherited too. */
+            const struct vk_device_dispatch_table *disp =
+               &cmd_buffer->vk.base.device->dispatch_table;
+            const VkRenderingAttachmentLocationInfoKHR *cal =
+               vk_find_struct_const(pBeginInfo->pInheritanceInfo->pNext,
+                                    RENDERING_ATTACHMENT_LOCATION_INFO_KHR);
+            const VkRenderingInputAttachmentIndexInfoKHR *ial =
+               vk_find_struct_const(pBeginInfo->pInheritanceInfo->pNext,
+                                    RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR);
+            if (cal) {
+               disp->CmdSetRenderingAttachmentLocationsKHR(commandBuffer,
+                                                           cal);
+            }
+            if (ial) {
+               disp->CmdSetRenderingInputAttachmentIndicesKHR(commandBuffer,
+                                                              ial);
+            }
          } else {
             pvr_cmd_buffer_state_from_render_pass_inheritance(
                state,
