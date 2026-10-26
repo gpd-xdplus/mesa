@@ -58,6 +58,7 @@ struct pvr_tess_attrib {
    uint8_t binding;
    uint32_t divisor;
    uint32_t offset;
+   uint32_t size;
 };
 
 bool pvr_nir_lower_instance_index(nir_shader *nir);
