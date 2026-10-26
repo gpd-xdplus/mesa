@@ -1959,7 +1959,11 @@ static void pvr_init_fs_unwritten_outputs(pco_data *data, nir_shader *nir)
    for (unsigned u = 0; u < PVR_MAX_COLOR_ATTACHMENTS; ++u) {
       gl_frag_result location = FRAG_RESULT_DATA0 + u;
       enum pipe_format format = data->fs.output_formats[location];
+      /* A tile buffer keeps what the shader leaves alone; only the output
+       * registers need the write-back.
+       */
       if (format == PIPE_FORMAT_NONE || location == data->fs.z_replicate ||
+          (data->fs.output_tile_buffers & BITFIELD_BIT(u)) ||
           nir_find_variable_with_location(nir, nir_var_shader_out, location))
          continue;
 
