@@ -1877,6 +1877,8 @@ static bool pvr_int_pbe_pixel_requires_usc_filter(
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
    /* Sampled as R32G32_UINT: a PBE downscale would average the float bits. */
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32S8_D32S8:
+   /* Emulated D16S8 into D16: the stencil byte must stay out of the average. */
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
    case PVR_TRANSFER_PBE_PIXEL_SRC_U16NORM:
    case PVR_TRANSFER_PBE_PIXEL_SRC_S16NORM:
    case PVR_TRANSFER_PBE_PIXEL_SRC_F32:
@@ -1912,7 +1914,11 @@ static bool pvr_same_depth_component(VkFormat a, VkFormat b)
    const bool a32 = a == VK_FORMAT_D32_SFLOAT || a == VK_FORMAT_D32_SFLOAT_S8_UINT;
    const bool b32 = b == VK_FORMAT_D32_SFLOAT || b == VK_FORMAT_D32_SFLOAT_S8_UINT;
 
-   return (a24 && b24) || (a32 && b32);
+   /* Emulated D16S8 (stored D24S8) into D16: the shader converts after. */
+   const bool d16s8_d16 = a == VK_FORMAT_D24_UNORM_S8_UINT &&
+                          b == VK_FORMAT_D16_UNORM;
+
+   return (a24 && b24) || (a32 && b32) || d16s8_d16;
 }
 
 static VkResult pvr_msaa_state(const struct pvr_device_info *dev_info,
