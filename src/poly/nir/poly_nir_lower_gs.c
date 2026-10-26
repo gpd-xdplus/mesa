@@ -509,6 +509,10 @@ lower_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * summed prior to running the real geometry shader. This is skipped if the
  * counts are statically known.
  */
+static bool strip_side_effect_from_main(nir_builder *b,
+                                        nir_intrinsic_instr *intr,
+                                        void *data);
+
 static nir_shader *
 create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state)
 {
@@ -521,6 +525,19 @@ create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state)
    } else {
       shader->info.name = "count";
    }
+
+   /* Counting runs no side effects: the rasterization copy owns them.
+    * Strip before the count writes exist, they are global stores.
+    */
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, shader, nir_shader_intrinsics_pass,
+               strip_side_effect_from_main, nir_metadata_control_flow,
+               (void *)true);
+      NIR_PASS(progress, shader, nir_opt_dce);
+      NIR_PASS(progress, shader, nir_opt_dead_cf);
+   } while (progress);
 
    NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_gs_count_instr,
             nir_metadata_control_flow, state);
@@ -633,6 +650,66 @@ lower_to_gs_rast(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
+/* The value an atomic would return, read without writing. */
+static nir_def *
+atomic_to_load(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   const unsigned bits = intr->def.bit_size;
+   const nir_alu_type type =
+      nir_atomic_op_type(nir_intrinsic_atomic_op(intr)) | bits;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+      return nir_load_global(b, 1, bits, intr->src[0].ssa,
+                             .access = ACCESS_COHERENT);
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      return nir_load_ssbo(b, 1, bits, intr->src[0].ssa, intr->src[1].ssa,
+                           .access = ACCESS_COHERENT, .align_mul = bits / 8);
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+      return nir_load_deref_with_access(b, nir_src_as_deref(intr->src[0]),
+                                        ACCESS_COHERENT);
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+      return nir_channel(
+         b,
+         nir_image_load(b, 4, bits, intr->src[0].ssa, intr->src[1].ssa,
+                        intr->src[2].ssa, nir_imm_int(b, 0),
+                        .image_dim = nir_intrinsic_image_dim(intr),
+                        .image_array = nir_intrinsic_image_array(intr),
+                        .format = nir_intrinsic_format(intr),
+                        .access = ACCESS_COHERENT, .dest_type = type),
+         0);
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      return nir_channel(
+         b,
+         nir_bindless_image_load(b, 4, bits, intr->src[0].ssa,
+                                 intr->src[1].ssa, intr->src[2].ssa,
+                                 nir_imm_int(b, 0),
+                                 .image_dim = nir_intrinsic_image_dim(intr),
+                                 .image_array = nir_intrinsic_image_array(intr),
+                                 .format = nir_intrinsic_format(intr),
+                                 .access = ACCESS_COHERENT, .dest_type = type),
+         0);
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return nir_channel(
+         b,
+         nir_image_deref_load(b, 4, bits, intr->src[0].ssa, intr->src[1].ssa,
+                              intr->src[2].ssa, nir_imm_int(b, 0),
+                              .image_dim = nir_intrinsic_image_dim(intr),
+                              .image_array = nir_intrinsic_image_array(intr),
+                              .format = nir_intrinsic_format(intr),
+                              .access = ACCESS_COHERENT, .dest_type = type),
+         0);
+   default:
+      UNREACHABLE("not an atomic");
+   }
+}
+
 static bool
 strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
                             void *data)
@@ -644,12 +721,23 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
    case nir_intrinsic_deref_atomic:
    case nir_intrinsic_deref_atomic_swap:
       if (list_is_empty(&intr->def.uses)) {
          nir_instr_remove(&intr->instr);
+         return true;
+      }
+
+      /* A used result reads the memory instead: the rasterization copy runs
+       * the side effects, and a guard taken here would skip them there.
+       */
+      if (data) {
+         b->cursor = nir_before_instr(&intr->instr);
+         nir_def_replace(&intr->def, atomic_to_load(b, intr));
          return true;
       }
 
@@ -666,6 +754,7 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_image_store:
    case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
    case nir_intrinsic_fence_pbe_to_tex_agx:
    case nir_intrinsic_bindless_image_fence_kk:
       if (data) {
