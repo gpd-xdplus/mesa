@@ -3166,6 +3166,7 @@ static void pvr_tess_lower_vs(struct pvr_graphics_pipeline *gfx_pipeline,
          .binding = attr->binding,
          .divisor = binding->divisor,
          .offset = attr->offset,
+         .size = vk_format_get_blocksize(attr->format),
       };
    }
 

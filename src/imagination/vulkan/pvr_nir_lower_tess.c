@@ -107,26 +107,51 @@ static bool pull_vertex_attrib(nir_builder *b,
       index = nir_load_vertex_id(b);
    }
 
-   unsigned offset = attrib->offset + nir_intrinsic_component(intr) * 4;
+   const unsigned comp_offset = nir_intrinsic_component(intr) * 4;
+   const unsigned offset = attrib->offset + comp_offset;
+   /* Formats under 4 bytes end inside the word. */
+   const unsigned bytes =
+      attrib->size > comp_offset ? MIN2(attrib->size - comp_offset, 4) : 4;
    nir_def *byte_offset =
       nir_iadd_imm(b, nir_imul(b, index, nir_channel(b, stride_size, 0)), offset);
 
    /* Reads past the bound range return zero. */
    nir_def *in_bounds = nir_ult(b,
-                                nir_iadd_imm(b, byte_offset, 3),
+                                nir_iadd_imm(b, byte_offset, bytes - 1),
                                 nir_channel(b, stride_size, 1));
 
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *value;
    nir_push_if(b, in_bounds);
    {
-      value = nir_load_global_constant(b,
+      /* Strides and offsets need not be 4-aligned; loads drop the low bits. */
+      nir_def *addr = nir_iadd(b, vb_addr, nir_u2u64(b, byte_offset));
+      nir_def *lo_addr = nir_iand_imm(b, addr, ~(uint64_t)3);
+      nir_def *shift = nir_ishl_imm(b, nir_iand_imm(b, byte_offset, 3), 3);
+      nir_def *lo =
+         nir_load_global_constant(b, 1, 32, lo_addr, .align_mul = 4);
+      nir_def *hi;
+      /* The next word only when the attribute reaches into it. */
+      nir_push_if(b,
+                  nir_ugt_imm(b,
+                              nir_iadd_imm(b, nir_iand_imm(b, byte_offset, 3),
+                                           bytes),
+                              4));
+      {
+         hi = nir_load_global_constant(b,
                                        1,
                                        32,
-                                       nir_iadd(b,
-                                                vb_addr,
-                                                nir_u2u64(b, byte_offset)),
+                                       nir_iadd_imm(b, lo_addr, 4),
                                        .align_mul = 4);
+      }
+      nir_pop_if(b, NULL);
+      hi = nir_if_phi(b, hi, nir_imm_int(b, 0));
+      value = nir_bcsel(b,
+                        nir_ieq_imm(b, shift, 0),
+                        lo,
+                        nir_ior(b,
+                                nir_ushr(b, lo, shift),
+                                nir_ishl(b, hi, nir_isub_imm(b, 32, shift))));
    }
    nir_pop_if(b, NULL);
    value = nir_if_phi(b, value, zero);
