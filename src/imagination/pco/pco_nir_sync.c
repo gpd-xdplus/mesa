@@ -27,7 +27,7 @@
 /** Context struct for barrier lowering. */
 struct pco_barrier_ctx {
    bool *uses_usclib;
-   unsigned cnt_seq_offset;
+   unsigned flags_offset;
 };
 
 /**
@@ -57,70 +57,54 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       return true;
    }
 
+   unsigned num_slots = DIV_ROUND_UP(wg_size, ROGUE_MAX_INSTANCES_PER_TASK);
+
    struct pco_barrier_ctx *ctx = cb_data;
-   if (ctx->cnt_seq_offset == ~0) {
-      ctx->cnt_seq_offset = info->shared_size;
-      /* Reserve 2x 32-bit coeffs for the barrier and sequence counters. */
-      info->shared_size += 2 * sizeof(uint32_t);
+   if (ctx->flags_offset == ~0) {
+      ctx->flags_offset = info->shared_size;
+      /* One generation word per task; zeroed at launch. */
+      info->shared_size += num_slots * sizeof(uint32_t);
       info->zero_initialize_shared_memory = true;
    }
 
-   unsigned counter_offset = ctx->cnt_seq_offset;
-   unsigned sequence_offset = counter_offset + sizeof(uint32_t);
-
-   unsigned num_slots = DIV_ROUND_UP(wg_size, ROGUE_MAX_INSTANCES_PER_TASK);
+   unsigned flags_offset = ctx->flags_offset;
 
    b->cursor = nir_before_instr(&intr->instr);
 
-   /* No USC mutex: on a multi-cluster core the sleeping tasks never woke.
-    * Instance 0 of each task arrives atomically; the last bumps the sequence.
+   /* No USC mutex and no common store atomics: the mutex never woke a
+    * sleeping task on a multi-cluster core, and a shared atomic add loses
+    * updates between the tasks of one workgroup. Each task owns a word it
+    * alone writes: instance 0 bumps the task's generation, then waits until
+    * every task's word has left the generation it arrived with.
     */
-   nir_def *count_addr = nir_imm_int(b, counter_offset);
-   nir_def *seq_addr = nir_imm_int(b, sequence_offset);
-   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *own_addr =
+      nir_iadd_imm(b,
+                   nir_imul_imm(b,
+                                nir_udiv_imm(b,
+                                             nir_load_local_invocation_index(b),
+                                             ROGUE_MAX_INSTANCES_PER_TASK),
+                                sizeof(uint32_t)),
+                   flags_offset);
 
    nir_push_if(b, nir_ieq_imm(b, nir_load_instance_num_pco(b), 0));
    {
-      /* Read the sequence before arriving, so its bump cannot be missed. */
-      nir_def *seq = nir_shared_atomic(b,
-                                       32,
-                                       seq_addr,
-                                       zero,
-                                       .atomic_op = nir_atomic_op_iadd);
-      nir_def *arrived = nir_shared_atomic(b,
-                                           32,
-                                           count_addr,
-                                           nir_imm_int(b, 1),
-                                           .atomic_op = nir_atomic_op_iadd);
+      nir_def *gen =
+         nir_load_shared(b, 1, 32, own_addr, .access = ACCESS_VOLATILE);
+      nir_store_shared(b, nir_iadd_imm(b, gen, 1), own_addr);
 
-      nir_push_if(b, nir_ieq_imm(b, arrived, num_slots - 1));
+      nir_loop *loop = nir_push_loop(b);
       {
-         /* Last task: empty the count before releasing the others. */
-         nir_shared_atomic(b,
-                           32,
-                           count_addr,
-                           nir_imm_int(b, -(int)num_slots),
-                           .atomic_op = nir_atomic_op_iadd);
-         nir_shared_atomic(b,
-                           32,
-                           seq_addr,
-                           nir_imm_int(b, 1),
-                           .atomic_op = nir_atomic_op_iadd);
-      }
-      nir_push_else(b, NULL);
-      {
-         nir_loop *loop = nir_push_loop(b);
-         {
-            nir_def *cur = nir_shared_atomic(b,
-                                             32,
-                                             seq_addr,
-                                             zero,
-                                             .atomic_op = nir_atomic_op_iadd);
-            nir_break_if(b, nir_ine(b, cur, seq));
+         nir_def *all = nir_imm_true(b);
+         for (unsigned i = 0; i < num_slots; i++) {
+            nir_def *slot_addr =
+               nir_imm_int(b, flags_offset + i * sizeof(uint32_t));
+            nir_def *cur =
+               nir_load_shared(b, 1, 32, slot_addr, .access = ACCESS_VOLATILE);
+            all = nir_iand(b, all, nir_ine(b, cur, gen));
          }
-         nir_pop_loop(b, loop);
+         nir_break_if(b, all);
       }
-      nir_pop_if(b, NULL);
+      nir_pop_loop(b, loop);
    }
    nir_pop_if(b, NULL);
 
@@ -138,7 +122,7 @@ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data)
 {
    struct pco_barrier_ctx ctx = {
       .uses_usclib = &data->common.uses.usclib,
-      .cnt_seq_offset = ~0,
+      .flags_offset = ~0,
    };
 
    bool progress = nir_shader_intrinsics_pass(shader,
