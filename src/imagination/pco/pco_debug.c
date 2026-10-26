@@ -12,6 +12,7 @@
 
 #include "pco.h"
 #include "pco_internal.h"
+#include "util/os_misc.h"
 #include "util/macros.h"
 #include "util/u_call_once.h"
 #include "util/u_debug.h"
@@ -112,6 +113,11 @@ static void pco_debug_init_once(void)
    pco_debug = debug_get_option_pco_debug();
    pco_debug_print = debug_get_option_pco_debug_print();
    pco_skip_passes = debug_get_option_pco_skip_passes();
+
+   /* Apps have no stdout: PCO_PRINT_FILE sends the prints to a file. */
+   const char *print_file = os_get_option("PCO_PRINT_FILE");
+   if (print_file && *print_file && freopen(print_file, "a", stdout))
+      setvbuf(stdout, NULL, _IOLBF, 0);
 
    /* Get/parse color option. */
    const char *color_opt = debug_get_option_pco_color();
