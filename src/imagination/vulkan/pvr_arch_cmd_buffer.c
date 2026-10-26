@@ -15369,15 +15369,10 @@ pvr_dynamic_render_barrier(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    if (ds && !gfx->multiview_enabled) {
-      /* The scratch reload of two or more tile buffers at 4x and 8x loses
-       * samples; store and reload through the images instead.
-       */
-      bool ds_to_images = dr_info->hw_render.tile_buffers_count >= 2 &&
-                          dr_info->hw_render.sample_count >= 4;
       if (pvr_cmd_buffer_insert_mid_frag_barrier_event_images(cmd_buffer,
                                                        PVR_PIPELINE_STAGE_FRAG_BIT,
                                                        PVR_PIPELINE_STAGE_FRAG_BIT,
-                                                       ds_to_images) !=
+                                                       false) !=
           VK_SUCCESS) {
          mesa_loge("Failed to insert mid frag barrier event.");
       }
