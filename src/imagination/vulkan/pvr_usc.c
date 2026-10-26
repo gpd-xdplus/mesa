@@ -605,6 +605,7 @@ static bool uses_int_resolve(enum pvr_transfer_pbe_pixel_src format)
    case PVR_TRANSFER_PBE_PIXEL_SRC_RAW64:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D24S8_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D32U_D24S8:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SWAP_LMSB:
    case PVR_TRANSFER_PBE_PIXEL_SRC_SMRG_D32S8_D32S8:
@@ -634,7 +635,8 @@ static void prepare_samples_for_resolve(nir_builder *b,
          return;
       }
 
-      if (format != PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8)
+      if (format != PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8 &&
+          format != PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16)
          return;
 
       /* Mask out the stencil component since it is in the significant bits */
@@ -658,6 +660,7 @@ static void prepare_samples_for_resolve(nir_builder *b,
       return;
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
       /* Mask out stencil and convert to normalised f32 */
       for (unsigned i = 0; i < num_samples; i++) {
          const unsigned bits = 24;
@@ -708,6 +711,7 @@ static nir_def *post_process_resolve(nir_builder *b,
       return nir_ishl_imm(b, src, 24);
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_DMRG_D24S8_D24S8:
+   case PVR_TRANSFER_PBE_PIXEL_SRC_CONV_D24_D16:
       /* Convert back to unorm */
       bits = 24;
       assert(src->num_components == 1);
