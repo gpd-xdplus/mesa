@@ -4145,7 +4145,11 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
       /* if not (a ∧ c) ∨ (b ∧ d) */
       if (!((is_depth && depth_clear) || (is_stencil && stencil_clear)))
          return;
-   } else if (hw_render->color_init[index].op != VK_ATTACHMENT_LOAD_OP_CLEAR) {
+   } else if (hw_render->color_init[index].op != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+              layers == 1) {
+      /* The load op clears one layer; a per-pixel quad would also flatten
+       * the samples of the attachments loaded alongside.
+       */
       return;
    }
 
