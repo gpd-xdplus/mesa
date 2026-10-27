@@ -1777,8 +1777,8 @@ err_out:
    return result;
 }
 
-/* Family 1 is compute and transfer only, for applications that look for a
- * queue without graphics.
+/* Family 1 is compute and transfer only, family 2 transfer only, for
+ * applications that look for a queue without graphics or compute.
  */
 const static VkQueueFamilyProperties
    pvr_queue_family_properties[PVR_QUEUE_FAMILY_COUNT] = {
@@ -1791,6 +1791,12 @@ const static VkQueueFamilyProperties
       },
       {
          .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queueCount = 1,
+         .timestampValidBits = 0,
+         .minImageTransferGranularity = { 1, 1, 1 },
+      },
+      {
+         .queueFlags = VK_QUEUE_TRANSFER_BIT,
          .queueCount = 1,
          .timestampValidBits = 0,
          .minImageTransferGranularity = { 1, 1, 1 },
