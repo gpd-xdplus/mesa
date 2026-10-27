@@ -165,6 +165,9 @@ enum pco_image_meta {
    PCO_IMAGE_META_BUFFER_ELEMS,
    PCO_IMAGE_META_Z_SLICE,
    PCO_IMAGE_META_PCK_INFO,
+   /* A cube view's faces as a single-layer 2D texture state. */
+   PCO_IMAGE_META_FACE_STATE,
+   PCO_IMAGE_META_FACE_STATE_END = PCO_IMAGE_META_FACE_STATE + 3,
 
    PCO_IMAGE_META_COUNT,
 };

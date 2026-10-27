@@ -553,10 +553,17 @@ static nir_def *lower_tex_shadow(nir_builder *b,
 
 /* Sample with the black-border sampler state instead of the white one. */
 #define PCO_TEX_FLAG_BORDER0 (1u << 31)
+/* Coords are (s, t, face[, cube layer]): sample one cube face as 2D. */
+#define PCO_TEX_FLAG_CUBE_FACE (1u << 30)
+/* The seamless side of that branch; not lowered again. */
+#define PCO_TEX_FLAG_SEAMLESS_DONE (1u << 29)
 
 static inline enum gl_access_qualifier tex_access(const nir_tex_instr *tex)
 {
-   return (enum gl_access_qualifier)(tex->backend_flags & ~PCO_TEX_FLAG_BORDER0);
+   return (enum gl_access_qualifier)(tex->backend_flags &
+                                     ~(PCO_TEX_FLAG_BORDER0 |
+                                       PCO_TEX_FLAG_CUBE_FACE |
+                                       PCO_TEX_FLAG_SEAMLESS_DONE));
 }
 
 static nir_tex_instr *clone_tex(nir_builder *b, nir_tex_instr *tex, bool border0)
@@ -566,6 +573,165 @@ static nir_tex_instr *clone_tex(nir_builder *b, nir_tex_instr *tex, bool border0
       clone->backend_flags |= PCO_TEX_FLAG_BORDER0;
    nir_builder_instr_insert(b, &clone->instr);
    return clone;
+}
+
+/* Cube face selection (Vulkan "Cube Map Face Selection"): returns
+ * (s, t, face) with s and t in [0, 1] on the selected face.
+ */
+static nir_def *cube_face_coords(nir_builder *b, nir_def *dir)
+{
+   nir_def *x = nir_channel(b, dir, 0);
+   nir_def *y = nir_channel(b, dir, 1);
+   nir_def *z = nir_channel(b, dir, 2);
+   nir_def *ax = nir_fabs(b, x);
+   nir_def *ay = nir_fabs(b, y);
+   nir_def *az = nir_fabs(b, z);
+
+   nir_def *is_x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *is_y = nir_iand(b, nir_inot(b, is_x), nir_fge(b, ay, az));
+
+   nir_def *px = nir_fge_imm(b, x, 0.0f);
+   nir_def *py = nir_fge_imm(b, y, 0.0f);
+   nir_def *pz = nir_fge_imm(b, z, 0.0f);
+
+   nir_def *sc_x = nir_bcsel(b, px, nir_fneg(b, z), z);
+   nir_def *sc_z = nir_bcsel(b, pz, x, nir_fneg(b, x));
+   nir_def *tc_y = nir_bcsel(b, py, z, nir_fneg(b, z));
+
+   nir_def *sc = nir_bcsel(b, is_x, sc_x, nir_bcsel(b, is_y, x, sc_z));
+   nir_def *tc = nir_bcsel(b, is_y, tc_y, nir_fneg(b, y));
+   nir_def *ma = nir_bcsel(b, is_x, ax, nir_bcsel(b, is_y, ay, az));
+
+   nir_def *face_x = nir_bcsel(b, px, nir_imm_int(b, 0), nir_imm_int(b, 1));
+   nir_def *face_y = nir_bcsel(b, py, nir_imm_int(b, 2), nir_imm_int(b, 3));
+   nir_def *face_z = nir_bcsel(b, pz, nir_imm_int(b, 4), nir_imm_int(b, 5));
+   nir_def *face =
+      nir_bcsel(b, is_x, face_x, nir_bcsel(b, is_y, face_y, face_z));
+
+   nir_def *rcp = nir_fdiv(b, nir_imm_float(b, 0.5f), ma);
+   nir_def *s = nir_ffma(b, sc, rcp, nir_imm_float(b, 0.5f));
+   nir_def *t = nir_ffma(b, tc, rcp, nir_imm_float(b, 0.5f));
+
+   return nir_vec3(b, s, t, nir_i2f32(b, face));
+}
+
+/* The TPU always filters across cube faces (the sampler word's edge bit is
+ * inert; the CR_TPU one is per job). A non-seamless sampler, flagged by that
+ * sampler bit, takes the cube LOD and samples the selected face as 2D.
+ */
+static bool lower_nonseamless_cube(nir_builder *b,
+                                   nir_tex_instr *tex,
+                                   void *cb_data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE ||
+       (tex->backend_flags &
+        (PCO_TEX_FLAG_CUBE_FACE | PCO_TEX_FLAG_SEAMLESS_DONE)))
+      return false;
+
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_tg4:
+      break;
+   default:
+      return false;
+   }
+
+   unsigned smp_desc_set;
+   unsigned smp_binding;
+   pco_unpack_desc(tex->sampler_index, &smp_desc_set, &smp_binding);
+   if (smp_desc_set == PCO_POINT_SAMPLER || smp_desc_set == PCO_IA_SAMPLER)
+      return false;
+
+   nir_def *smp_elem = get_src_def(tex, nir_tex_src_backend2);
+   if (!smp_elem)
+      smp_elem = nir_imm_int(b, 0);
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *smp_state = nir_load_smp_state_pco(b,
+                                               ROGUE_NUM_TEXSTATE_DWORDS,
+                                               smp_elem,
+                                               .desc_set = smp_desc_set,
+                                               .binding = smp_binding,
+                                               .flags = 0);
+   nir_def *nonseamless =
+      nir_ine_imm(b, nir_iand_imm(b, nir_channel(b, smp_state, 3), 1u << 31), 0);
+
+   nir_push_if(b, nonseamless);
+   nir_def *face_def;
+   {
+      nir_tex_instr *face = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      face->backend_flags |= PCO_TEX_FLAG_CUBE_FACE;
+      nir_builder_instr_insert(b, &face->instr);
+      b->cursor = nir_before_instr(&face->instr);
+
+      int coord_idx = nir_tex_instr_src_index(face, nir_tex_src_coord);
+      nir_def *coord = face->src[coord_idx].src.ssa;
+      nir_def *fc = cube_face_coords(b, coord);
+      if (tex->is_array)
+         fc = nir_vec4(b, nir_channel(b, fc, 0), nir_channel(b, fc, 1),
+                       nir_channel(b, fc, 2), nir_channel(b, coord, 3));
+
+      if (tex->op == nir_texop_tex || tex->op == nir_texop_txb) {
+         nir_def *lod;
+         if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+            nir_tex_instr *query = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+            query->op = nir_texop_lod;
+            query->is_shadow = false;
+            query->is_new_style_shadow = false;
+            query->dest_type = nir_type_float32;
+            query->def.num_components = 2;
+            nir_builder_instr_insert(b, &query->instr);
+            int qidx = nir_tex_instr_src_index(query, nir_tex_src_bias);
+            if (qidx >= 0)
+               nir_tex_instr_remove_src(query, qidx);
+            qidx = nir_tex_instr_src_index(query, nir_tex_src_comparator);
+            if (qidx >= 0)
+               nir_tex_instr_remove_src(query, qidx);
+            lod = nir_channel(b, &query->def, 1);
+         } else {
+            lod = nir_imm_float(b, 0.0f);
+         }
+
+         int bias_idx = nir_tex_instr_src_index(face, nir_tex_src_bias);
+         if (bias_idx >= 0) {
+            lod = nir_fadd(b, lod, face->src[bias_idx].src.ssa);
+            nir_tex_instr_remove_src(face, bias_idx);
+         }
+         face->op = nir_texop_txl;
+         nir_tex_instr_add_src(face, nir_tex_src_lod, lod);
+      }
+
+      coord_idx = nir_tex_instr_src_index(face, nir_tex_src_coord);
+      nir_src_rewrite(&face->src[coord_idx].src, fc);
+      b->cursor = nir_after_instr(&face->instr);
+      face_def = &face->def;
+   }
+   nir_push_else(b, NULL);
+   nir_def *cube_def;
+   {
+      nir_tex_instr *cube = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      cube->backend_flags |= PCO_TEX_FLAG_SEAMLESS_DONE;
+      nir_builder_instr_insert(b, &cube->instr);
+      cube_def = &cube->def;
+   }
+   nir_pop_if(b, NULL);
+
+   nir_def_rewrite_uses(&tex->def, nir_if_phi(b, face_def, cube_def));
+   nir_instr_remove(&tex->instr);
+   return true;
+}
+
+bool pco_nir_lower_nonseamless_cube(nir_shader *shader)
+{
+   if (shader->info.internal)
+      return false;
+
+   return nir_shader_tex_pass(shader,
+                              lower_nonseamless_cube,
+                              nir_metadata_none,
+                              NULL);
 }
 
 /* A custom border colour of a compressed texture is sampled twice, with an
@@ -741,7 +907,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       (!tex->is_array || hw_array_support) &&
       !(data->common.sampler_2d_view_of_3d &&
         tex->sampler_dim == GLSL_SAMPLER_DIM_2D) &&
-      !(tex->backend_flags & PCO_TEX_FLAG_BORDER0);
+      !(tex->backend_flags & (PCO_TEX_FLAG_BORDER0 | PCO_TEX_FLAG_CUBE_FACE));
 
    /* The driver's own samplers have no variants; theirs are fixed states. */
    const bool internal_smp = smp_desc_set == PCO_POINT_SAMPLER ||
@@ -774,6 +940,39 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    bool is_cube_array = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
                         tex->is_array;
+
+   if (tex->backend_flags & PCO_TEX_FLAG_CUBE_FACE) {
+      nir_def *coord = tex_srcs[nir_tex_src_coord];
+      nir_def *layer = nir_f2i32(b, nir_channel(b, coord, 2));
+      if (tex->is_array) {
+         nir_def *cube = nir_f2i32_rtne(b, nir_channel(b, coord, 3));
+         cube = nir_iclamp(b, cube, nir_imm_int(b, 0),
+                           usclib_tex_state_array_max(b, tex_state));
+         layer = nir_iadd(b, layer, nir_imul_imm(b, cube, 6));
+      }
+
+      nir_def *offset =
+         nir_imul(b, layer, nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE));
+      nir_def *base = usclib_tex_state_address(b, tex_state);
+      nir_def *addr = nir_uadd64_32(b, nir_channel(b, base, 0),
+                                    nir_channel(b, base, 1), offset);
+      params.addr_lo = nir_channel(b, addr, 0);
+      params.addr_hi = nir_channel(b, addr, 1);
+
+      params.tex_state = nir_load_tex_state_pco(b,
+                                                ROGUE_NUM_TEXSTATE_DWORDS,
+                                                tex_elem,
+                                                .desc_set = tex_desc_set,
+                                                .binding = tex_binding,
+                                                .flags = 1);
+
+      tex_srcs[nir_tex_src_coord] = nir_trim_vector(b, coord, 2);
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = false;
+      params.sampler_dim = tex->sampler_dim;
+      is_cube_array = false;
+      data->common.uses.usclib = true;
+   }
    bool is_2d_view_of_3d = false;
 
    /* A buffer fetch past the view's last texel reads zero. */
