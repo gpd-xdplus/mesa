@@ -324,5 +324,24 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
    state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format);
 
+   /* Non-seamless cube sampling reads one face as 2D at a face offset. */
+   if (info->type == VK_IMAGE_VIEW_TYPE_CUBE ||
+       info->type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+      struct pvr_texture_state_info face_info = *info;
+      struct pvr_image_descriptor face;
+
+      face_info.type = VK_IMAGE_VIEW_TYPE_2D;
+      face_info.is_cube = false;
+      face_info.array_size = 1;
+
+      VkResult result = pvr_arch_pack_tex_state(device, &face_info, &face);
+      if (result != VK_SUCCESS)
+         return result;
+
+      memcpy(&state->meta[PCO_IMAGE_META_FACE_STATE],
+             face.words,
+             sizeof(face.words));
+   }
+
    return VK_SUCCESS;
 }
