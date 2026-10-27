@@ -1562,12 +1562,15 @@ static VkResult pvr_clear_image_range(struct pvr_cmd_buffer *cmd_buffer,
 
    /* Clear a raw-copied format with its packed texel as raw channels; the
     * fill writes nothing for normalized three-byte texels, nor for the 4444
-    * formats the PBE has no entry for; A8's fill would take channel 0.
+    * formats and the one/two-channel sRGB formats the PBE has no entry for;
+    * A8's fill would take channel 0.
     */
    if (pvr_format_needs_raw_copy(format) ||
        format == VK_FORMAT_A8_UNORM ||
        format == VK_FORMAT_A4R4G4B4_UNORM_PACK16 ||
        format == VK_FORMAT_A4B4G4R4_UNORM_PACK16 ||
+       format == VK_FORMAT_R4G4B4A4_UNORM_PACK16 ||
+       format == VK_FORMAT_R8_SRGB || format == VK_FORMAT_R8G8_SRGB ||
        (vk_format_get_blocksize(format) == 3 && !vk_format_is_int(format))) {
       uint8_t texel[16] = { 0 };
 
