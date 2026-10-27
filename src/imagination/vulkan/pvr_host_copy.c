@@ -105,9 +105,10 @@ static uint64_t pvr_host_block_offset(const struct pvr_image *image,
    }
 
    case PVR_MEMLAYOUT_3DTWIDDLED: {
-      const uint32_t d =
-         u_minify(plane->physical_extent.depth, level);
-      return offset + (uint64_t)pvr_twiddle3d(x, y, z, w, h, d) * block_size;
+      const uint32_t tw = u_minify(image->vk.extent.width, level);
+      const uint32_t th = u_minify(image->vk.extent.height, level);
+      const uint32_t td = u_minify(image->vk.extent.depth, level);
+      return offset + (uint64_t)pvr_twiddle3d(x, y, z, tw, th, td) * block_size;
    }
 
    default:
