@@ -2137,6 +2137,13 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
       /* The other sampler states (gather, black border, black-border gather)
        * follow the standard state and metadata, in flag order.
        */
+      /* An image's face state sits in its metadata. */
+      if (!smp && nir_intrinsic_flags(intr)) {
+         state_words = pco_ref_offset(state_words,
+                                      ROGUE_NUM_TEXSTATE_DWORDS +
+                                         PCO_IMAGE_META_FACE_STATE);
+      }
+
       if (smp && nir_intrinsic_flags(intr)) {
          state_words = pco_ref_offset(state_words, PCO_SAMPLER_META_COUNT);
          state_words = pco_ref_offset(state_words,
