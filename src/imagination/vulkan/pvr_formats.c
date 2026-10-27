@@ -783,11 +783,6 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       goto err_unsupported_format;
    }
 
-   if (info->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) {
-      result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
-      goto err_unsupported_format;
-   }
-
    /* Sparse images take opaque binds of one contiguous range only. */
    if (info->flags & (VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) {

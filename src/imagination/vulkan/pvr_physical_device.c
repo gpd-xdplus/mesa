@@ -1338,7 +1338,7 @@ static bool pvr_physical_device_get_properties(
       .lineSubPixelPrecisionBits = line_sub_pixel_precision_bits,
 
       /* VK_KHR_maintenance6 */
-      .blockTexelViewCompatibleMultipleLayers = false,
+      .blockTexelViewCompatibleMultipleLayers = true,
       .maxCombinedImageSamplerDescriptorCount = 3,
       .fragmentShadingRateClampCombinerInputs = false,
 
