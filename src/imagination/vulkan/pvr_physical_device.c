@@ -799,6 +799,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_custom_border_color */
       .customBorderColors = true,
+      .customBorderColorWithoutFormat = true,
 
       /* VK_EXT_depth_clip_control */
       .depthClipControl = true,

@@ -94,6 +94,10 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       sampler->vk.ycbcr_conversion &&
       pvr_ycbcr_format_is_sw(sampler->vk.ycbcr_conversion->state.format);
 
+   sampler->formatless = vk_border_color_is_custom(sampler->vk.border_color) &&
+                         sampler->vk.format == VK_FORMAT_UNDEFINED &&
+                         !sampler->vk.ycbcr_conversion;
+
    /* A D16S8 view samples D24S8 texels; its border is laid out the same. */
    if (sampler->vk.format == VK_FORMAT_D16_UNORM_S8_UINT)
       sampler->vk.format = VK_FORMAT_D24_UNORM_S8_UINT;
@@ -148,6 +152,10 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       if (!sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_RG] &&
           !sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_BA])
          sampler->descriptor.meta[PCO_SAMPLER_META_BORDER_RG] = 0x8000;
+   } else if (sampler->formatless) {
+      /* Its own entry fills every slot: made only if sampled without a view. */
+      sampler->border_color_table_index = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      sampler->entry_pending = true;
    } else {
       result = pvr_arch_border_color_table_get_or_create_entry(
          device,
@@ -389,6 +397,22 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       pvr_sampler_word0_set_filter(chroma->lod0_words, chroma_filter);
    }
 
+   if (sampler->formatless) {
+      const VkSamplerBorderColorComponentMappingCreateInfoEXT *mapping =
+         vk_find_struct_const(
+            pCreateInfo->pNext,
+            SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
+
+      sampler->create_info = *pCreateInfo;
+      sampler->create_info.pNext = NULL;
+      sampler->has_component_mapping = mapping != NULL;
+      if (mapping) {
+         sampler->component_mapping = *mapping;
+         sampler->component_mapping.pNext = NULL;
+      }
+      simple_mtx_init(&sampler->view_mtx, mtx_plain);
+   }
+
    *pSampler = pvr_sampler_to_handle(sampler);
 
    return VK_SUCCESS;
@@ -410,6 +434,16 @@ void PVR_PER_ARCH(DestroySampler)(VkDevice _device,
    if (!sampler)
       return;
 
+   if (sampler->formatless) {
+      for (uint32_t i = 0; i < sampler->view_count; i++) {
+         PVR_PER_ARCH(DestroySampler)(_device,
+                                      pvr_sampler_to_handle(
+                                         sampler->views[i].sampler),
+                                      &device->vk.alloc);
+      }
+      simple_mtx_destroy(&sampler->view_mtx);
+   }
+
    pvr_arch_border_color_table_release_entry(device->border_color_table,
                                              sampler);
 
@@ -421,4 +455,114 @@ void PVR_PER_ARCH(DestroySampler)(VkDevice _device,
    }
 
    vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
+}
+
+/* The sampler a formatless custom border colour samples this view format
+ * with: one made as if the colour carried that format. Falls back to the
+ * formatless sampler when none can be made.
+ */
+struct pvr_sampler *
+PVR_PER_ARCH(sampler_for_view)(struct pvr_device *device,
+                               struct pvr_sampler *sampler,
+                               VkFormat view_format)
+{
+   struct pvr_sampler *result = sampler;
+
+   if (!sampler->formatless)
+      return sampler;
+
+   if (view_format == VK_FORMAT_UNDEFINED) {
+      PVR_PER_ARCH(sampler_ensure_entry)(device, sampler);
+      return sampler;
+   }
+
+   simple_mtx_lock(&sampler->view_mtx);
+
+   for (uint32_t i = 0; i < sampler->view_count; i++) {
+      if (sampler->views[i].format == view_format) {
+         result = sampler->views[i].sampler;
+         goto out;
+      }
+   }
+
+   if (sampler->view_count < ARRAY_SIZE(sampler->views)) {
+      VkSamplerReductionModeCreateInfo reduction = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+         .reductionMode = sampler->vk.reduction_mode,
+      };
+      VkSamplerCustomBorderColorCreateInfoEXT border = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+         .pNext = &reduction,
+         .customBorderColor = sampler->vk.border_color_value,
+         .format = view_format,
+      };
+      VkSamplerBorderColorComponentMappingCreateInfoEXT mapping =
+         sampler->component_mapping;
+      VkSamplerCreateInfo info = sampler->create_info;
+      VkSampler handle;
+
+      if (sampler->has_component_mapping) {
+         mapping.pNext = &border;
+         info.pNext = &mapping;
+      } else {
+         info.pNext = &border;
+      }
+
+      if (PVR_PER_ARCH(CreateSampler)(pvr_device_to_handle(device),
+                                      &info,
+                                      &device->vk.alloc,
+                                      &handle) == VK_SUCCESS) {
+         result = pvr_sampler_from_handle(handle);
+         sampler->views[sampler->view_count].format = view_format;
+         sampler->views[sampler->view_count].sampler = result;
+         sampler->view_count++;
+      }
+   }
+
+out:
+   simple_mtx_unlock(&sampler->view_mtx);
+
+   if (result == sampler)
+      PVR_PER_ARCH(sampler_ensure_entry)(device, sampler);
+
+   return result;
+}
+
+/* Give a formatless sampler its own entry on first use without a view. Keeps
+ * a built-in border if the table is full.
+ */
+void PVR_PER_ARCH(sampler_ensure_entry)(struct pvr_device *device,
+                                        struct pvr_sampler *sampler)
+{
+   if (!sampler->formatless)
+      return;
+
+   simple_mtx_lock(&sampler->view_mtx);
+
+   if (sampler->entry_pending) {
+      uint32_t index;
+
+      sampler->entry_pending = false;
+      if (pvr_arch_border_color_table_get_or_create_entry(
+             device,
+             sampler,
+             device->border_color_table,
+             &index) == VK_SUCCESS) {
+         const uint64_t mask = BITFIELD64_RANGE(50, 6);
+         uint64_t *const word0[] = {
+            &sampler->descriptor.words[0],
+            &sampler->descriptor.gather_words[0],
+            &sampler->descriptor.lod0_words[0],
+            &sampler->descriptor.fetch0_words[0],
+            &sampler->descriptor.fetch_words[0],
+         };
+
+         sampler->border_color_table_index = index;
+         sampler->border_alt_table_index = index;
+         for (unsigned i = 0; i < ARRAY_SIZE(word0); i++)
+            *word0[i] = (*word0[i] & ~mask) | ((uint64_t)index << 50);
+      }
+   }
+
+   simple_mtx_unlock(&sampler->view_mtx);
 }

@@ -11,6 +11,7 @@
 #include "vk_log.h"
 #include "vk_util.h"
 
+#include "pvr_border.h"
 #include "pvr_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
@@ -137,6 +138,10 @@ write_sampler(const struct pvr_descriptor_set *set,
       sampler = info_sampler;
    }
 
+   pvr_arch_sampler_ensure_entry(
+      container_of(set->base.device, struct pvr_device, vk),
+      sampler);
+
    struct pvr_sampler_descriptor sampler_desc = sampler->descriptor;
    desc_put(set, desc_offset, &sampler_desc, sizeof(sampler_desc));
 }
@@ -149,6 +154,17 @@ write_image_sampler_plane(const struct pvr_descriptor_set *set,
                           unsigned desc_offset)
 {
    struct pvr_combined_image_sampler_descriptor image_sampler_desc = { 0 };
+
+   {
+      VK_FROM_HANDLE(pvr_image_view, view, image_info->imageView);
+      struct pvr_device *const device =
+         container_of(set->base.device, struct pvr_device, vk);
+      const VkFormat view_format = view && !view->plane_count
+                                      ? view->vk.view_format
+                                      : VK_FORMAT_UNDEFINED;
+
+      sampler = pvr_arch_sampler_for_view(device, sampler, view_format);
+   }
 
    image_sampler_desc.sampler = plane && sampler->plane_count > 1
                                    ? sampler->chroma_descriptor

@@ -108,6 +108,15 @@ void PVR_PER_ARCH(border_color_table_release_entry)(
       PVR_PER_ARCH(border_color_table_release_entry)
 
 bool PVR_PER_ARCH(border_color_view_needs_alt)(VkFormat view_format);
+
+struct pvr_sampler *PVR_PER_ARCH(sampler_for_view)(struct pvr_device *device,
+                                                   struct pvr_sampler *sampler,
+                                                   VkFormat view_format);
+#   define pvr_arch_sampler_for_view PVR_PER_ARCH(sampler_for_view)
+
+void PVR_PER_ARCH(sampler_ensure_entry)(struct pvr_device *device,
+                                        struct pvr_sampler *sampler);
+#   define pvr_arch_sampler_ensure_entry PVR_PER_ARCH(sampler_ensure_entry)
 #   define pvr_arch_border_color_view_needs_alt \
       PVR_PER_ARCH(border_color_view_needs_alt)
 

@@ -16,6 +16,7 @@
 
 #include <stdint.h>
 
+#include "util/simple_mtx.h"
 #include "vk_sampler.h"
 
 #include "pvr_common.h"
@@ -33,6 +34,21 @@ struct pvr_sampler {
     */
    uint32_t plane_count;
    struct pvr_sampler_descriptor chroma_descriptor;
+
+   /* A formatless custom border colour: samplers made for the formats of the
+    * views it is combined with, from a copy of its create info.
+    */
+   bool formatless;
+   bool entry_pending;
+   VkSamplerCreateInfo create_info;
+   VkSamplerBorderColorComponentMappingCreateInfoEXT component_mapping;
+   bool has_component_mapping;
+   simple_mtx_t view_mtx;
+   uint32_t view_count;
+   struct {
+      VkFormat format;
+      struct pvr_sampler *sampler;
+   } views[8];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_sampler,
