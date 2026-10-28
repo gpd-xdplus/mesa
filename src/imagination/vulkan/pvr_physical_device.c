@@ -1208,18 +1208,18 @@ static bool pvr_physical_device_get_properties(
       .robustUniformBufferAccessSizeAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
 
       /* Vulkan 1.2 / VK_KHR_shader_float_controls */
-      .denormBehaviorIndependence =
-         VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY,
-      .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
+      .denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
+      .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
       .shaderSignedZeroInfNanPreserveFloat16 = true,
       .shaderSignedZeroInfNanPreserveFloat32 = true,
       .shaderSignedZeroInfNanPreserveFloat64 = true,
       .shaderDenormPreserveFloat16 = true,
       .shaderDenormPreserveFloat32 = false,
       .shaderDenormPreserveFloat64 = true,
-      .shaderDenormFlushToZeroFloat16 = false,
-      .shaderDenormFlushToZeroFloat32 = false,
-      .shaderDenormFlushToZeroFloat64 = false,
+      /* Emulated by the compiler. */
+      .shaderDenormFlushToZeroFloat16 = true,
+      .shaderDenormFlushToZeroFloat32 = true,
+      .shaderDenormFlushToZeroFloat64 = true,
       .shaderRoundingModeRTEFloat16 = usc_alu_roundingmode_rne,
       .shaderRoundingModeRTEFloat32 = usc_alu_roundingmode_rne,
       /* The soft-fp64 library always rounds to nearest even. */
