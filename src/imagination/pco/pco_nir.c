@@ -1541,9 +1541,66 @@ static bool is_int_atomic(const nir_instr *instr, UNUSED const void *data)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
+/* The ALU keeps denormals; a flush-to-zero execution mode is emulated by
+ * flushing every float operand and result of the sizes it names.
+ */
+static nir_def *flush_denorm(nir_builder *b, nir_def *x)
+{
+   unsigned bits = x->bit_size;
+   uint64_t exp_mask = bits == 16   ? 0x7c00
+                       : bits == 32 ? 0x7f800000
+                                    : 0x7ff0000000000000ull;
+   uint64_t sign_mask = 1ull << (bits - 1);
+
+   nir_def *is_denorm = nir_ieq_imm(b, nir_iand_imm(b, x, exp_mask), 0);
+   return nir_bcsel(b, is_denorm, nir_iand_imm(b, x, sign_mask), x);
+}
+
+static bool lower_ftz_alu(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   unsigned mode = *(unsigned *)data;
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   bool progress = false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   for (unsigned s = 0; s < info->num_inputs; ++s) {
+      nir_def *src = alu->src[s].src.ssa;
+      if (nir_alu_type_get_base_type(info->input_types[s]) != nir_type_float ||
+          !nir_is_denorm_flush_to_zero(mode, src->bit_size))
+         continue;
+
+      nir_src_rewrite(&alu->src[s].src, flush_denorm(b, src));
+      progress = true;
+   }
+
+   if (nir_alu_type_get_base_type(info->output_type) == nir_type_float &&
+       nir_is_denorm_flush_to_zero(mode, alu->def.bit_size)) {
+      b->cursor = nir_after_instr(&alu->instr);
+      nir_def *flushed = flush_denorm(b, &alu->def);
+      nir_def_rewrite_uses_after(&alu->def, flushed);
+      progress = true;
+   }
+
+   return progress;
+}
+
+static bool pco_nir_lower_ftz(nir_shader *nir)
+{
+   unsigned mode = nir->info.float_controls_execution_mode;
+   if (!nir_is_denorm_flush_to_zero(mode, 16) &&
+       !nir_is_denorm_flush_to_zero(mode, 32) &&
+       !nir_is_denorm_flush_to_zero(mode, 64))
+      return false;
+
+   return nir_shader_alu_pass(nir, lower_ftz_alu, nir_metadata_control_flow,
+                              &mode);
+}
+
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
+
+   NIR_PASS(_, nir, pco_nir_lower_ftz);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       nir_shader_intrinsics_pass(nir, check_mem_writes, nir_metadata_all, NULL);
