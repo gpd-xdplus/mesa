@@ -849,24 +849,42 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
    if (!large_hwreg_count)
       return false;
 
-   /* We'd need more than one indexed register to support this. */
-   assert((max_large_offset - min_large_offset) <= ROGUE_MAX_REG_OFFSET);
+   /* Offsets from an index register reach ROGUE_MAX_REG_OFFSET: registers
+    * spread wider than that take a second index register.
+    */
+   unsigned base[2] = { min_large_offset, ~0u };
+   for (unsigned u = 0; u < large_hwreg_count; ++u) {
+      unsigned offset = pco_ref_get_reg_index(*large_hwregs[u]);
+      if (offset - base[0] > ROGUE_MAX_REG_OFFSET)
+         base[1] = MIN2(base[1], offset);
+   }
+   assert(base[1] == ~0u ||
+          max_large_offset - base[1] <= ROGUE_MAX_REG_OFFSET);
 
    pco_builder b =
       pco_builder_create(instr->parent_func, pco_cursor_before_instr(instr));
 
-   unsigned idx_reg_num = 0;
-   pco_ref idx_reg =
-      pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
+   for (unsigned idx_reg_num = 0; idx_reg_num < 2; ++idx_reg_num) {
+      if (base[idx_reg_num] == ~0u)
+         continue;
 
-   pco_ref imm = pco_ref_imm32(min_large_offset);
-   pco_movi32(&b, idx_reg, imm, .exec_cnd = pco_instr_get_exec_cnd(instr));
+      pco_ref idx_reg =
+         pco_ref_hwreg_idx(idx_reg_num, idx_reg_num, PCO_REG_CLASS_INDEX);
+      pco_movi32(&b,
+                 idx_reg,
+                 pco_ref_imm32(base[idx_reg_num]),
+                 .exec_cnd = pco_instr_get_exec_cnd(instr));
+   }
 
    /* Remap the offset for each large hwreg and replace it with the indexed
     * register.
     */
    for (unsigned u = 0; u < large_hwreg_count; ++u) {
-      *large_hwregs[u] = pco_ref_offset(*large_hwregs[u], -min_large_offset);
+      unsigned offset = pco_ref_get_reg_index(*large_hwregs[u]);
+      unsigned idx_reg_num =
+         offset - base[0] > ROGUE_MAX_REG_OFFSET ? 1 : 0;
+
+      *large_hwregs[u] = pco_ref_offset(*large_hwregs[u], -base[idx_reg_num]);
       *large_hwregs[u] = pco_ref_hwreg_idx_from(idx_reg_num, *large_hwregs[u]);
    }
 
