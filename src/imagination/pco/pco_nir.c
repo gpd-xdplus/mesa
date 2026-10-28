@@ -2092,7 +2092,8 @@ static bool gather_promoted_ubo(UNUSED nir_builder *b,
  */
 static void pco_nir_promote_ubos(nir_shader *nir, pco_common_data *common)
 {
-   if (PCO_DEBUG(NO_UBO_PROMOTE) || common->robust_buffer_access)
+   if (PCO_DEBUG(NO_UBO_PROMOTE) || common->robust_buffer_access ||
+       common->descriptor_buffer)
       return;
 
    nir_shader_intrinsics_pass(nir, gather_promoted_ubo, nir_metadata_all, common);

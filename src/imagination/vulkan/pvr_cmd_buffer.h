@@ -638,6 +638,8 @@ struct pvr_cmd_buffer_state {
 
    struct pvr_descriptor_state gfx_desc_state;
    struct pvr_descriptor_state compute_desc_state;
+   /** Addresses of the bound descriptor buffers. */
+   uint64_t descriptor_buffers[PVR_MAX_DESCRIPTOR_SETS];
 
    struct pvr_push_constants push_consts[PVR_STAGE_ALLOCATION_COUNT];
 

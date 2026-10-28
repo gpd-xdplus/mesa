@@ -485,6 +485,43 @@ VkResult PVR_PER_ARCH(image_view_get_mrtss)(struct pvr_device *device,
 }
 
 VkResult
+PVR_PER_ARCH(pack_buffer_view_state)(struct pvr_device *device,
+                                     pvr_dev_addr_t addr,
+                                     VkFormat format,
+                                     uint64_t range,
+                                     struct pvr_image_descriptor *state)
+{
+   const uint32_t elements = range / vk_format_get_blocksize(format);
+   struct pvr_texture_state_info info = { 0 };
+
+   info.base_level = 0U;
+   info.mip_levels = 1U;
+   info.mipmaps_present = false;
+   info.extent.width = PVR_BUFFER_VIEW_WIDTH;
+   info.extent.height = DIV_ROUND_UP(elements, PVR_BUFFER_VIEW_WIDTH);
+   info.extent.depth = 0U;
+   info.sample_count = 1U;
+   info.stride = PVR_BUFFER_VIEW_WIDTH;
+   info.offset = 0U;
+   info.addr = addr;
+   info.mem_layout = PVR_MEMLAYOUT_LINEAR;
+   info.is_cube = false;
+   info.type = VK_IMAGE_VIEW_TYPE_2D;
+   info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
+   info.format = format;
+   info.flags = PVR_TEXFLAGS_INDEX_LOOKUP;
+   info.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+   info.buffer_elems = elements;
+
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, tpu_array_textures))
+      info.array_size = 1U;
+
+   memcpy(info.swizzle, pvr_get_format_swizzle(format), sizeof(info.swizzle));
+
+   return pvr_arch_pack_tex_state(device, &info, state);
+}
+
+VkResult
 PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
                                const VkBufferViewCreateInfo *pCreateInfo,
                                const VkAllocationCallbacks *pAllocator,
@@ -492,8 +529,6 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
 {
    VK_FROM_HANDLE(pvr_buffer, buffer, pCreateInfo->buffer);
    VK_FROM_HANDLE(pvr_device, device, _device);
-   struct pvr_texture_state_info info = { 0 };
-   const uint8_t *format_swizzle;
    struct pvr_buffer_view *bview;
    VkResult result;
 
@@ -515,32 +550,12 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
 
    bview->num_rows = DIV_ROUND_UP(bview->vk.elements, PVR_BUFFER_VIEW_WIDTH);
 
-   info.base_level = 0U;
-   info.mip_levels = 1U;
-   info.mipmaps_present = false;
-   info.extent.width = PVR_BUFFER_VIEW_WIDTH;
-   info.extent.height = bview->num_rows;
-   info.extent.depth = 0U;
-   info.sample_count = 1U;
-   info.stride = PVR_BUFFER_VIEW_WIDTH;
-   info.offset = 0U;
-   info.addr = PVR_DEV_ADDR_OFFSET(buffer->dev_addr, pCreateInfo->offset);
-   info.mem_layout = PVR_MEMLAYOUT_LINEAR;
-   info.is_cube = false;
-   info.type = VK_IMAGE_VIEW_TYPE_2D;
-   info.tex_state_type = PVR_TEXTURE_STATE_SAMPLE;
-   info.format = bview->vk.format;
-   info.flags = PVR_TEXFLAGS_INDEX_LOOKUP;
-   info.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
-   info.buffer_elems = bview->vk.elements;
-
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, tpu_array_textures))
-      info.array_size = 1U;
-
-   format_swizzle = pvr_get_format_swizzle(info.format);
-   memcpy(info.swizzle, format_swizzle, sizeof(info.swizzle));
-
-   result = pvr_arch_pack_tex_state(device, &info, &bview->image_state);
+   result = pvr_arch_pack_buffer_view_state(
+      device,
+      PVR_DEV_ADDR_OFFSET(buffer->dev_addr, pCreateInfo->offset),
+      bview->vk.format,
+      bview->vk.range,
+      &bview->image_state);
    if (result != VK_SUCCESS)
       goto err_vk_buffer_view_destroy;
 

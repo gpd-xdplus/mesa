@@ -154,6 +154,24 @@ pvr_mutable_type_list(const VkDescriptorSetLayoutCreateInfo *info,
    return NULL;
 }
 
+void pvr_rogue_descriptor_set_layout_write_embedded(
+   struct pvr_device *device,
+   const struct pvr_descriptor_set_layout *layout,
+   void *map);
+
+static void
+pvr_descriptor_set_layout_destroy(struct vk_device *vk_device,
+                                  struct vk_descriptor_set_layout *vk_layout)
+{
+   struct pvr_descriptor_set_layout *layout =
+      vk_to_pvr_descriptor_set_layout(vk_layout);
+
+   if (layout->embedded_bo)
+      pvr_bo_suballoc_free(layout->embedded_bo);
+
+   vk_descriptor_set_layout_destroy(vk_device, vk_layout);
+}
+
 VkResult pvr_CreateDescriptorSetLayout(
    VkDevice _device,
    const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
@@ -314,6 +332,30 @@ VkResult pvr_CreateDescriptorSetLayout(
    _mesa_blake3_final(&ctx, layout->vk.blake3);
 
    vk_destroy_sorted_bindings(&device->vk, pAllocator, sorted);
+
+   layout->vk.destroy = pvr_descriptor_set_layout_destroy;
+
+   /* Embedded samplers have no application memory: the layout holds it. */
+   if (layout->flags &
+       VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT &&
+       layout->size) {
+      result = pvr_bo_suballoc(&device->suballoc_general,
+                               layout->size,
+                               PVR_DESCRIPTOR_BUFFER_ALIGNMENT,
+                               true,
+                               &layout->embedded_bo);
+      if (result != VK_SUCCESS) {
+         vk_descriptor_set_layout_unref(&device->vk, &layout->vk);
+         return vk_error(device, result);
+      }
+
+      enum pvr_device_arch arch = device->pdevice->dev_info.ident.arch;
+      PVR_ARCH_DISPATCH(descriptor_set_layout_write_embedded,
+                        arch,
+                        device,
+                        layout,
+                        pvr_bo_suballoc_get_map_addr(layout->embedded_bo));
+   }
 
    *pSetLayout = pvr_descriptor_set_layout_to_handle(layout);
 
@@ -632,4 +674,57 @@ void pvr_GetDescriptorSetLayoutSupport(
       descriptor_count += pCreateInfo->pBindings[i].descriptorCount;
 
    pSupport->supported = descriptor_count <= PVR_MAX_DESCRIPTORS_PER_SET;
+}
+
+void pvr_GetDescriptorSetLayoutSizeEXT(VkDevice _device,
+                                       VkDescriptorSetLayout _layout,
+                                       VkDeviceSize *pLayoutSizeInBytes)
+{
+   VK_FROM_HANDLE(pvr_descriptor_set_layout, layout, _layout);
+
+   *pLayoutSizeInBytes = layout->size;
+}
+
+void pvr_GetDescriptorSetLayoutBindingOffsetEXT(VkDevice _device,
+                                                VkDescriptorSetLayout _layout,
+                                                uint32_t binding,
+                                                VkDeviceSize *pOffset)
+{
+   VK_FROM_HANDLE(pvr_descriptor_set_layout, layout, _layout);
+
+   assert(binding < layout->binding_count);
+   *pOffset = layout->bindings[binding].offset;
+}
+
+/* No capture and replay: the descriptors hold plain device addresses. */
+VkResult pvr_GetBufferOpaqueCaptureDescriptorDataEXT(
+   VkDevice _device,
+   const VkBufferCaptureDescriptorDataInfoEXT *pInfo,
+   void *pData)
+{
+   return VK_SUCCESS;
+}
+
+VkResult pvr_GetImageOpaqueCaptureDescriptorDataEXT(
+   VkDevice _device,
+   const VkImageCaptureDescriptorDataInfoEXT *pInfo,
+   void *pData)
+{
+   return VK_SUCCESS;
+}
+
+VkResult pvr_GetImageViewOpaqueCaptureDescriptorDataEXT(
+   VkDevice _device,
+   const VkImageViewCaptureDescriptorDataInfoEXT *pInfo,
+   void *pData)
+{
+   return VK_SUCCESS;
+}
+
+VkResult pvr_GetSamplerOpaqueCaptureDescriptorDataEXT(
+   VkDevice _device,
+   const VkSamplerCaptureDescriptorDataInfoEXT *pInfo,
+   void *pData)
+{
+   return VK_SUCCESS;
 }

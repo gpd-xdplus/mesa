@@ -263,6 +263,13 @@ VkResult PVR_PER_ARCH(image_view_get_mrtss)(struct pvr_device *device,
                                             uint32_t samples,
                                             struct pvr_image_view **view_out);
 #   define pvr_arch_image_view_get_mrtss PVR_PER_ARCH(image_view_get_mrtss)
+
+VkResult PVR_PER_ARCH(pack_buffer_view_state)(struct pvr_device *device,
+                                              pvr_dev_addr_t addr,
+                                              VkFormat format,
+                                              uint64_t range,
+                                              struct pvr_image_descriptor *state);
+#   define pvr_arch_pack_buffer_view_state PVR_PER_ARCH(pack_buffer_view_state)
 #endif
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR

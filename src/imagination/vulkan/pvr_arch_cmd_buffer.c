@@ -251,6 +251,10 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
            cmd_buffer->state.gfx_desc_state.push_set);
    vk_free(&cmd_buffer->vk.pool->alloc,
            cmd_buffer->state.compute_desc_state.push_set);
+   vk_free(&cmd_buffer->vk.pool->alloc,
+           cmd_buffer->state.gfx_desc_state.buffer_sets);
+   vk_free(&cmd_buffer->vk.pool->alloc,
+           cmd_buffer->state.compute_desc_state.buffer_sets);
    pvr_tess_heap_check(cmd_buffer);
    if (cmd_buffer->state.tess.heap_bo) {
       pvr_tess_heap_put(cmd_buffer->device, cmd_buffer->state.tess.heap_bo);
@@ -3758,6 +3762,117 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       cmd_buffer->state.dirty.compute_desc_dirty = true;
+}
+
+void PVR_PER_ARCH(CmdBindDescriptorBuffersEXT)(
+   VkCommandBuffer commandBuffer,
+   uint32_t bufferCount,
+   const VkDescriptorBufferBindingInfoEXT *pBindingInfos)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+
+   for (uint32_t i = 0; i < bufferCount; i++)
+      cmd_buffer->state.descriptor_buffers[i] = pBindingInfos[i].address;
+}
+
+/* A set bound from a descriptor buffer is its address: the PDS DMAs it from
+ * there when the shader runs, so the buffer's contents are read at execution.
+ */
+static void
+pvr_cmd_bind_buffer_set(struct pvr_cmd_buffer *cmd_buffer,
+                        VkPipelineBindPoint bind_point,
+                        const struct vk_pipeline_layout *pipeline_layout,
+                        uint32_t desc_set,
+                        uint64_t addr)
+{
+   struct pvr_descriptor_state *desc_state =
+      pvr_get_descriptors_state(cmd_buffer, bind_point);
+
+   if (!desc_state->buffer_sets) {
+      desc_state->buffer_sets =
+         vk_zalloc(&cmd_buffer->vk.pool->alloc,
+                   PVR_MAX_DESCRIPTOR_SETS * sizeof(struct pvr_descriptor_set),
+                   8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!desc_state->buffer_sets) {
+         vk_command_buffer_set_error(&cmd_buffer->vk,
+                                     VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   }
+
+   struct pvr_descriptor_set *set = &desc_state->buffer_sets[desc_set];
+   struct pvr_descriptor_set_layout *set_layout =
+      vk_to_pvr_descriptor_set_layout(pipeline_layout->set_layouts[desc_set]);
+
+   set->layout = set_layout;
+   set->size = set_layout->size;
+   set->dev_size = set_layout->size;
+   set->dev_addr = PVR_DEV_ADDR(addr);
+
+   desc_state->sets[desc_set] = set;
+   desc_state->dirty_sets |= BITFIELD_BIT(desc_set);
+
+   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE)
+      cmd_buffer->state.dirty.compute_desc_dirty = true;
+   else
+      cmd_buffer->state.dirty.gfx_desc_dirty = true;
+}
+
+static void
+pvr_cmd_bind_buffer_sets(struct pvr_cmd_buffer *cmd_buffer,
+                         VkShaderStageFlags stages,
+                         const struct vk_pipeline_layout *pipeline_layout,
+                         uint32_t desc_set,
+                         uint64_t addr)
+{
+   if (stages & VK_SHADER_STAGE_ALL_GRAPHICS) {
+      pvr_cmd_bind_buffer_set(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              pipeline_layout, desc_set, addr);
+   }
+
+   if (stages & VK_SHADER_STAGE_COMPUTE_BIT) {
+      pvr_cmd_bind_buffer_set(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              pipeline_layout, desc_set, addr);
+   }
+}
+
+void PVR_PER_ARCH(CmdSetDescriptorBufferOffsets2EXT)(
+   VkCommandBuffer commandBuffer,
+   const VkSetDescriptorBufferOffsetsInfoEXT *pInfo)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, pInfo->layout);
+
+   for (uint32_t i = 0; i < pInfo->setCount; i++) {
+      const uint64_t addr =
+         cmd_buffer->state.descriptor_buffers[pInfo->pBufferIndices[i]] +
+         pInfo->pOffsets[i];
+
+      pvr_cmd_bind_buffer_sets(cmd_buffer,
+                               pInfo->stageFlags,
+                               pipeline_layout,
+                               pInfo->firstSet + i,
+                               addr);
+   }
+}
+
+void PVR_PER_ARCH(CmdBindDescriptorBufferEmbeddedSamplers2EXT)(
+   VkCommandBuffer commandBuffer,
+   const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *pInfo)
+{
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, pInfo->layout);
+   const struct pvr_descriptor_set_layout *set_layout =
+      vk_to_pvr_descriptor_set_layout(pipeline_layout->set_layouts[pInfo->set]);
+
+   pvr_cmd_bind_buffer_sets(cmd_buffer,
+                            pInfo->stageFlags,
+                            pipeline_layout,
+                            pInfo->set,
+                            set_layout->embedded_bo
+                               ? set_layout->embedded_bo->dev_addr.addr
+                               : 0);
 }
 
 void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
@@ -7498,8 +7613,9 @@ static VkResult pvr_setup_descriptor_mappings_for(
       util_bitcount(dynamic_mask) > 1 &&
       buffer + util_bitcount(set_mask) + util_bitcount(dynamic_mask) >
          max_buffers;
+   /* Merged sets are copied on the CPU; descriptor buffers stay per set. */
    const bool merge_sets =
-      util_bitcount(set_mask) > 1 &&
+      util_bitcount(set_mask) > 1 && !data->common.descriptor_buffer &&
       buffer + util_bitcount(set_mask) +
             (merge_dynamic ? 1 : util_bitcount(dynamic_mask)) >
          max_buffers;

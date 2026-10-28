@@ -255,6 +255,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_depth_clamp_zero_one = true,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
+      .EXT_descriptor_buffer = true,
       .EXT_descriptor_indexing = true,
       .EXT_device_memory_report = true,
       .EXT_dynamic_rendering_unused_attachments = true,
@@ -802,6 +803,12 @@ static void pvr_physical_device_get_supported_features(
       .customBorderColors = true,
       .customBorderColorWithoutFormat = true,
 
+      /* VK_EXT_descriptor_buffer */
+      .descriptorBuffer = true,
+      .descriptorBufferCaptureReplay = false,
+      .descriptorBufferImageLayoutIgnored = true,
+      .descriptorBufferPushDescriptors = true,
+
       /* VK_EXT_depth_clip_control */
       .depthClipControl = true,
 
@@ -1290,6 +1297,44 @@ static bool pvr_physical_device_get_properties(
       /* Vulkan 1.4 / VK_EXT_vertex_attribute_divisor / VK_KHR_vertex_attribute_divisor */
       .maxVertexAttribDivisor = UINT32_MAX,
       .supportsNonZeroFirstInstance = true,
+
+      /* VK_EXT_descriptor_buffer: descriptors are the set memory's bytes. */
+      .combinedImageSamplerDescriptorSingleArray = true,
+      .bufferlessPushDescriptors = true,
+      .allowSamplerImageViewPostSubmitCreation = false,
+      .descriptorBufferOffsetAlignment = PVR_DESCRIPTOR_BUFFER_ALIGNMENT,
+      .maxDescriptorBufferBindings = PVR_MAX_DESCRIPTOR_SETS,
+      .maxResourceDescriptorBufferBindings = PVR_MAX_DESCRIPTOR_SETS,
+      .maxSamplerDescriptorBufferBindings = PVR_MAX_DESCRIPTOR_SETS,
+      .maxEmbeddedImmutableSamplerBindings = PVR_MAX_DESCRIPTOR_SETS,
+      .maxEmbeddedImmutableSamplers = 4000U,
+      .bufferCaptureReplayDescriptorDataSize = 0,
+      .imageCaptureReplayDescriptorDataSize = 0,
+      .imageViewCaptureReplayDescriptorDataSize = 0,
+      .samplerCaptureReplayDescriptorDataSize = 0,
+      .accelerationStructureCaptureReplayDescriptorDataSize = 0,
+      .EDBsamplerDescriptorSize = sizeof(struct pvr_sampler_descriptor),
+      .combinedImageSamplerDescriptorSize =
+         sizeof(struct pvr_combined_image_sampler_descriptor),
+      .sampledImageDescriptorSize = sizeof(struct pvr_image_descriptor),
+      .storageImageDescriptorSize = sizeof(struct pvr_image_descriptor),
+      .uniformTexelBufferDescriptorSize = sizeof(struct pvr_image_descriptor),
+      .robustUniformTexelBufferDescriptorSize =
+         sizeof(struct pvr_image_descriptor),
+      .storageTexelBufferDescriptorSize = sizeof(struct pvr_image_descriptor),
+      .robustStorageTexelBufferDescriptorSize =
+         sizeof(struct pvr_image_descriptor),
+      .uniformBufferDescriptorSize = sizeof(struct pvr_buffer_descriptor),
+      .robustUniformBufferDescriptorSize = sizeof(struct pvr_buffer_descriptor),
+      .storageBufferDescriptorSize = sizeof(struct pvr_buffer_descriptor),
+      .robustStorageBufferDescriptorSize = sizeof(struct pvr_buffer_descriptor),
+      .inputAttachmentDescriptorSize = sizeof(struct pvr_image_descriptor),
+      .accelerationStructureDescriptorSize = 0,
+      .maxSamplerDescriptorBufferRange = UINT32_MAX,
+      .maxResourceDescriptorBufferRange = UINT32_MAX,
+      .samplerDescriptorBufferAddressSpaceSize = UINT32_MAX,
+      .resourceDescriptorBufferAddressSpaceSize = UINT32_MAX,
+      .descriptorBufferAddressSpaceSize = UINT32_MAX,
 
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers =

@@ -301,6 +301,10 @@ typedef struct _pco_common_data {
    bool has_xfb_info;
 
    bool robust_buffer_access;
+   /* Sets come from descriptor buffers: their contents are only read by the
+    * GPU, never snapshot on the CPU when a draw is recorded.
+    */
+   bool descriptor_buffer;
    /* robustBufferAccess2: out-of-bounds loads read zero, not in-bounds data. */
    bool robust_ubo2, robust_ssbo2;
 
