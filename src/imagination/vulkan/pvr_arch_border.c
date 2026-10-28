@@ -912,8 +912,6 @@ static VkResult pvr_border_color_table_create_custom_entry(
    bool map_table;
    uint32_t s;
 
-   assert(vk_format != VK_FORMAT_UNDEFINED);
-
    /* The TPU decodes an sRGB texture's border like its texels. */
    if (!is_int && vk_format_is_srgb(vk_format)) {
       for (uint32_t i = 0; i < 3; i++) {
