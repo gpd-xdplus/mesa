@@ -373,7 +373,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderTessellationAndGeometryPointSize = tess || gs,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
-      .shaderStorageImageMultisample = false,
+      .shaderStorageImageMultisample = true,
       .shaderStorageImageReadWithoutFormat = true,
       .shaderStorageImageWriteWithoutFormat = true,
       .shaderUniformBufferArrayDynamicIndexing = true,
@@ -1050,7 +1050,7 @@ static bool pvr_physical_device_get_properties(
       .sampledImageIntegerSampleCounts = max_sample_bits,
       .sampledImageDepthSampleCounts = max_sample_bits,
       .sampledImageStencilSampleCounts = max_sample_bits,
-      .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT, /* Requires shaderStorageImageMultisample */
+      .storageImageSampleCounts = max_sample_bits,
       .maxSampleMaskWords = 1U,
       .timestampComputeAndGraphics = false,
       .timestampPeriod = 0.0f,
