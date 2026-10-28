@@ -484,10 +484,11 @@ static VkResult pvr_init_null_pages(struct pvr_device *device)
       .mip_levels = 1,
       .sample_count = 1,
       .stride = 16,
-      .swizzle = { PIPE_SWIZZLE_X,
-                   PIPE_SWIZZLE_Y,
-                   PIPE_SWIZZLE_Z,
-                   PIPE_SWIZZLE_W },
+      /* Zero through the swizzle: a border sample reads zero as well. */
+      .swizzle = { PIPE_SWIZZLE_0,
+                   PIPE_SWIZZLE_0,
+                   PIPE_SWIZZLE_0,
+                   PIPE_SWIZZLE_0 },
       .addr = device->null_state.zero_bo->vma->dev_addr,
    };
 
