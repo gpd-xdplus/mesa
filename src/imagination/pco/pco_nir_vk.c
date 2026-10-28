@@ -374,6 +374,7 @@ lower_vk_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
    case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
       return lower_image_derefs(b, intr, data);
 
    case nir_intrinsic_is_null_descriptor:
