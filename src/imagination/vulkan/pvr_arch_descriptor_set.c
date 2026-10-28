@@ -994,3 +994,140 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
       }
    }
 }
+
+void PVR_PER_ARCH(descriptor_set_layout_write_embedded)(
+   struct pvr_device *device,
+   const struct pvr_descriptor_set_layout *layout,
+   void *map)
+{
+   const struct pvr_descriptor_set set = {
+      .base.device = &device->vk,
+      .host = map,
+      .mapping = map,
+   };
+
+   for (unsigned b = 0; b < layout->binding_count; ++b) {
+      const struct pvr_descriptor_set_layout_binding *binding =
+         &layout->bindings[b];
+
+      for (uint32_t j = 0; j < binding->immutable_sampler_count; j++) {
+         if (binding->type == VK_DESCRIPTOR_TYPE_SAMPLER)
+            write_sampler(&set, NULL, binding, j);
+      }
+   }
+}
+
+/* A descriptor's bytes are what a set write puts in set memory: write one
+ * element through a set whose memory is the caller's.
+ */
+void PVR_PER_ARCH(GetDescriptorEXT)(VkDevice _device,
+                                    const VkDescriptorGetInfoEXT *pDescriptorInfo,
+                                    size_t dataSize,
+                                    void *pDescriptor)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const struct pvr_descriptor_set set = {
+      .base.device = &device->vk,
+      .host = pDescriptor,
+      .mapping = pDescriptor,
+   };
+   struct pvr_descriptor_set_layout_binding binding = {
+      .type = pDescriptorInfo->type,
+      .descriptor_count = 1,
+      .stride = dataSize,
+      .plane_count = 1,
+   };
+   const VkDescriptorImageInfo null_image = { 0 };
+
+   switch (pDescriptorInfo->type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER: {
+      const VkDescriptorImageInfo info = {
+         .sampler = *pDescriptorInfo->data.pSampler,
+      };
+      write_sampler(&set, &info, &binding, 0);
+      break;
+   }
+
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
+      const VkDescriptorImageInfo *info =
+         pDescriptorInfo->data.pCombinedImageSampler;
+      VK_FROM_HANDLE(pvr_sampler, sampler, info->sampler);
+      binding.plane_count = MAX2(sampler->plane_count, 1);
+      write_image_sampler(&set, info, &binding, 0);
+      break;
+   }
+
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
+      const VkDescriptorImageInfo *info =
+         pDescriptorInfo->data.pInputAttachmentImage;
+      write_input_attachment(&set, info ? info : &null_image, &binding, 0);
+      break;
+   }
+
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: {
+      const VkDescriptorImageInfo *info = pDescriptorInfo->data.pSampledImage;
+      write_sampled_image(&set, info ? info : &null_image, &binding, 0,
+                          dev_info);
+      break;
+   }
+
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+      const VkDescriptorImageInfo *info = pDescriptorInfo->data.pStorageImage;
+      write_storage_image(&set, info ? info : &null_image, &binding, 0,
+                          dev_info);
+      break;
+   }
+
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+      const VkDescriptorAddressInfoEXT *info =
+         pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+            ? pDescriptorInfo->data.pUniformTexelBuffer
+            : pDescriptorInfo->data.pStorageTexelBuffer;
+      struct pvr_image_descriptor state = { 0 };
+
+      if (info && info->address) {
+         pvr_arch_pack_buffer_view_state(device,
+                                         PVR_DEV_ADDR(info->address),
+                                         info->format,
+                                         info->range,
+                                         &state);
+
+         if (pDescriptorInfo->type ==
+                VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
+             !PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)) {
+            struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;
+            ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(&state.words[1], &word1);
+            word1.index_lookup = true;
+            ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_pack(&state.words[1], &word1);
+         }
+      }
+
+      desc_put(&set, 0, &state, sizeof(state));
+      break;
+   }
+
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+      const VkDescriptorAddressInfoEXT *info =
+         pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+            ? pDescriptorInfo->data.pUniformBuffer
+            : pDescriptorInfo->data.pStorageBuffer;
+      struct pvr_buffer_descriptor desc = { 0 };
+
+      if (info && info->address) {
+         desc.addr = info->address;
+         desc.size = info->range;
+      } else if (pDescriptorInfo->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+         desc = pvr_null_ubo_descriptor(&set);
+      }
+
+      desc_put(&set, 0, &desc, sizeof(desc));
+      break;
+   }
+
+   default:
+      UNREACHABLE("Unsupported descriptor type");
+   }
+}

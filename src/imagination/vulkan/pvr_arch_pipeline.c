@@ -2408,6 +2408,13 @@ pvr_preprocess_shader_data(pco_data *data,
 {
    const VkGraphicsPipelineCreateInfo *pGraphicsCreateInfo = pCreateInfo;
 
+   for (unsigned s = 0; s < layout->set_count; ++s) {
+      struct vk_descriptor_set_layout *set_layout = layout->set_layouts[s];
+      if (set_layout && vk_to_pvr_descriptor_set_layout(set_layout)->flags &
+                           VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT)
+         data->common.descriptor_buffer = true;
+   }
+
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX: {
       const VkPipelineVertexInputStateCreateInfo *const vertex_input_state =

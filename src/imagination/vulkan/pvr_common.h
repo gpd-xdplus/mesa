@@ -268,6 +268,8 @@ struct pvr_descriptor_state {
    uint32_t dirty_sets;
    struct pvr_push_descriptor_set *push_set;
    bool push_set_dirty;
+   /** Sets bound from descriptor buffers, PVR_MAX_DESCRIPTOR_SETS of them. */
+   struct pvr_descriptor_set *buffer_sets;
 };
 
 struct pvr_pds_upload {

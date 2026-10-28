@@ -65,6 +65,9 @@
 
 #define PVR_MAX_PUSH_DESCRIPTORS 32U
 
+/* Descriptor buffer set offsets: the PDS DMAs sets in dwords. */
+#define PVR_DESCRIPTOR_BUFFER_ALIGNMENT 16U
+
 /* size in bytes of the largest descriptor */
 /* 6 uint64_t + 8 uint32_t  = 6 * 8 + 8 * 4 = 80 bytes */
 /* increase this a bit to give some head room */

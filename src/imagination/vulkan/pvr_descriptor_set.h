@@ -56,6 +56,9 @@ struct pvr_descriptor_set_layout {
    uint32_t stage_flags; /** Which stages can use this binding. */
 
    unsigned size; /** Size in bytes. */
+
+   /** Embedded immutable samplers: the set's memory, owned by the layout. */
+   struct pvr_suballoc_bo *embedded_bo;
 };
 
 struct pvr_descriptor_pool {
@@ -126,6 +129,11 @@ struct pvr_device;
 void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
    struct pvr_descriptor_set_layout *layout,
    struct pvr_descriptor_set *set);
+
+void PVR_PER_ARCH(descriptor_set_layout_write_embedded)(
+   struct pvr_device *device,
+   const struct pvr_descriptor_set_layout *layout,
+   void *map);
 
 void PVR_PER_ARCH(push_descriptor_set_update)(
    struct pvr_push_descriptor_set *push_set,
