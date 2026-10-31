@@ -518,6 +518,7 @@ VkResult pvr_CreateImage(VkDevice _device,
                                  align64(image->total_size, image->alignment),
                                  0,
                                  false,
+                                 PVR_WINSYS_HEAP_ALLOC_ANY,
                                  &image->sparse);
       if (result != VK_SUCCESS) {
          vk_image_destroy(&device->vk, pAllocator, &image->vk);
@@ -604,6 +605,26 @@ void pvr_image_init(struct pvr_device *device,
    }
 }
 
+/* An image inside its memory's whole mapping has no vma of its own. */
+static void pvr_image_binding_report(struct pvr_device *device,
+                                     struct pvr_image *image,
+                                     VkDeviceAddressBindingTypeEXT type)
+{
+   if (image->vma) {
+      pvr_address_binding_report(device,
+                                 &image->vk.base,
+                                 image->vma->dev_addr.addr,
+                                 image->vma->size,
+                                 type);
+   } else {
+      pvr_address_binding_report(device,
+                                 &image->vk.base,
+                                 image->dev_addr.addr,
+                                 image->total_size,
+                                 type);
+   }
+}
+
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
    if (image->sparse) {
@@ -616,15 +637,14 @@ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 
    pvr_sparse_destroy(device, image->sparse);
 
-   if (image->vma) {
-      pvr_address_binding_report(device,
-                                 &image->vk.base,
-                                 image->vma->dev_addr.addr,
-                                 image->vma->size,
-                                 VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
-
-      pvr_unbind_memory(device, image->vma);
+   if (image->vma || (!image->sparse && image->dev_addr.addr)) {
+      pvr_image_binding_report(device,
+                               image,
+                               VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
    }
+
+   if (image->vma)
+      pvr_unbind_memory(device, image->vma);
 
    for (uint8_t plane = 1; plane < image->plane_count; plane++) {
       if (!image->planes[plane].vma)
@@ -763,21 +783,27 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
          continue;
       }
 
-      result = pvr_bind_memory(device,
-                               mem,
-                               offset + image->import_offset,
-                               image->total_size,
-                               image->alignment,
-                               &image->vma,
-                               &image->dev_addr);
-      if (result != VK_SUCCESS)
-         goto err_unbind;
+      if (mem->vk.alloc_flags &
+          VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
+         /* Inside the memory's whole mapping, so the address replays. */
+         image->vma = NULL;
+         image->dev_addr = PVR_DEV_ADDR_OFFSET(mem->dev_addr,
+                                               offset + image->import_offset);
+      } else {
+         result = pvr_bind_memory(device,
+                                  mem,
+                                  offset + image->import_offset,
+                                  image->total_size,
+                                  image->alignment,
+                                  &image->vma,
+                                  &image->dev_addr);
+         if (result != VK_SUCCESS)
+            goto err_unbind;
+      }
 
-      pvr_address_binding_report(device,
-                                 &image->vk.base,
-                                 image->vma->dev_addr.addr,
-                                 image->vma->size,
-                                 VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+      pvr_image_binding_report(device,
+                               image,
+                               VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
       image->host_mem = mem;
       image->host_offset = offset + image->import_offset;
 
@@ -800,13 +826,19 @@ err_unbind:
                vma = &plane->vma;
          }
 
-         pvr_address_binding_report(device,
-                                    &image->vk.base,
-                                    (*vma)->dev_addr.addr,
-                                    (*vma)->size,
-                                    VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+         if (*vma) {
+            pvr_address_binding_report(device,
+                                       &image->vk.base,
+                                       (*vma)->dev_addr.addr,
+                                       (*vma)->size,
+                                       VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
 
-         pvr_unbind_memory(device, *vma);
+            pvr_unbind_memory(device, *vma);
+         } else if (vma == &image->vma) {
+            pvr_image_binding_report(device,
+                                     image,
+                                     VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+         }
          *vma = NULL;
       }
 
