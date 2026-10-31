@@ -429,8 +429,9 @@ err_out:
    return result;
 }
 
-VkResult pvr_srv_winsys_heap_alloc(struct pvr_winsys_heap *heap,
-                                   uint64_t size,
+VkResult pvr_srv_winsys_heap_alloc_at(struct pvr_winsys_heap *heap,
+                                      uint64_t addr,
+                                      uint64_t size,
                                    uint64_t alignment,
                                    struct pvr_winsys_vma **const vma_out)
 {
@@ -448,7 +449,11 @@ VkResult pvr_srv_winsys_heap_alloc(struct pvr_winsys_heap *heap,
       goto err_out;
    }
 
-   result = pvr_winsys_helper_heap_alloc(heap, size, alignment, &srv_vma->base);
+   result = pvr_winsys_helper_heap_alloc(heap,
+                                         addr,
+                                         size,
+                                         alignment,
+                                         &srv_vma->base);
    if (result != VK_SUCCESS)
       goto err_pvr_srv_free_vma;
 
@@ -473,6 +478,18 @@ err_pvr_srv_free_vma:
 
 err_out:
    return result;
+}
+
+VkResult pvr_srv_winsys_heap_alloc(struct pvr_winsys_heap *heap,
+                                   uint64_t size,
+                                   uint64_t alignment,
+                                   struct pvr_winsys_vma **const vma_out)
+{
+   return pvr_srv_winsys_heap_alloc_at(heap,
+                                       PVR_WINSYS_HEAP_ALLOC_ANY,
+                                       size,
+                                       alignment,
+                                       vma_out);
 }
 
 void pvr_srv_winsys_heap_free(struct pvr_winsys_vma *vma)
