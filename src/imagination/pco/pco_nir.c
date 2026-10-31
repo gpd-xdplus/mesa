@@ -1196,6 +1196,7 @@ static void lower_mem_access(nir_shader *nir)
                .may_lower_unaligned_stores_to_atomics = true,
             });
    NIR_PASS(_, nir, pco_nir_lower_global_2x32);
+   NIR_PASS(_, nir, pco_nir_lower_ffma16);
    NIR_PASS(_, nir, nir_lower_bit_size, lower_bit_size_cb, NULL);
 }
 
