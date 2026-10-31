@@ -950,8 +950,19 @@ static VkResult pvr_border_color_table_create_custom_entry(
 
    entries = table->table->bo->map;
 
-   /* Prefer an entry that already holds this colour, then any that fits. */
-   for (uint32_t pass = 0; pass < 2; pass++) {
+   /* A replayed sampler's captured entry, then one that already holds this
+    * colour, then any that fits.
+    */
+   const uint32_t want = sampler->replay_table_index;
+   if (want >= PVR_BORDER_COLOR_TABLE_NR_FIXED_ENTRIES &&
+       want < PVR_BORDER_COLOR_TABLE_NR_ENTRIES &&
+       pvr_border_color_entry_fits(table, want, &slots, values, false)) {
+      index = want;
+   }
+
+   for (uint32_t pass = 0;
+        index == PVR_BORDER_COLOR_TABLE_NR_ENTRIES && pass < 2;
+        pass++) {
       for (uint32_t i = PVR_BORDER_COLOR_TABLE_NR_FIXED_ENTRIES;
            i < PVR_BORDER_COLOR_TABLE_NR_ENTRIES;
            i++) {

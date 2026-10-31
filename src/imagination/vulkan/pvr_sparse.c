@@ -322,6 +322,7 @@ VkResult pvr_sparse_create(struct pvr_device *device,
                            uint64_t size,
                            uint64_t pad,
                            bool residency,
+                           uint64_t addr,
                            struct pvr_sparse **const sparse_out)
 {
    struct pvr_winsys_heap *heap = device->heaps.general_heap;
@@ -349,12 +350,15 @@ VkResult pvr_sparse_create(struct pvr_device *device,
    simple_mtx_init(&sparse->mtx, mtx_plain);
    rb_tree_init(&sparse->binds);
 
-   result = device->ws->ops->heap_alloc(heap,
-                                        size + pad,
-                                        heap->page_size,
-                                        &sparse->vma);
+   result = device->ws->ops->heap_alloc_at(heap,
+                                           addr,
+                                           size + pad,
+                                           heap->page_size,
+                                           &sparse->vma);
    if (result != VK_SUCCESS) {
-      result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      if (result != VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS)
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      result = vk_error(device, result);
       goto err_free;
    }
 
