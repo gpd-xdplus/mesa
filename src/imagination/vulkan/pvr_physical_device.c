@@ -494,9 +494,9 @@ static void pvr_physical_device_get_supported_features(
       .shaderDrawParameters = true,
 
       /* VK_KHR_shader_fma */
-      .shaderFmaFloat16 = false,
+      .shaderFmaFloat16 = true,
       .shaderFmaFloat32 = true,
-      .shaderFmaFloat64 = false,
+      .shaderFmaFloat64 = true,
 
       /* Vulkan 1.3 / VK_KHR_shader_integer_dot_product */
       .shaderIntegerDotProduct = true,
