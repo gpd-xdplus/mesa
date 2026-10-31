@@ -1890,6 +1890,7 @@ bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
 bool pco_nir_lower_alu(nir_shader *shader);
+bool pco_nir_lower_ffma16(nir_shader *shader);
 bool pco_nir_lower_small_conversions(nir_shader *shader);
 bool pco_nir_lower_fp64(nir_shader *shader, pco_ctx *ctx);
 bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data, pco_ctx *ctx);
