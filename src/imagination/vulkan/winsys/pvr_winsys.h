@@ -107,6 +107,10 @@ enum pvr_winsys_bo_type {
  * buffer should be CPU accessible. This is required in order to map the buffer
  * using #pvr_winsys_ops.buffer_map.
  */
+/* heap_alloc_at addresses: any, or any from the opposite end of the heap. */
+#define PVR_WINSYS_HEAP_ALLOC_ANY 0ULL
+#define PVR_WINSYS_HEAP_ALLOC_CAPTURE 1ULL
+
 #define PVR_WINSYS_BO_FLAG_CPU_ACCESS BITFIELD_BIT(0U)
 /**
  * \brief Flag passed to #pvr_winsys_ops.buffer_create to indicate that, when
@@ -413,6 +417,14 @@ struct pvr_winsys_ops {
                           uint64_t size,
                           uint64_t alignment,
                           struct pvr_winsys_vma **vma_out);
+   /* addr is a replayed capture address, or PVR_WINSYS_HEAP_ALLOC_CAPTURE for
+    * an address kept apart from ordinary allocations.
+    */
+   VkResult (*heap_alloc_at)(struct pvr_winsys_heap *heap,
+                             uint64_t addr,
+                             uint64_t size,
+                             uint64_t alignment,
+                             struct pvr_winsys_vma **vma_out);
    void (*heap_free)(struct pvr_winsys_vma *vma);
 
    VkResult (*vma_map)(struct pvr_winsys_vma *vma,

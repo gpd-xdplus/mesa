@@ -92,6 +92,7 @@ bool pvr_winsys_helper_winsys_heap_finish(struct pvr_winsys_heap *const heap)
 }
 
 VkResult pvr_winsys_helper_heap_alloc(struct pvr_winsys_heap *const heap,
+                                      uint64_t addr,
                                       uint64_t size,
                                       uint64_t alignment,
                                       struct pvr_winsys_vma *const vma_out)
@@ -114,12 +115,28 @@ VkResult pvr_winsys_helper_heap_alloc(struct pvr_winsys_heap *const heap,
    vma.size = size;
 
    pthread_mutex_lock(&heap->lock);
-   vma.dev_addr =
-      PVR_DEV_ADDR(util_vma_heap_alloc(&heap->vma_heap, size, heap->page_size));
+   if (addr == PVR_WINSYS_HEAP_ALLOC_ANY) {
+      vma.dev_addr = PVR_DEV_ADDR(
+         util_vma_heap_alloc(&heap->vma_heap, size, heap->page_size));
+   } else if (addr == PVR_WINSYS_HEAP_ALLOC_CAPTURE) {
+      /* Captures come from the other end of the heap than the rest. */
+      const bool high = heap->vma_heap.alloc_high;
+      heap->vma_heap.alloc_high = !high;
+      vma.dev_addr = PVR_DEV_ADDR(
+         util_vma_heap_alloc(&heap->vma_heap, size, heap->page_size));
+      heap->vma_heap.alloc_high = high;
+   } else if (addr % heap->page_size == 0 &&
+              util_vma_heap_alloc_addr(&heap->vma_heap, addr, size)) {
+      vma.dev_addr = PVR_DEV_ADDR(addr);
+   }
    pthread_mutex_unlock(&heap->lock);
 
-   if (!vma.dev_addr.addr)
-      return vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   if (!vma.dev_addr.addr) {
+      return vk_error(NULL,
+                      addr > PVR_WINSYS_HEAP_ALLOC_CAPTURE
+                         ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
+                         : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    p_atomic_inc(&heap->ref_count);
 
