@@ -97,6 +97,62 @@ bool pco_nir_lower_alu(nir_shader *shader)
                               NULL);
 }
 
+/* F16 fma through F32: the product is exact and the sum is rounded to odd,
+ * so the one rounding back to F16 gives the fused result.
+ */
+static bool lower_ffma16(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   if (alu->op != nir_op_ffma || alu->def.bit_size != 16)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   b->fp_math_ctrl = nir_fp_exact;
+   nir_def *x = nir_f2f32(b, nir_ssa_for_alu_src(b, alu, 0));
+   nir_def *y = nir_f2f32(b, nir_ssa_for_alu_src(b, alu, 1));
+   nir_def *z = nir_f2f32(b, nir_ssa_for_alu_src(b, alu, 2));
+
+   /* TwoSum: s + e == p + z exactly. */
+   nir_def *p = nir_fmul(b, x, y);
+   nir_def *s = nir_fadd(b, p, z);
+   nir_def *bv = nir_fsub(b, s, p);
+   nir_def *e = nir_fadd(b,
+                         nir_fsub(b, p, nir_fsub(b, s, bv)),
+                         nir_fsub(b, z, bv));
+
+   /* Finite, inexact and even: step one ulp towards the exact sum. */
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *e_pos = nir_flt(b, zero, e);
+   nir_def *e_neg = nir_flt(b, e, zero);
+   nir_def *bits = s;
+   nir_def *finite = nir_ult_imm(b, nir_iand_imm(b, bits, 0x7fffffff), 0x7f800000);
+   nir_def *even = nir_ieq_imm(b, nir_iand_imm(b, bits, 1), 0);
+   nir_def *adjust = nir_iand(b, nir_iand(b, finite, even), nir_ior(b, e_pos, e_neg));
+   nir_def *away = nir_ieq(b, e_pos, nir_flt(b, zero, s));
+   nir_def *step = nir_bcsel(b, away, nir_imm_int(b, 1), nir_imm_int(b, -1));
+   nir_def *odd = nir_bcsel(b, adjust, nir_iadd(b, bits, step), bits);
+
+   unsigned mode = b->shader->info.float_controls_execution_mode;
+   nir_def *res = nir_is_rounding_mode_rtz(mode, 16) ? nir_f2f16_rtz(b, odd)
+                                                      : nir_f2f16_rtne(b, odd);
+   b->fp_math_ctrl = nir_fp_fast_math;
+   nir_def_replace(&alu->def, res);
+   return true;
+}
+
+/**
+ * \brief Lowers F16 fma to F32 operations that keep it fused.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_lower_ffma16(nir_shader *shader)
+{
+   return nir_shader_alu_pass(shader,
+                              lower_ffma16,
+                              nir_metadata_control_flow,
+                              NULL);
+}
+
 /* Conversions between 8/16-bit integers or booleans and F16, and from floats
  * to 8/16-bit integers, have no USC form: route them through 32 bits.
  */
