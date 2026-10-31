@@ -306,6 +306,15 @@ err_release_ahb:
 }
 #endif
 
+static VkResult pvr_bind_memory_at(struct pvr_device *device,
+                                   struct pvr_device_memory *mem,
+                                   VkDeviceSize offset,
+                                   VkDeviceSize size,
+                                   VkDeviceSize alignment,
+                                   uint64_t addr,
+                                   struct pvr_winsys_vma **const vma_out,
+                                   pvr_dev_addr_t *const dev_addr_out);
+
 VkResult pvr_AllocateMemory(VkDevice _device,
                             const VkMemoryAllocateInfo *pAllocateInfo,
                             const VkAllocationCallbacks *pAllocator,
@@ -461,6 +470,33 @@ VkResult pvr_AllocateMemory(VkDevice _device,
                                  mem->bo->size, mem_heap->size)) {
       result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       goto err_winsys_buffer_destroy;
+   }
+
+   /* A capture-replay allocation gets its whole mapping now, at the replayed
+    * address or apart from ordinary ones; buffers and images bind inside it.
+    */
+   if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
+      const VkMemoryOpaqueCaptureAddressAllocateInfo *capture =
+         vk_find_struct_const(pAllocateInfo->pNext,
+                              MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO);
+      const uint64_t addr = capture && capture->opaqueCaptureAddress
+                               ? capture->opaqueCaptureAddress
+                               : PVR_WINSYS_HEAP_ALLOC_CAPTURE;
+
+      result = pvr_bind_memory_at(device,
+                                  mem,
+                                  0,
+                                  mem->bo->size,
+                                  device->heaps.general_heap->page_size,
+                                  addr,
+                                  &mem->vma,
+                                  &mem->dev_addr);
+      if (result != VK_SUCCESS) {
+         vk_memory_budget_sub(device->pdevice->heaps_budget,
+                              mem_type->heapIndex,
+                              mem->bo->size);
+         goto err_winsys_buffer_destroy;
+      }
    }
 
    *pMem = pvr_device_memory_to_handle(mem);
@@ -766,13 +802,14 @@ void pvr_GetDeviceMemoryCommitment(VkDevice device,
    *pCommittedMemoryInBytes = mem->vk.size;
 }
 
-VkResult pvr_bind_memory(struct pvr_device *device,
-                         struct pvr_device_memory *mem,
-                         VkDeviceSize offset,
-                         VkDeviceSize size,
-                         VkDeviceSize alignment,
-                         struct pvr_winsys_vma **const vma_out,
-                         pvr_dev_addr_t *const dev_addr_out)
+static VkResult pvr_bind_memory_at(struct pvr_device *device,
+                                   struct pvr_device_memory *mem,
+                                   VkDeviceSize offset,
+                                   VkDeviceSize size,
+                                   VkDeviceSize alignment,
+                                   uint64_t addr,
+                                   struct pvr_winsys_vma **const vma_out,
+                                   pvr_dev_addr_t *const dev_addr_out)
 {
    VkDeviceSize virt_size =
       size + (offset & (device->heaps.general_heap->page_size - 1));
@@ -793,10 +830,11 @@ VkResult pvr_bind_memory(struct pvr_device *device,
    assert(offset % alignment == 0);
    assert(offset < mem->bo->size);
 
-   result = device->ws->ops->heap_alloc(device->heaps.general_heap,
-                                        virt_size,
-                                        alignment,
-                                        &vma);
+   result = device->ws->ops->heap_alloc_at(device->heaps.general_heap,
+                                           addr,
+                                           virt_size,
+                                           alignment,
+                                           &vma);
    if (result != VK_SUCCESS)
       goto err_out;
 
@@ -814,6 +852,24 @@ err_free_vma:
 
 err_out:
    return result;
+}
+
+VkResult pvr_bind_memory(struct pvr_device *device,
+                         struct pvr_device_memory *mem,
+                         VkDeviceSize offset,
+                         VkDeviceSize size,
+                         VkDeviceSize alignment,
+                         struct pvr_winsys_vma **const vma_out,
+                         pvr_dev_addr_t *const dev_addr_out)
+{
+   return pvr_bind_memory_at(device,
+                             mem,
+                             offset,
+                             size,
+                             alignment,
+                             PVR_WINSYS_HEAP_ALLOC_ANY,
+                             vma_out,
+                             dev_addr_out);
 }
 
 void pvr_unbind_memory(struct pvr_device *device, struct pvr_winsys_vma *vma)
@@ -859,7 +915,10 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
       VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
       VkResult result;
 
-      if (!(device->cache_disable & 32) &&
+      /* Capture-replay memory is always mapped whole: its buffers sit in it. */
+      const bool replay = mem->vk.alloc_flags &
+                          VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+      if ((replay || !(device->cache_disable & 32)) &&
           !(pBindInfos[i].memoryOffset % buffer->alignment)) {
          pvr_dev_addr_t mem_addr;
 
@@ -1035,12 +1094,31 @@ VkResult pvr_CreateBuffer(VkDevice _device,
    buffer->alignment = alignment;
 
    if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+      /* A capture-replay sparse buffer replays the address it captured. */
+      uint64_t addr = PVR_WINSYS_HEAP_ALLOC_ANY;
+      if (pCreateInfo->flags &
+          (VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
+           VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)) {
+         const VkBufferOpaqueCaptureAddressCreateInfo *addr_info =
+            vk_find_struct_const(pCreateInfo->pNext,
+                                 BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO);
+         const VkOpaqueCaptureDescriptorDataCreateInfoEXT *data_info =
+            vk_find_struct_const(pCreateInfo->pNext,
+                                 OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT);
+         addr = PVR_WINSYS_HEAP_ALLOC_CAPTURE;
+         if (addr_info && addr_info->opaqueCaptureAddress)
+            addr = addr_info->opaqueCaptureAddress;
+         else if (data_info && *(const uint64_t *)data_info->opaqueCaptureDescriptorData)
+            addr = *(const uint64_t *)data_info->opaqueCaptureDescriptorData;
+      }
+
       /* A page of dummy after the end absorbs vertex fetch over-reads. */
       VkResult result = pvr_sparse_create(
          device,
          pCreateInfo->size,
          PVR_BUFFER_MEMORY_PADDING_SIZE,
          pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+         addr,
          &buffer->sparse);
       if (result != VK_SUCCESS) {
          vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
@@ -1064,20 +1142,23 @@ pvr_GetBufferDeviceAddress(UNUSED VkDevice device,
    return buffer->dev_addr.addr;
 }
 
+/* A bound buffer's address follows from its memory's; a sparse one owns it. */
 uint64_t
 pvr_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
-                                  UNUSED const VkBufferDeviceAddressInfo *pInfo)
+                                  const VkBufferDeviceAddressInfo *pInfo)
 {
-   pvr_finishme("Missing support for bufferDeviceAddressCaptureReplay");
-   return 0;
+   VK_FROM_HANDLE(pvr_buffer, buffer, pInfo->buffer);
+
+   return buffer->sparse ? buffer->dev_addr.addr : 0;
 }
 
 uint64_t pvr_GetDeviceMemoryOpaqueCaptureAddress(
    UNUSED VkDevice device,
-   UNUSED const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
+   const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
 {
-   pvr_finishme("Missing support for bufferDeviceAddressCaptureReplay");
-   return 0;
+   VK_FROM_HANDLE(pvr_device_memory, mem, pInfo->memory);
+
+   return mem->vma ? mem->dev_addr.addr : 0;
 }
 
 void pvr_DestroyBuffer(VkDevice _device,

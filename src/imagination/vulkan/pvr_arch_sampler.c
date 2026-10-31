@@ -90,6 +90,18 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    mag_filter = pCreateInfo->magFilter;
    min_filter = pCreateInfo->minFilter;
 
+   /* Replay: the border entries the captured sampler had. */
+   uint32_t replay[2] = { 0, 0 };
+   if (pCreateInfo->flags &
+       VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) {
+      const VkOpaqueCaptureDescriptorDataCreateInfoEXT *capture =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT);
+      if (capture && capture->opaqueCaptureDescriptorData)
+         memcpy(replay, capture->opaqueCaptureDescriptorData, sizeof(replay));
+   }
+   sampler->replay_table_index = replay[0];
+
    const bool sw_ycbcr =
       sampler->vk.ycbcr_conversion &&
       pvr_ycbcr_format_is_sw(sampler->vk.ycbcr_conversion->state.format);
@@ -133,6 +145,7 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          goto err_free_sampler;
 
       tmp.vk.border_color_value = (VkClearColorValue){ .float32 = { 0 } };
+      tmp.replay_table_index = replay[1];
       result = pvr_arch_border_color_table_get_or_create_entry(
          device,
          &tmp,

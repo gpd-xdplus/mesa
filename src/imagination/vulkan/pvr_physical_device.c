@@ -715,7 +715,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.2 / VK_KHR_buffer_device_address */
       .bufferDeviceAddress = true,
-      .bufferDeviceAddressCaptureReplay = false,
+      .bufferDeviceAddressCaptureReplay = true,
       .bufferDeviceAddressMultiDevice = false,
 
       /* VK_KHR_shader_expect_assume */
@@ -805,7 +805,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_descriptor_buffer */
       .descriptorBuffer = true,
-      .descriptorBufferCaptureReplay = false,
+      .descriptorBufferCaptureReplay = true,
       .descriptorBufferImageLayoutIgnored = true,
       .descriptorBufferPushDescriptors = true,
 
@@ -1300,7 +1300,7 @@ static bool pvr_physical_device_get_properties(
 
       /* VK_EXT_descriptor_buffer: descriptors are the set memory's bytes. */
       .combinedImageSamplerDescriptorSingleArray = true,
-      .bufferlessPushDescriptors = true,
+      .bufferlessPushDescriptors = false,
       .allowSamplerImageViewPostSubmitCreation = false,
       .descriptorBufferOffsetAlignment = PVR_DESCRIPTOR_BUFFER_ALIGNMENT,
       .maxDescriptorBufferBindings = PVR_MAX_DESCRIPTOR_SETS,
@@ -1308,10 +1308,10 @@ static bool pvr_physical_device_get_properties(
       .maxSamplerDescriptorBufferBindings = PVR_MAX_DESCRIPTOR_SETS,
       .maxEmbeddedImmutableSamplerBindings = PVR_MAX_DESCRIPTOR_SETS,
       .maxEmbeddedImmutableSamplers = 4000U,
-      .bufferCaptureReplayDescriptorDataSize = 0,
+      .bufferCaptureReplayDescriptorDataSize = 8,
       .imageCaptureReplayDescriptorDataSize = 0,
       .imageViewCaptureReplayDescriptorDataSize = 0,
-      .samplerCaptureReplayDescriptorDataSize = 0,
+      .samplerCaptureReplayDescriptorDataSize = 2 * sizeof(uint32_t),
       .accelerationStructureCaptureReplayDescriptorDataSize = 0,
       .EDBsamplerDescriptorSize = sizeof(struct pvr_sampler_descriptor),
       .combinedImageSamplerDescriptorSize =

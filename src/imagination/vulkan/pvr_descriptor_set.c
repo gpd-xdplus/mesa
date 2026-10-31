@@ -696,12 +696,18 @@ void pvr_GetDescriptorSetLayoutBindingOffsetEXT(VkDevice _device,
    *pOffset = layout->bindings[binding].offset;
 }
 
-/* No capture and replay: the descriptors hold plain device addresses. */
+/* Buffer and image descriptors hold addresses inside capture-replay memory,
+ * which replays at its address; a sampler's own state is its border entries.
+ */
 VkResult pvr_GetBufferOpaqueCaptureDescriptorDataEXT(
    VkDevice _device,
    const VkBufferCaptureDescriptorDataInfoEXT *pInfo,
    void *pData)
 {
+   VK_FROM_HANDLE(pvr_buffer, buffer, pInfo->buffer);
+   uint64_t addr = buffer->sparse ? buffer->dev_addr.addr : 0;
+
+   memcpy(pData, &addr, sizeof(addr));
    return VK_SUCCESS;
 }
 
@@ -726,5 +732,12 @@ VkResult pvr_GetSamplerOpaqueCaptureDescriptorDataEXT(
    const VkSamplerCaptureDescriptorDataInfoEXT *pInfo,
    void *pData)
 {
+   VK_FROM_HANDLE(pvr_sampler, sampler, pInfo->sampler);
+   const uint32_t data[2] = {
+      sampler->border_color_table_index,
+      sampler->border0_table_index,
+   };
+
+   memcpy(pData, data, sizeof(data));
    return VK_SUCCESS;
 }

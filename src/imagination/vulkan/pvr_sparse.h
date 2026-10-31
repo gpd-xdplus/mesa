@@ -39,6 +39,7 @@ VkResult pvr_sparse_create(struct pvr_device *device,
                            uint64_t size,
                            uint64_t pad,
                            bool residency,
+                           uint64_t addr,
                            struct pvr_sparse **const sparse_out);
 void pvr_sparse_destroy(struct pvr_device *device, struct pvr_sparse *sparse);
 

@@ -27,6 +27,8 @@ struct pvr_sampler {
    uint32_t border_color_table_index;
    /* Black entry of the shader border blend; builtin when unused. */
    uint32_t border0_table_index;
+   /* Custom entry a replayed sampler asks for first; 0 for none. */
+   uint32_t replay_table_index;
    /* The entry for views needing the alternate opaque black. */
    uint32_t border_alt_table_index;
    /* Descriptors per element: the planes of a shader-converted YCbCr format,

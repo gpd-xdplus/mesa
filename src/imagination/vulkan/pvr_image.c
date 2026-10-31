@@ -518,6 +518,7 @@ VkResult pvr_CreateImage(VkDevice _device,
                                  align64(image->total_size, image->alignment),
                                  0,
                                  false,
+                                 PVR_WINSYS_HEAP_ALLOC_ANY,
                                  &image->sparse);
       if (result != VK_SUCCESS) {
          vk_image_destroy(&device->vk, pAllocator, &image->vk);
@@ -728,15 +729,23 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
          continue;
       }
 
-      result = pvr_bind_memory(device,
-                               mem,
-                               offset + image->import_offset,
-                               image->total_size,
-                               image->alignment,
-                               &image->vma,
-                               &image->dev_addr);
-      if (result != VK_SUCCESS)
-         goto err_unbind;
+      if (mem->vk.alloc_flags &
+          VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
+         /* Inside the memory's whole mapping, so the address replays. */
+         image->vma = NULL;
+         image->dev_addr = PVR_DEV_ADDR_OFFSET(mem->dev_addr,
+                                               offset + image->import_offset);
+      } else {
+         result = pvr_bind_memory(device,
+                                  mem,
+                                  offset + image->import_offset,
+                                  image->total_size,
+                                  image->alignment,
+                                  &image->vma,
+                                  &image->dev_addr);
+         if (result != VK_SUCCESS)
+            goto err_unbind;
+      }
 
       image->host_mem = mem;
       image->host_offset = offset + image->import_offset;
@@ -760,7 +769,8 @@ err_unbind:
                vma = &plane->vma;
          }
 
-         pvr_unbind_memory(device, *vma);
+         if (*vma)
+            pvr_unbind_memory(device, *vma);
          *vma = NULL;
       }
 
