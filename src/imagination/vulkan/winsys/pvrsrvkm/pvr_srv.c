@@ -659,6 +659,7 @@ PER_ARCH_FUNCS(rogue);
       .buffer_map = pvr_srv_winsys_buffer_map,                                \
       .buffer_unmap = pvr_srv_winsys_buffer_unmap,                            \
       .heap_alloc = pvr_srv_winsys_heap_alloc,                                \
+      .heap_alloc_at = pvr_srv_winsys_heap_alloc_at,                          \
       .heap_free = pvr_srv_winsys_heap_free,                                  \
       .vma_map = pvr_srv_winsys_vma_map,                                      \
       .vma_unmap = pvr_srv_winsys_vma_unmap,                                  \
