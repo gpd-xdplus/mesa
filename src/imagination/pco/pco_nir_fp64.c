@@ -158,7 +158,6 @@ static bool prep_fp64_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       return false;
 
    switch (alu->op) {
-   case nir_op_ffma:
    case nir_op_ffma_weak:
    case nir_op_frem:
    case nir_op_ldexp:
@@ -191,9 +190,7 @@ static bool prep_fp64_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
    nir_def *res;
 
    switch (alu->op) {
-   case nir_op_ffma:
    case nir_op_ffma_weak:
-      /* No fused soft form; nothing exposes a strictly fused double fma. */
       res = nir_fmad(b,
                      x,
                      nir_ssa_for_alu_src(b, alu, 1),

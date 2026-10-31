@@ -960,6 +960,207 @@ __fmad64(uint64_t a, uint64_t b, uint64_t c)
    return __fadd64(__fmul64(a, b), c);
 }
 
+/* Fused multiply-add: the 106-bit product and the addend are summed exactly
+ * in 128 bits (with a sticky bit) and rounded once.
+ */
+int
+__clz64(uint64_t x)
+{
+   uvec2 v = unpackUint2x32(x);
+   if (v.y != 0u)
+      return 31 - findMSB(v.y);
+   return v.x != 0u ? 63 - findMSB(v.x) : 64;
+}
+
+int
+__msb128(uint64_t hi, uint64_t lo)
+{
+   return hi != 0ul ? 127 - __clz64(hi) : 63 - __clz64(lo);
+}
+
+void
+__shl128(inout uint64_t hi, inout uint64_t lo, int n)
+{
+   if (n == 0)
+      return;
+   if (n >= 128) {
+      hi = 0ul;
+      lo = 0ul;
+   } else if (n >= 64) {
+      hi = lo << (n - 64);
+      lo = 0ul;
+   } else {
+      hi = (hi << n) | (lo >> (64 - n));
+      lo = lo << n;
+   }
+}
+
+void
+__shr128Jamming(inout uint64_t hi, inout uint64_t lo, int n)
+{
+   if (n == 0)
+      return;
+   if (n >= 128) {
+      lo = uint64_t((hi | lo) != 0ul);
+      hi = 0ul;
+   } else if (n >= 64) {
+      int m = n - 64;
+      uint64_t lost = m != 0 ? lo | (hi << (64 - m)) : lo;
+      lo = (m != 0 ? hi >> m : hi) | uint64_t(lost != 0ul);
+      hi = 0ul;
+   } else {
+      uint64_t lost = lo << (64 - n);
+      lo = (lo >> n) | (hi << (64 - n)) | uint64_t(lost != 0ul);
+      hi = hi >> n;
+   }
+}
+
+void
+__mul64To128Full(uint64_t a, uint64_t b, out uint64_t hi, out uint64_t lo)
+{
+   uvec2 av = unpackUint2x32(a);
+   uvec2 bv = unpackUint2x32(b);
+   uint64_t p00 = uint64_t(av.x) * uint64_t(bv.x);
+   uint64_t p01 = uint64_t(av.x) * uint64_t(bv.y);
+   uint64_t p10 = uint64_t(av.y) * uint64_t(bv.x);
+   uint64_t p11 = uint64_t(av.y) * uint64_t(bv.y);
+   uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFul) + (p10 & 0xFFFFFFFFul);
+   lo = (mid << 32) | (p00 & 0xFFFFFFFFul);
+   hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+uint64_t
+__ffma64(uint64_t a, uint64_t b, uint64_t c)
+{
+   const uint64_t frac = 0x000FFFFFFFFFFFFFul;
+   uint64_t sp = (a ^ b) >> 63;
+   uint64_t sc = c >> 63;
+   int ea = int((a >> 52) & 0x7FFul);
+   int eb = int((b >> 52) & 0x7FFul);
+   int ec = int((c >> 52) & 0x7FFul);
+   uint64_t ma = a & frac;
+   uint64_t mb = b & frac;
+   uint64_t mc = c & frac;
+
+   if ((ea == 0x7FF && ma != 0ul) || (eb == 0x7FF && mb != 0ul) ||
+       (ec == 0x7FF && mc != 0ul))
+      return 0x7FF8000000000000ul;
+
+   bool za = ea == 0 && ma == 0ul;
+   bool zb = eb == 0 && mb == 0ul;
+   bool zc = ec == 0 && mc == 0ul;
+   if (ea == 0x7FF || eb == 0x7FF) {
+      if (za || zb || (ec == 0x7FF && sc != sp))
+         return 0x7FF8000000000000ul;
+      return (sp << 63) | 0x7FF0000000000000ul;
+   }
+   if (ec == 0x7FF)
+      return c;
+   if (za || zb)
+      return zc ? (sp & sc) << 63 : c;
+
+   if (ea == 0) {
+      int s = __clz64(ma) - 11;
+      ma <<= s;
+      ea = 1 - s;
+   } else {
+      ma |= 0x0010000000000000ul;
+   }
+   if (eb == 0) {
+      int s = __clz64(mb) - 11;
+      mb <<= s;
+      eb = 1 - s;
+   } else {
+      mb |= 0x0010000000000000ul;
+   }
+
+   /* The value is (hi:lo) * 2^e, the top bit kept at 125 for the carry. */
+   uint64_t hi, lo;
+   __mul64To128Full(ma, mb, hi, lo);
+   int e = ea + eb - 2150;
+   int s = 125 - __msb128(hi, lo);
+   __shl128(hi, lo, s);
+   e -= s;
+
+   uint64_t sz = sp;
+   if (!zc) {
+      if (ec == 0) {
+         int t = __clz64(mc) - 11;
+         mc <<= t;
+         ec = 1 - t;
+      } else {
+         mc |= 0x0010000000000000ul;
+      }
+      uint64_t chi = 0ul, clo = mc;
+      __shl128(chi, clo, 73);
+      int e_c = ec - 1148;
+
+      if (e >= e_c) {
+         __shr128Jamming(chi, clo, min(e - e_c, 128));
+      } else {
+         __shr128Jamming(hi, lo, min(e_c - e, 128));
+         e = e_c;
+      }
+
+      if (sp == sc) {
+         uint64_t l = lo + clo;
+         hi = hi + chi + uint64_t(l < lo);
+         lo = l;
+      } else if (hi < chi || (hi == chi && lo < clo)) {
+         uint64_t l = clo - lo;
+         hi = chi - hi - uint64_t(clo < lo);
+         lo = l;
+         sz = sc;
+      } else {
+         uint64_t l = lo - clo;
+         hi = hi - chi - uint64_t(lo < clo);
+         lo = l;
+      }
+      if ((hi | lo) == 0ul)
+         return 0ul;
+   }
+
+   int k = __msb128(hi, lo);
+   int ez = k + e + 1023;
+   int sh = k - 52;
+   uint64_t field = 0ul;
+   if (ez >= 1)
+      field = uint64_t(ez - 1);
+   else
+      sh += 1 - ez;
+
+   uint64_t m;
+   if (sh <= 0) {
+      __shl128(hi, lo, -sh);
+      m = lo;
+   } else if (sh >= 128) {
+      m = 0ul;
+   } else {
+      uint64_t qhi = hi, qlo = lo;
+      if (sh >= 64) {
+         qlo = hi >> (sh - 64);
+         qhi = 0ul;
+      } else {
+         qlo = (lo >> sh) | (hi << (64 - sh));
+         qhi = hi >> sh;
+      }
+      m = qlo;
+      __shl128(qhi, qlo, sh);
+      uint64_t rlo = lo - qlo;
+      uint64_t rhi = hi - qhi - uint64_t(lo < qlo);
+      uint64_t hhi = 0ul, hlo = 1ul;
+      __shl128(hhi, hlo, sh - 1);
+      bool above = rhi > hhi || (rhi == hhi && rlo > hlo);
+      bool tie = rhi == hhi && rlo == hlo;
+      if (above || (tie && (m & 1ul) != 0ul))
+         m += 1ul;
+   }
+
+   uint64_t r = (field << 52) + m;
+   r = min(r, 0x7FF0000000000000ul);
+   return (sz << 63) | r;
+}
+
 /* Shifts the 64-bit value formed by concatenating `a0' and `a1' right by the
  * number of bits given in `count'.  Any bits shifted off are lost.  The value
  * of `count' can be arbitrarily large; in particular, if `count' is greater
