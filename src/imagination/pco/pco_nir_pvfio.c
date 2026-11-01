@@ -468,9 +468,20 @@ static bool lower_pfo_load(nir_builder *b,
          break;
 
       case PIPE_FORMAT_R10G10B10A2_UNORM:
-      case PIPE_FORMAT_B10G10R10A2_UNORM:
+      case PIPE_FORMAT_B10G10R10A2_UNORM: {
+         /* Round to the stored steps: 10 bits of colour, 2 of alpha. */
          repl = nir_fsat(b, repl);
+         nir_def *comps[4];
+         for (unsigned u = 0; u < repl->num_components; ++u) {
+            const float steps = u == 3 ? 3.0f : 1023.0f;
+            nir_def *c = nir_channel(b, repl, u);
+            comps[u] = nir_fmul_imm(b,
+                                    nir_fround_even(b, nir_fmul_imm(b, c, steps)),
+                                    1.0f / steps);
+         }
+         repl = nir_vec(b, comps, repl->num_components);
          break;
+      }
 
       default:
          break;
