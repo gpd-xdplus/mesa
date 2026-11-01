@@ -34,4 +34,16 @@
 #define PVR_TESS_HEAP_MIN_SIZE (16u * 1024u * 1024u)
 #define PVR_TESS_HEAP_MAX_SIZE (256u * 1024u * 1024u)
 
+#ifdef __OPENCL_VERSION__
+/* Heap atomics can be lost from the cache later in the job, rolling the next
+ * draw's allocations back over this one's: write the bottom through.
+ */
+static inline void
+pvr_heap_write_through(global struct poly_heap *heap)
+{
+   uint32_t bottom = atomic_fetch_add((volatile atomic_uint *)&heap->bottom, 0u);
+   *(volatile global uint32_t *)&heap->bottom = bottom;
+}
+#endif
+
 #endif /* PVR_TESS_H */

@@ -44,6 +44,7 @@ cs_tess_setup_indirect(global struct poly_tess_params *p,
 
    uint32_t blob_offs = poly_heap_alloc_offs(p->heap, alloc, 16);
    global uchar *blob = p->heap->base + blob_offs;
+   pvr_heap_write_through(p->heap);
 
    /* Out of heap: this draw does no work; the driver grows the heap. */
    if (poly_heap_alloc_failed(p->heap, blob_offs)) {
@@ -140,6 +141,7 @@ cs_tess_prefix_sum(global struct poly_tess_params *p)
    uint32_t alloc_B = poly_heap_alloc_offs(
       p->heap, wrapped ? ~0u : total * sizeof(uint32_t), 16);
    p->index_buffer = (global uint32_t *)(((uintptr_t)p->heap->base) + alloc_B);
+   pvr_heap_write_through(p->heap);
 
    /* Out of heap: the tessellator writes no indices and nothing is drawn. */
    const bool empty = poly_heap_alloc_failed(p->heap, alloc_B);
