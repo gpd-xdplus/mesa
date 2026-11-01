@@ -377,6 +377,52 @@ static inline bool spill_ref_is(const pco_ref *ref, unsigned index, bool vreg)
           ref->val == index;
 }
 
+/* Spill stores read the def's result: a DRC op's result needs its wait
+ * first, and the scheduler may have sunk that wait to a later use.
+ */
+static pco_cursor spill_store_cursor(pco_func *func, pco_instr *def)
+{
+   pco_instr *next_instr = pco_next_instr(def);
+   if (next_instr && next_instr->op == PCO_OP_WDF)
+      return pco_cursor_after_instr(next_instr);
+
+   pco_foreach_instr_src (psrc, def) {
+      if (!pco_ref_is_drc(*psrc))
+         continue;
+
+      pco_builder b = pco_builder_create(func, pco_cursor_after_instr(def));
+      pco_wdf(&b, *psrc);
+      return b.cursor;
+   }
+
+   return pco_cursor_after_instr(def);
+}
+
+/* An instruction of the store sequence a spilled def is followed by: the
+ * address goes through the address registers, a reload's through the data
+ * register, so a following reload is not crossed.
+ */
+static bool is_spill_store_code(const pco_instr *instr, const pco_ra_ctx *ctx)
+{
+   switch (instr->op) {
+   case PCO_OP_WDF:
+      return true;
+
+   case PCO_OP_ST32:
+      return pco_refs_are_equal(instr->src[0], ctx->spill_data, true);
+
+   case PCO_OP_MBYP:
+      return pco_refs_are_equal(instr->dest[0], ctx->spill_data, true);
+
+   case PCO_OP_MOVI32:
+   case PCO_OP_IMADD64:
+      return pco_refs_are_equal(instr->dest[0], ctx->spill_addr_comps[0], true);
+
+   default:
+      return false;
+   }
+}
+
 static void spill(unsigned spill_index, bool vreg, pco_func *func,
                   pco_ra_ctx *ctx)
 {
@@ -392,15 +438,38 @@ static void spill(unsigned spill_index, bool vreg, pco_func *func,
          if (!spill_ref_is(pdest, spill_index, vreg))
             continue;
 
-         pco_ref spilled = ctx->spill_data;
-         pco_ref_xfer_mods(&spilled, pdest, false);
-         *pdest = spilled;
+         bool shared = false;
+         pco_foreach_instr_dest (pother, instr) {
+            if (pother != pdest &&
+                pco_refs_are_equal(*pother, ctx->spill_data, true))
+               shared = true;
+         }
 
-         pco_instr *next_instr = pco_next_instr(instr);
-         if (next_instr && next_instr->op == PCO_OP_WDF)
-            b.cursor = pco_cursor_after_instr(next_instr);
-         else
-            b.cursor = pco_cursor_after_instr(instr);
+         if (shared) {
+            /* Another def already stores from the data register: this one
+             * keeps its own value and copies it in after that store.
+             */
+            pco_ref fresh = pco_ref_new_ssa_clone(func, *pdest);
+            pco_ref_xfer_mods(&fresh, pdest, false);
+            *pdest = fresh;
+
+            pco_instr *last = instr;
+            for (pco_instr *it = pco_next_instr(last);
+                 it && it->parent_block == instr->parent_block &&
+                 is_spill_store_code(it, ctx);
+                 it = pco_next_instr(last)) {
+               last = it;
+            }
+
+            b.cursor = pco_cursor_after_instr(last);
+            pco_mbyp(&b, ctx->spill_data, fresh, .exec_cnd = cnd);
+         } else {
+            pco_ref spilled = ctx->spill_data;
+            pco_ref_xfer_mods(&spilled, pdest, false);
+            *pdest = spilled;
+
+            b.cursor = spill_store_cursor(func, instr);
+         }
 
          /* The address is built after the def: the instruction may still
           * read a value reloaded into the data register. */
@@ -431,12 +500,12 @@ static void spill(unsigned spill_index, bool vreg, pco_func *func,
       }
 
       b.cursor = pco_cursor_before_instr(instr);
-      bool load_done = false;
+      pco_ref reload = pco_ref_null();
       pco_foreach_instr_src (pdest, instr) {
          if (!spill_ref_is(pdest, spill_index, vreg))
             continue;
 
-         if (!load_done) {
+         if (pco_ref_is_null(reload)) {
             pco_ref imm_off = pco_ref_imm32(spill_offset);
             pco_movi32(&b, ctx->spill_data, imm_off, .exec_cnd = cnd);
             pco_imadd64(&b,
@@ -459,12 +528,16 @@ static void spill(unsigned spill_index, bool vreg, pco_func *func,
 
             pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
 
-            load_done = true;
+            /* Its own value: an instruction may read several spilled
+             * values, and every reload comes back through the data register.
+             */
+            reload = pco_ref_new_ssa_clone(func, *pdest);
+            pco_mbyp(&b, reload, ctx->spill_data, .exec_cnd = cnd);
          }
 
-         pco_ref reload = ctx->spill_data;
-         pco_ref_xfer_mods(&reload, pdest, false);
-         *pdest = reload;
+         pco_ref use = reload;
+         pco_ref_xfer_mods(&use, pdest, false);
+         *pdest = use;
       }
    }
 }
@@ -585,12 +658,7 @@ static void spill_vector(unsigned index,
       if (!found)
          continue;
 
-      pco_instr *next_instr = pco_next_instr(instr);
-      pco_builder b = pco_builder_create(
-         func,
-         next_instr && next_instr->op == PCO_OP_WDF
-            ? pco_cursor_after_instr(next_instr)
-            : pco_cursor_after_instr(instr));
+      pco_builder b = pco_builder_create(func, spill_store_cursor(func, instr));
 
       for (unsigned k = 0; k < chans; ++k) {
          if (comp_only) {
@@ -1162,70 +1230,58 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
       BITSET_WORD *pinned = rzalloc_array_size(ra_regs, sizeof(BITSET_WORD), BITSET_WORDS(num_spillable));
       pco_foreach_instr_in_func (instr, func) {
-         bool has_spill = false;
-         pco_foreach_instr_src (psrc, instr) {
-            if (pco_refs_are_equal(*psrc, ctx->spill_data, true))
-               has_spill = true;
-         }
-         pco_foreach_instr_dest (pdest, instr) {
-            if (pco_refs_are_equal(*pdest, ctx->spill_data, true))
-               has_spill = true;
-         }
-
-         if (has_spill) {
-            pco_foreach_instr_dest_ssa (pdest, instr)
-               BITSET_SET(pinned, pdest->val);
-            pco_foreach_instr_dest_vreg (pdest, instr)
-               BITSET_SET(pinned, num_ssas + pdest->val);
+         /* A reload's copy, or a value copied into the data register for
+          * its store, holds the data register's contents: it stays put.
+          */
+         if (instr->op == PCO_OP_MBYP) {
+            if (pco_refs_are_equal(instr->src[0], ctx->spill_data, true)) {
+               pco_foreach_instr_dest_ssa (pdest, instr)
+                  BITSET_SET(pinned, pdest->val);
+            }
+            if (pco_refs_are_equal(instr->dest[0], ctx->spill_data, true)) {
+               pco_foreach_instr_src_ssa (psrc, instr)
+                  BITSET_SET(pinned, psrc->val);
+            }
          }
 
          pco_foreach_instr_src_ssa (psrc, instr) {
-            if (has_spill)
-               BITSET_SET(pinned, psrc->val);
-
             if (pco_ref_get_chans(*psrc) > 1)
                continue;
 
             ++uses[psrc->val];
          }
 
-         pco_foreach_instr_src_vreg (psrc, instr) {
-            if (has_spill)
-               BITSET_SET(pinned, num_ssas + psrc->val);
-
+         pco_foreach_instr_src_vreg (psrc, instr)
             ++uses[num_ssas + psrc->val];
-         }
       }
 
-      /* Spilled values all reload into one temp: an instruction may read
-       * only one of them.
+      /* The execution mask counter is read and written with the predicate
+       * ignored by every cndst and cndend: it cannot live in memory.
        */
+      if (pco_ref_is_vreg(func->emc))
+         BITSET_SET(pinned, num_ssas + func->emc.val);
+
       for (unsigned u = 0; u < num_spillable; ++u)
          ra_set_node_spill_cost(ra_graph, u,
                                 BITSET_TEST(pinned, u) ? -1.0f : (float)uses[u]);
 
-      /* One spill per round, doubling every other round: every round
-       * rebuilds the whole interference graph.
+      /* A batch per round, doubling every other round and at least the
+       * excess over the budget: every round rebuilds the whole graph.
        */
-      unsigned batch = 1u << MIN2(ctx->spill_rounds++ / 2, 10);
+      unsigned batch = 1u << MIN2(ctx->spill_rounds++ / 2, 8);
       if (ctx->peak_live > ctx->allocable_temps)
          batch = MAX2(batch, 2 * (ctx->peak_live - ctx->allocable_temps));
+      BITSET_WORD *done = rzalloc_array_size(ra_regs, sizeof(BITSET_WORD), BITSET_WORDS(num_spillable));
       for (unsigned n = 0; n < batch; ++n) {
          unsigned spill_index = ra_get_best_spill_node(ra_graph);
-         if (spill_index == ~0 && !n) {
-            /* Everything left shares an instruction with a spill. */
-            for (unsigned u = 0; u < num_spillable; ++u)
-               ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
-            spill_index = ra_get_best_spill_node(ra_graph);
-         }
 
-         /* Only unspillable vectors were coloured before the failure: spill
-          * the scalar that relieves the most interference instead.
+         /* The graph names one node a round; the rest of the batch goes by
+          * the interference each scalar relieves per read.
           */
-         if (spill_index == ~0 && !n) {
+         if (spill_index == ~0) {
             float best = 0.0f;
             for (unsigned u = 0; u < num_spillable; ++u) {
-               if (BITSET_TEST(pinned, u) || !uses[u])
+               if (BITSET_TEST(pinned, u) || BITSET_TEST(done, u) || !uses[u])
                   continue;
 
                float score = ra_debug_get_spill_benefit(ra_graph, u) / uses[u];
@@ -1286,40 +1342,14 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             abort();
          }
 
+         BITSET_SET(done, spill_index);
          bool spill_vreg = spill_index >= num_ssas;
          spill(spill_vreg ? spill_index - num_ssas : spill_index,
                spill_vreg,
                func,
                ctx);
 
-         /* Nothing that shares an instruction with it in this round. */
          ra_set_node_spill_cost(ra_graph, spill_index, -1.0f);
-         pco_foreach_instr_in_func (instr, func) {
-            bool touches = false;
-            pco_foreach_instr_src (psrc, instr) {
-               if (pco_refs_are_equal(*psrc, ctx->spill_data, true))
-                  touches = true;
-            }
-            pco_foreach_instr_dest (pdest, instr) {
-               if (pco_refs_are_equal(*pdest, ctx->spill_data, true))
-                  touches = true;
-            }
-            if (!touches)
-               continue;
-
-            pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val < num_ssas)
-                  ra_set_node_spill_cost(ra_graph, psrc->val, -1.0f);
-            }
-            pco_foreach_instr_dest_ssa (pdest, instr) {
-               if (pdest->val < num_ssas)
-                  ra_set_node_spill_cost(ra_graph, pdest->val, -1.0f);
-            }
-            pco_foreach_instr_src_vreg (psrc, instr)
-               ra_set_node_spill_cost(ra_graph, num_ssas + psrc->val, -1.0f);
-            pco_foreach_instr_dest_vreg (pdest, instr)
-               ra_set_node_spill_cost(ra_graph, num_ssas + pdest->val, -1.0f);
-         }
       }
 
       pco_index(func->parent_shader, false);
