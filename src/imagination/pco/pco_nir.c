@@ -1453,9 +1453,9 @@ static bool pco_nir_write_back_outputs(nir_shader *nir, pco_fs_data *fs)
    return nir_progress(true, impl, nir_metadata_none);
 }
 
-/* A common store write can reach the other instances after their next
- * reads, so a writer reads it back before going on. Bounded: lanes racing on
- * one word with different values must not spin forever.
+/* A common store write can arrive late or be lost, so a writer reads it back
+ * and stores it again until it sticks. Bounded: lanes racing on one word with
+ * different values must not spin forever.
  */
 #define SHARED_STORE_VERIFY_TRIES 64
 
@@ -1463,7 +1463,8 @@ static bool verify_shared_store(nir_builder *b,
                                 nir_intrinsic_instr *intr,
                                 UNUSED void *cb_data)
 {
-   if (intr->intrinsic != nir_intrinsic_store_shared)
+   /* pass_flags marks the re-stores this pass emits. */
+   if (intr->intrinsic != nir_intrinsic_store_shared || intr->instr.pass_flags)
       return false;
 
    nir_def *value = intr->src[0].ssa;
@@ -1490,6 +1491,13 @@ static bool verify_shared_store(nir_builder *b,
                    nir_ior(b,
                            nir_ieq(b, seen, value),
                            nir_uge_imm(b, n, SHARED_STORE_VERIFY_TRIES)));
+      nir_intrinsic_instr *again = nir_store_shared(b,
+                                                    value,
+                                                    offset,
+                                                    .base = nir_intrinsic_base(intr),
+                                                    .write_mask = 0x1,
+                                                    .access = ACCESS_VOLATILE);
+      again->instr.pass_flags = 1;
       nir_store_var(b, tries, nir_iadd_imm(b, n, 1), 0x1);
    }
    nir_pop_loop(b, loop);
@@ -1499,6 +1507,7 @@ static bool verify_shared_store(nir_builder *b,
 
 static bool pco_nir_verify_shared_stores(nir_shader *nir)
 {
+   nir_shader_clear_pass_flags(nir);
    return nir_shader_intrinsics_pass(nir,
                                      verify_shared_store,
                                      nir_metadata_none,
