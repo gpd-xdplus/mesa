@@ -198,6 +198,9 @@ struct pvr_graphics_pipeline {
 
    struct vk_dynamic_graphics_state dynamic_state;
 
+   /* Multiview replays software draws per view of this mask. */
+   uint32_t view_mask;
+
    /* Draws bind a variant: for a dynamic vertex input, which compiles
     * nothing itself, or for rendering formats unlike the pipeline's.
     */
