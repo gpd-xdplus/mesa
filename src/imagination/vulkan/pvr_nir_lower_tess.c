@@ -354,6 +354,52 @@ static bool lower_tess_sysval(nir_builder *b,
    return true;
 }
 
+static bool lower_sw_view_index(nir_builder *b,
+                                nir_intrinsic_instr *intr,
+                                UNUSED void *cb_data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_view_index)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, TESS_PUSH(b, view_index));
+   return true;
+}
+
+/* Multiview replays a software draw per view: the emulated stages read the
+ * replayed view, and the rasterizing stage culls itself in the other views.
+ */
+bool pvr_nir_lower_sw_view_index(nir_shader *nir, bool rast)
+{
+   bool progress = nir_shader_intrinsics_pass(nir,
+                                              lower_sw_view_index,
+                                              nir_metadata_control_flow,
+                                              NULL);
+   if (!rast)
+      return progress;
+
+   nir_variable *pos =
+      nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_POS);
+   if (!pos) {
+      pos = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(),
+                                "pos");
+      pos->data.location = VARYING_SLOT_POS;
+      nir->info.outputs_written |= VARYING_BIT_POS;
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+   nir_push_if(&b, nir_ine(&b, TESS_PUSH(&b, view_index), nir_load_view_index(&b)));
+   {
+      nir_store_var(&b, pos, nir_imm_vec4(&b, 2.0f, 2.0f, 0.0f, 1.0f), 0xf);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
 bool pvr_nir_lower_tess_sysvals(nir_shader *nir,
                                 uint64_t vs_outputs,
                                 bool provoking_last,

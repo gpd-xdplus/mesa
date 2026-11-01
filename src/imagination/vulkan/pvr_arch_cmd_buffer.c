@@ -12466,6 +12466,7 @@ static void pvr_cmd_draw_tess(struct pvr_cmd_buffer *cmd_buffer,
       .draw_id = draw->draw_id,
       .provoking_last = dyn->rs.provoking_vertex ==
                         VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
+      .view_index = state->tess.view,
    };
    struct pvr_push_constants *push_consts =
       &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
@@ -12965,6 +12966,7 @@ static void pvr_cmd_draw_xfb(struct pvr_cmd_buffer *cmd_buffer,
       .draw_id = draw->draw_id,
       .provoking_last = dyn->rs.provoking_vertex ==
                         VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
+      .view_index = state->tess.view,
    };
    struct pvr_push_constants *push_consts =
       &state->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY];
@@ -13243,10 +13245,18 @@ static void pvr_cmd_draw_sw_vs(struct pvr_cmd_buffer *cmd_buffer,
                                });
    }
 
-   if (cmd_buffer->state.gfx_pipeline->tess.enabled)
-      pvr_cmd_draw_tess(cmd_buffer, draw);
-   else
-      pvr_cmd_draw_xfb(cmd_buffer, draw);
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const uint32_t view_mask = MAX2(state->gfx_pipeline->view_mask, 1);
+
+   /* Each view replays the emulated stages; the others cull its draw. */
+   u_foreach_bit (view, view_mask) {
+      state->tess.view = view;
+      if (state->gfx_pipeline->tess.enabled)
+         pvr_cmd_draw_tess(cmd_buffer, draw);
+      else
+         pvr_cmd_draw_xfb(cmd_buffer, draw);
+   }
+   state->tess.view = 0;
 }
 
 static bool pvr_cmd_uses_tess(const struct pvr_cmd_buffer *cmd_buffer)

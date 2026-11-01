@@ -4585,6 +4585,12 @@ lowered:
       NIR_PASS(_, gs_copy, pvr_nir_lower_clip_halfz_io);
    NIR_PASS(_, gs_copy, pvr_nir_outputs_to_vars, templates);
 
+   const bool multiview = state->mv && state->mv->view_mask;
+   if (multiview) {
+      NIR_PASS(_, gs_copy, pvr_nir_lower_sw_view_index, true);
+      NIR_PASS(_, pre_gs, pvr_nir_lower_sw_view_index, false);
+   }
+
    /* As a vertex shader it writes its outputs once, as stream 0 does. */
    nir_foreach_shader_out_variable (var, gs_copy)
       var->data.stream = 0;
@@ -4626,6 +4632,8 @@ lowered:
                gfx_pipeline->tess.vs_outputs,
                provoking_last,
                provoking_dynamic);
+      if (multiview)
+         NIR_PASS(_, nir, pvr_nir_lower_sw_view_index, false);
       nir_shaders[compute[i].slot] = nir;
    }
 
@@ -5139,6 +5147,18 @@ pvr_graphics_pipeline_build(struct pvr_device *const device,
 
          default:
             break;
+         }
+      }
+
+      if (state->mv && state->mv->view_mask) {
+         const bool sw_vs = stage == MESA_SHADER_VERTEX &&
+                            (tess || gs_api || gfx_pipeline->gs.enabled);
+         if (sw_vs || stage == MESA_SHADER_TESS_CTRL ||
+             stage == MESA_SHADER_TESS_EVAL) {
+            NIR_PASS(_,
+                     nir_shaders[stage],
+                     pvr_nir_lower_sw_view_index,
+                     stage == MESA_SHADER_TESS_EVAL && !gfx_pipeline->gs.enabled);
          }
       }
 
@@ -6217,7 +6237,8 @@ pvr_create_renderpass_state(const VkGraphicsPipelineCreateInfo *const info,
       .attachments = attachments,
    };
    *mv = (struct vk_multiview_state){
-      .view_mask = subpass->view_mask,
+      /* Single-view subpasses carry a mask of 1; that is not multiview. */
+      .view_mask = pass->multiview_enabled ? subpass->view_mask : 0,
    };
 }
 
@@ -7046,6 +7067,8 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
                                             NULL);
    if (result != VK_SUCCESS)
       goto err_pipeline_finish;
+
+   gfx_pipeline->view_mask = state.mv ? state.mv->view_mask : 0;
 
    vk_dynamic_graphics_state_init(dynamic_state);
 

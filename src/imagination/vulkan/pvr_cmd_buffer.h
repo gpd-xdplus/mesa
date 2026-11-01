@@ -733,6 +733,9 @@ struct pvr_cmd_buffer_state {
       struct pvr_bo *heap_bo;
       pvr_dev_addr_t heap;
       void *heap_map;
+
+      /* The view a multiview software draw is replayed for. */
+      uint32_t view;
    } tess;
 
    /* Transform feedback bindings, and the capture offsets while active. */

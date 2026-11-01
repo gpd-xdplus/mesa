@@ -462,8 +462,8 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.1 / VK_KHR_multiview */
       .multiview = true,
-      .multiviewGeometryShader = false,
-      .multiviewTessellationShader = false,
+      .multiviewGeometryShader = true,
+      .multiviewTessellationShader = true,
 
       /* Vulkan 1.3 / VK_KHR_maintenance4 */
       .maintenance4 = true,
