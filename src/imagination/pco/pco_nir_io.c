@@ -181,12 +181,14 @@ static bool lower_shared_io_to_global(nir_builder *b,
       nir_def *value = intr->src[0].ssa;
       if (value->bit_size != 32 ||
           local_size > PCO_GLOBAL_SHMEM_IDF_MAX_LANES) {
+         /* Write-through: write-back stores lose data between the tasks. */
          nir_store_global_2x32(b,
                                value,
                                addr,
                                .write_mask = nir_intrinsic_write_mask(intr),
                                .align_mul = nir_intrinsic_align_mul(intr),
-                               .align_offset = nir_intrinsic_align_offset(intr));
+                               .align_offset = nir_intrinsic_align_offset(intr),
+                               .access = ACCESS_COHERENT);
          nir_instr_remove(&intr->instr);
          break;
       }
