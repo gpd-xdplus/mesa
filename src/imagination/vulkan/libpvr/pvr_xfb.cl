@@ -99,6 +99,8 @@ cs_xfb_setup_indirect(global struct poly_vertex_params *vp,
       oom |= poly_heap_alloc_failed(heap, offs);
    }
 
+   pvr_heap_write_through(heap);
+
    /* Out of heap: the draw does no work; the driver grows the heap. */
    if (oom) {
       count = instance_count = 0;
@@ -171,6 +173,7 @@ cs_gs_unroll_restart(global uint32_t *out_draw,
       heap,
       u_decomposed_prims_for_vertices(mode, count) * per_prim * 4, 16);
    global uint32_t *out = (global uint32_t *)(heap->base + offs);
+   pvr_heap_write_through(heap);
 
    out_draw[1] = in_draw[1];
    out_draw[2] = offs / 4;
@@ -271,6 +274,8 @@ cs_xfb_setup_tess(constant uint32_t *tess_draw,
       p->draw.first_index = offs / sizeof(uint32_t);
       oom |= poly_heap_alloc_failed(heap, offs);
    }
+
+   pvr_heap_write_through(heap);
 
    /* Out of heap: the draw does no work; the driver grows the heap. */
    if (oom) {
