@@ -90,10 +90,20 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    {
       nir_def *gen =
          nir_load_shared(b, 1, 32, own_addr, .access = ACCESS_VOLATILE);
-      nir_store_shared(b, nir_iadd_imm(b, gen, 1), own_addr);
+      nir_def *next = nir_iadd_imm(b, gen, 1);
+      nir_store_shared(b, next, own_addr);
 
       nir_loop *loop = nir_push_loop(b);
       {
+         /* The word is stored again on every poll that does not read it
+          * back: a store can go missing while the other tasks poll.
+          */
+         nir_def *own =
+            nir_load_shared(b, 1, 32, own_addr, .access = ACCESS_VOLATILE);
+         nir_push_if(b, nir_ine(b, own, next));
+         nir_store_shared(b, next, own_addr);
+         nir_pop_if(b, NULL);
+
          nir_def *all = nir_imm_true(b);
          for (unsigned i = 0; i < num_slots; i++) {
             nir_def *slot_addr =
