@@ -34,6 +34,9 @@ struct pvr_tess_push {
 
    /* Read only by pipelines with dynamic provoking vertex. */
    uint32_t provoking_last;
+
+   /* The view a multiview draw replays the emulated stages for. */
+   uint32_t view_index;
 };
 
 #define PVR_SINK_RW_OFFSET 64U
@@ -72,6 +75,7 @@ bool pvr_nir_lower_vertex_id_zero_base(nir_shader *nir);
 void pvr_nir_guard_sw_vs(nir_shader *nir);
 
 void pvr_nir_guard_gs(nir_shader *nir);
+bool pvr_nir_lower_sw_view_index(nir_shader *nir, bool rast);
 
 bool pvr_nir_lower_tess_sysvals(nir_shader *nir,
                                 uint64_t vs_outputs,
