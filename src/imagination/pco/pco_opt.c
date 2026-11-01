@@ -745,36 +745,38 @@ bool pco_shrink_vecs(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
+      /* Highest channel used of each SSA value, plus one; one sweep. */
+      unsigned *used = rzalloc_array(NULL, unsigned, func->next_ssa);
+      unsigned *remap = ralloc_array(used, unsigned, func->next_ssa);
+      bool remapped = false;
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_COMP) {
+            pco_ref src = instr->src[0];
+            if (pco_ref_is_ssa(src)) {
+               unsigned offset = pco_ref_get_imm(instr->src[1]);
+               used[src.val] = MAX2(used[src.val], offset + 1);
+            }
+
+            continue;
+         }
+
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            used[psrc->val] =
+               MAX2(used[psrc->val], pco_ref_get_chans(*psrc));
+         }
+      }
+
+      for (unsigned i = 0; i < func->next_ssa; ++i)
+         remap[i] = i;
+
       pco_foreach_instr_in_func_safe (vec, func) {
          if (vec->op != PCO_OP_VEC)
             continue;
 
          pco_ref *pdest = &vec->dest[0];
-         unsigned chans_used = 0;
          unsigned chans = pco_ref_get_chans(*pdest);
-         pco_foreach_instr_in_func_from (instr, vec) {
-            if (instr->op == PCO_OP_COMP) {
-               pco_ref src = instr->src[0];
-               if (!pco_ref_is_ssa(src))
-                  continue;
-
-               if (src.val != pdest->val)
-                  continue;
-
-               unsigned offset = pco_ref_get_imm(instr->src[1]);
-               chans_used = MAX2(chans_used, offset);
-
-               continue;
-            }
-
-            pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val == pdest->val) {
-                  chans_used = MAX2(chans_used, pco_ref_get_chans(*psrc) - 1);
-               }
-            }
-         }
-
-         ++chans_used;
+         unsigned chans_used = MAX2(used[pdest->val], 1);
          assert(chans_used <= chans);
 
          /* Keep whole sources, collated or not, up to the last used chan. */
@@ -799,16 +801,22 @@ bool pco_shrink_vecs(pco_shader *shader)
             continue;
          }
 
-         pco_foreach_instr_in_func_from (instr, vec) {
-            pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val == pdest->val)
-                  psrc->val = src.val;
-            }
-         }
-
+         remap[pdest->val] = src.val;
+         remapped = true;
          pco_instr_delete(vec);
          progress = true;
       }
+
+      if (remapped) {
+         pco_foreach_instr_in_func (instr, func) {
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               while (remap[psrc->val] != psrc->val)
+                  psrc->val = remap[psrc->val];
+            }
+         }
+      }
+
+      ralloc_free(used);
    }
 
    return progress;
@@ -948,65 +956,53 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_instr_in_func (vec, func) {
-         if (vec->op != PCO_OP_VEC)
-            continue;
+      /* Per SSA value: its vec, how many comps read it, any other reader. */
+      pco_instr **vec_of = rzalloc_array(NULL, pco_instr *, func->next_ssa);
+      unsigned *comps = rzalloc_array(vec_of, unsigned, func->next_ssa);
+      BITSET_WORD *other_use =
+         rzalloc_array(vec_of, BITSET_WORD, BITSET_WORDS(func->next_ssa));
 
-         bool used_by_noncomps = false;
-         pco_ref dest = vec->dest[0];
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_VEC && pco_ref_is_ssa(instr->dest[0]))
+            vec_of[instr->dest[0].val] = instr;
 
-         struct util_dynarray comps = UTIL_DYNARRAY_INIT;
+         if (instr->op == PCO_OP_COMP) {
+            if (pco_ref_is_ssa(instr->src[0]))
+               ++comps[instr->src[0].val];
 
-         pco_foreach_instr_in_func_from (instr, vec) {
-            if (instr->op == PCO_OP_COMP) {
-               if (instr->src[0].val == dest.val) {
-                  util_dynarray_append(&comps, instr);
-               }
-
-               continue;
-            }
-
-            pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val == dest.val) {
-                  used_by_noncomps = true;
-                  break;
-               }
-            }
-
-            if (used_by_noncomps)
-               break;
-         }
-
-         if (used_by_noncomps) {
-            util_dynarray_fini(&comps);
             continue;
          }
 
-         /* Has collated vec, skip. */
-         /* TODO: support this. */
-         if (vec->num_srcs != util_dynarray_num_elements(&comps, pco_instr *)) {
-            util_dynarray_fini(&comps);
+         pco_foreach_instr_src_ssa (psrc, instr)
+            BITSET_SET(other_use, psrc->val);
+      }
+
+      pco_foreach_instr_in_func_safe (comp, func) {
+         if (comp->op != PCO_OP_COMP || !pco_ref_is_ssa(comp->src[0]))
+            continue;
+
+         unsigned val = comp->src[0].val;
+         pco_instr *vec = vec_of[val];
+
+         /* Collated vecs (fewer comps than sources) are not handled yet. */
+         if (!vec || BITSET_TEST(other_use, val) ||
+             comps[val] != vec->num_srcs) {
             continue;
          }
 
-         util_dynarray_foreach (&comps, pco_instr *, _comp) {
-            pco_instr *comp = *_comp;
-            pco_ref dest = comp->dest[0];
-            assert(pco_ref_is_ssa(dest));
+         assert(pco_ref_is_ssa(comp->dest[0]));
+         unsigned offset = pco_ref_get_imm(comp->src[1]);
+         assert(offset < vec->num_srcs);
 
-            unsigned offset = pco_ref_get_imm(comp->src[1]);
-            assert(offset < vec->num_srcs);
+         pco_builder b =
+            pco_builder_create(func, pco_cursor_before_instr(comp));
+         pco_mov(&b, comp->dest[0], vec->src[offset]);
 
-            pco_builder b =
-               pco_builder_create(func, pco_cursor_before_instr(comp));
-            pco_mov(&b, comp->dest[0], vec->src[offset]);
-
-            pco_instr_delete(comp);
-         }
-
-         util_dynarray_fini(&comps);
+         pco_instr_delete(comp);
          progress = true;
       }
+
+      ralloc_free(vec_of);
    }
 
    return progress;
