@@ -128,7 +128,7 @@ struct pvr_render_job {
 
    uint32_t pixel_output_width;
 
-   uint8_t max_shared_registers;
+   uint32_t max_shared_registers;
 
    /* Upper limit for tiles in flight, '0' means use default limit based
     * on partition store.
