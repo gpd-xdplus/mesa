@@ -21,6 +21,9 @@
  * Targets kept as F16 on chip (RGBA16F, sRGB, RGB10A2) blend with the F16
  * form: one SOP per dword, j and k written as its two halves.
  *
+ * Dual-source factors take the second colour's channels as slot operands,
+ * so both of a dual-source target's stores are consumed here.
+ *
  * Render targets this pass handles have their format cleared in the blend
  * options handed to nir_lower_blend afterwards, which then leaves them alone.
  */
@@ -71,6 +74,7 @@ struct sop_instr {
 struct blend_ctx {
    nir_builder *b; /* NULL: dry run, values are placeholders. */
    nir_def *src[4];
+   nir_def *src1[4]; /* dual-source colour, or zero */
    nir_def *consts;
    nir_def *const_comp[4]; /* one def per channel, so a slot is shared */
    /* Factors of a colour channel that is a product, for a plain write. */
@@ -85,8 +89,10 @@ struct blend_ctx {
    unsigned cur_dw;
 };
 
-/* Distinct keys standing for the colour and constant channels in a dry run. */
-static nir_def dry_values[10];
+/* Distinct keys standing for the colour, constant, destination and
+ * dual-source channels in a dry run.
+ */
+static nir_def dry_values[14];
 
 static nir_def *load_const_comp(struct blend_ctx *ctx, unsigned comp)
 {
@@ -175,6 +181,8 @@ static bool set_factor(struct blend_ctx *ctx,
          f = PIPE_BLENDFACTOR_DST_ALPHA;
       else if (f == PIPE_BLENDFACTOR_CONST_COLOR)
          f = PIPE_BLENDFACTOR_CONST_ALPHA;
+      else if (f == PIPE_BLENDFACTOR_SRC1_COLOR)
+         f = PIPE_BLENDFACTOR_SRC1_ALPHA;
    }
 
    if (f == PIPE_BLENDFACTOR_DST_ALPHA && !ctx->has_alpha)
@@ -215,6 +223,16 @@ static bool set_factor(struct blend_ctx *ctx,
 
    case PIPE_BLENDFACTOR_CONST_ALPHA:
       sel = slot_value(in, load_const_comp(ctx, 3), true);
+      clamp = true;
+      break;
+
+   case PIPE_BLENDFACTOR_SRC1_COLOR:
+      sel = slot_value(in, ctx->src1[chan], false);
+      clamp = true;
+      break;
+
+   case PIPE_BLENDFACTOR_SRC1_ALPHA:
+      sel = slot_value(in, ctx->src1[3], false);
       clamp = true;
       break;
 
@@ -368,8 +386,6 @@ static bool factor_supported(enum pipe_blendfactor factor)
 {
    switch (util_blendfactor_without_invert(factor)) {
    case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
-   case PIPE_BLENDFACTOR_SRC1_COLOR:
-   case PIPE_BLENDFACTOR_SRC1_ALPHA:
       return false;
    default:
       return true;
@@ -580,6 +596,8 @@ static bool rt_fits(const nir_lower_blend_rt *rt,
    };
    for (unsigned c = 0; c < MIN2(num_comps, 4); ++c)
       ctx.src[c] = &dry_values[c];
+   for (unsigned c = 0; c < 4; ++c)
+      ctx.src1[c] = &dry_values[10 + c];
 
    return build_blend(&ctx, NULL, lanes) != NULL;
 }
@@ -592,6 +610,35 @@ static int rt_for_location(gl_frag_result location)
    return location - FRAG_RESULT_DATA0;
 }
 
+/* The render target a store is the dual-source colour of, or -1. */
+static int src1_rt_for_store(const nir_intrinsic_instr *store)
+{
+   nir_io_semantics sem = nir_intrinsic_io_semantics(store);
+   if (sem.location == FRAG_RESULT_DUAL_SRC_BLEND)
+      return 0;
+
+   if (sem.dual_source_blend_index)
+      return rt_for_location(sem.location);
+
+   return -1;
+}
+
+/* The dual-source store of a render target in a block, or NULL. */
+static nir_intrinsic_instr *find_src1_store(nir_block *block, int rt)
+{
+   nir_foreach_instr (instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_store_output &&
+          src1_rt_for_store(intr) == rt)
+         return intr;
+   }
+
+   return NULL;
+}
+
 struct pass_state {
    const pco_fs_data *fs;
    nir_lower_blend_options *opts;
@@ -602,12 +649,14 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
 {
    struct pass_state *state = data;
 
-   if (store->intrinsic != nir_intrinsic_store_output)
+   /* pass_flags marks a store this pass emitted: never blend it again. */
+   if (store->intrinsic != nir_intrinsic_store_output ||
+       store->instr.pass_flags)
       return false;
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(store);
    int rt = rt_for_location(sem.location);
-   if (rt < 0 || sem.dual_source_blend_index)
+   if (rt < 0 || src1_rt_for_store(store) >= 0)
       return false;
 
    if (!(state->handled & BITFIELD_BIT(rt)))
@@ -617,7 +666,15 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
    bool has_alpha = false, f16 = false, unorm = true;
    unsigned lanes = rt_sop_lanes(state->opts, rt, &has_alpha, &f16, &unorm);
 
-   b->cursor = nir_before_instr(&store->instr);
+   /* The dual-source colour may be stored after this one: blend where both
+    * are defined.
+    */
+   nir_intrinsic_instr *src1_store = find_src1_store(store->instr.block, rt);
+   nir_instr *last = &store->instr;
+   if (src1_store && src1_store->instr.index > store->instr.index)
+      last = &src1_store->instr;
+
+   b->cursor = nir_before_instr(last);
 
    struct blend_ctx ctx = {
       .b = b,
@@ -629,6 +686,9 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
    };
    for (unsigned c = 0; c < src->num_components && c < 4; ++c)
       ctx.src[c] = nir_channel(b, src, c);
+   for (unsigned c = 0; c < 4; ++c)
+      ctx.src1[c] = src1_store ? nir_channel(b, src1_store->src[0].ssa, c)
+                               : nir_imm_float(b, 0.0f);
 
    /* Without blending, a channel that is a product of two values is
     * multiplied by the SOP that packs it: at most four slots for two lanes.
@@ -674,7 +734,7 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
    assert(packed);
 
    sem.fb_fetch_output = false;
-   nir_store_output(b,
+   nir_intrinsic_instr *packed_store = nir_store_output(b,
                     packed,
                     nir_imm_int(b, 0),
                     .base = nir_intrinsic_base(store),
@@ -683,6 +743,7 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
                     .component = 0,
                     .io_semantics = sem,
                     .io_xfb = nir_intrinsic_io_xfb(store));
+   packed_store->instr.pass_flags = 1;
 
    nir_variable *var = nir_find_variable_with_location(b->shader,
                                                         nir_var_shader_out,
@@ -691,6 +752,8 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
       var->type = glsl_uvec_type(packed->num_components);
 
    nir_instr_remove(&store->instr);
+   if (src1_store)
+      nir_instr_remove(&src1_store->instr);
    return true;
 }
 
@@ -724,10 +787,12 @@ bool pco_nir_lower_blend_sop(nir_shader *shader,
       return false;
 
    /* A render target with any store left unhandled goes to nir_lower_blend
-    * whole, so every store of it must qualify: check first.
+    * whole, so every store of it must qualify: check first. A dual-source
+    * colour is taken from the block of the store it blends with.
     */
    struct pass_state check = state;
    nir_foreach_function_impl (impl, shader) {
+      nir_metadata_require(impl, nir_metadata_instr_index);
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -735,14 +800,20 @@ bool pco_nir_lower_blend_sop(nir_shader *shader,
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic != nir_intrinsic_store_output)
                continue;
+            intr->instr.pass_flags = 0;
             nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            int src1_rt = src1_rt_for_store(intr);
+            if (src1_rt >= 0) {
+               nir_def *src1 = intr->src[0].ssa;
+               if (src1->bit_size != 32 || src1->num_components != 4 ||
+                   nir_intrinsic_write_mask(intr) != 0xf ||
+                   find_src1_store(block, src1_rt) != intr)
+                  check.handled &= ~BITFIELD_BIT(src1_rt);
+               continue;
+            }
             int rt = rt_for_location(sem.location);
             if (rt < 0)
                continue;
-            if (sem.dual_source_blend_index) {
-               check.handled &= ~BITFIELD_BIT(rt);
-               continue;
-            }
             nir_def *src = intr->src[0].ssa;
             bool has_alpha = false, f16 = false, unorm = true;
             unsigned lanes =
