@@ -104,6 +104,13 @@ struct pvr_render_int_attachment {
     */
    VkAttachmentLoadOp stencil_load_op;
 
+   /* The pass's load operations, for each view's first use under multiview. */
+   VkAttachmentLoadOp init_load_op;
+   VkAttachmentLoadOp init_stencil_load_op;
+
+   /* Views of subpasses that have used this attachment so far. */
+   uint32_t views_done;
+
    /* Count of uses of this attachment in unscheduled subpasses. */
    uint32_t remaining_count;
 
@@ -1931,6 +1938,26 @@ pvr_can_combine_with_render(const struct pvr_device_info *dev_info,
    return true;
 }
 
+/* A load operation applies to each view on its first use: a subpass whose
+ * views have not used an attachment yet gets the pass's operations back.
+ */
+static void pvr_begin_attachment_views(struct pvr_renderpass_context *ctx,
+                                       uint32_t attach_idx,
+                                       uint32_t view_mask)
+{
+   if (attach_idx == VK_ATTACHMENT_UNUSED)
+      return;
+
+   struct pvr_render_int_attachment *int_attach = &ctx->int_attach[attach_idx];
+
+   if (int_attach->views_done && !(int_attach->views_done & view_mask)) {
+      int_attach->load_op = int_attach->init_load_op;
+      int_attach->stencil_load_op = int_attach->init_stencil_load_op;
+   }
+
+   int_attach->views_done |= view_mask;
+}
+
 static VkResult
 pvr_merge_subpass(const struct pvr_device *device,
                   struct pvr_renderpass_context *ctx,
@@ -2073,6 +2100,15 @@ pvr_merge_subpass(const struct pvr_device *device,
    hw_subpass->index = input_subpass->index;
    hw_subpass->z_replicate = -1;
    hw_subpass->depth_initop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+
+   for (uint32_t i = 0; i < input_subpass->color_count; i++) {
+      pvr_begin_attachment_views(ctx,
+                                 input_subpass->color_attachments[i],
+                                 input_subpass->view_mask);
+   }
+   pvr_begin_attachment_views(ctx,
+                              input_subpass->depth_stencil_attachment,
+                              input_subpass->view_mask);
 
    if (int_ds_attach && ctx->int_ds_attach != int_ds_attach) {
       bool setup_render_ds = false;
@@ -2597,6 +2633,9 @@ VkResult pvr_arch_create_renderpass_hwsetup(
 
       int_attach->load_op = pass->attachments[i].load_op;
       int_attach->stencil_load_op = pass->attachments[i].stencil_load_op;
+      int_attach->init_load_op = int_attach->load_op;
+      int_attach->init_stencil_load_op = int_attach->stencil_load_op;
+      int_attach->views_done = 0;
       int_attach->attachment = attachment;
       int_attach->first_use = -1;
       int_attach->last_use = -1;
@@ -2740,6 +2779,7 @@ VkResult pvr_arch_create_renderpass_hwsetup(
 
    for (uint32_t i = 0; i < hw_setup->render_count; i++)
       hw_setup->renders[i].requires_frag_pr = requires_frag_pr;
+
 
 end_create_renderpass_hwsetup:
    if (result != VK_SUCCESS) {
