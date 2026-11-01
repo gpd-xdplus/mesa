@@ -768,7 +768,7 @@ static void pvr_geom_state_stream_init(struct pvr_render_ctx *ctx,
     */
    pvr_csb_pack (stream_ptr, VDMCTRL_PDS_STATE0, value) {
       /* Calculate the size in bytes. */
-      const uint16_t shared_registers_size = job->max_shared_registers * 4;
+      const uint32_t shared_registers_size = job->max_shared_registers * 4;
 
       value.usc_common_size =
          DIV_ROUND_UP(shared_registers_size,
