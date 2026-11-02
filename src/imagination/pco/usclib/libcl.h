@@ -112,6 +112,7 @@ uint nir_smp_pco(uint16 data,
                  uint4 tex_state,
                  uint4 smp_state,
                  uint smp_flags,
+                 uint shared_lod,
                  uint range,
                  enum gl_access_qualifier access);
 
