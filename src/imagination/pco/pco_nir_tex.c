@@ -292,7 +292,17 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
    bool lod_present = false;
    assert(!!params->lod_ddx == !!params->lod_ddy);
    assert((!!params->lod_bias + !!params->lod_replace + !!params->lod_ddx) < 2);
-   if (params->lod_bias) {
+   uint32_t shared_lod_bits = 0;
+   if (params->lod_bias && !PCO_DEBUG(PPLOD) &&
+       nir_src_is_const(nir_src_for_ssa(params->lod_bias))) {
+      /* A constant bias goes through the shared LOD source; the per-pixel
+       * LOD path is several times slower.
+       */
+      lod_present = true;
+      shared_lod_bits = nir_src_as_uint(nir_src_for_ssa(params->lod_bias));
+      smp_flags.shared_lod = true;
+      smp_flags.lod_mode = PCO_LOD_MODE_BIAS;
+   } else if (params->lod_bias) {
       lod_present = true;
       comps[count++] = params->lod_bias;
 
@@ -404,6 +414,7 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
                                         params->tex_state,
                                         params->smp_state,
                                         .smp_flags_pco = smp_flags._,
+                                        .smp_shared_lod_pco = shared_lod_bits,
                                         .range = count);
 
       return nir_def_as_intrinsic(def);
@@ -419,6 +430,7 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
                                      params->tex_state,
                                      params->smp_state,
                                      .smp_flags_pco = smp_flags._,
+                                        .smp_shared_lod_pco = shared_lod_bits,
                                      .range = count,
                                      .enabled_channels = params->sample_components);
 
@@ -435,6 +447,7 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
                                params->tex_state,
                                params->smp_state,
                                .smp_flags_pco = smp_flags._,
+                                        .smp_shared_lod_pco = shared_lod_bits,
                                .range = count);
    }
 
@@ -451,6 +464,7 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
                               params->tex_state,
                               params->smp_state,
                               .smp_flags_pco = smp_flags._,
+                                        .smp_shared_lod_pco = shared_lod_bits,
                               .range = count);
 
    return nir_def_as_intrinsic(def);

@@ -2292,6 +2292,12 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    }
 
    pco_ref shared_lod = smp_flags.lod_zero ? pco_zero : pco_ref_null();
+   if (smp_flags.shared_lod) {
+      shared_lod = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b,
+                 shared_lod,
+                 pco_ref_imm32(nir_intrinsic_smp_shared_lod_pco(intr)));
+   }
 
    bool is_dyn = is_dynidx_tex_state || is_dynidx_smp_state;
    assert(!is_dyn || (nir_tex_state->intrinsic != nir_intrinsic_load_preamble));
