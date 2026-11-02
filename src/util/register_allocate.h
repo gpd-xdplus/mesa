@@ -123,6 +123,9 @@ void ra_set_select_reg_callback(struct ra_graph *g,
                                 void *data);
 void ra_add_node_interference(struct ra_graph *g,
                               unsigned int n1, unsigned int n2);
+void ra_add_node_interference_unique(struct ra_graph *g,
+                                     unsigned int n1, unsigned int n2);
+void ra_use_list_adjacency(struct ra_graph *g);
 void ra_reset_node_interference(struct ra_graph *g, unsigned int n);
 /** @} */
 
@@ -137,6 +140,8 @@ unsigned int ra_get_node_reg(struct ra_graph *g, unsigned int n);
 void ra_set_node_reg(struct ra_graph * g, unsigned int n, unsigned int reg);
 void ra_set_node_spill_cost(struct ra_graph *g, unsigned int n, float cost);
 int ra_get_best_spill_node(struct ra_graph *g);
+unsigned int ra_get_best_spill_nodes(struct ra_graph *g, unsigned int *nodes,
+                                     unsigned int count);
 /** @} */
 
 float ra_debug_get_node_spill_cost(struct ra_graph *g, unsigned int n);

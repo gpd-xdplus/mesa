@@ -146,6 +146,8 @@ struct ra_graph {
    struct ra_node_extra *nodes_extra;
 
    BITSET_WORD *adjacency;
+   /* No adjacency bits: duplicates are found through the adjacency lists. */
+   bool list_adjacency;
    unsigned int count; /**< count of nodes. */
 
    unsigned int alloc; /**< count of nodes allocated. */
