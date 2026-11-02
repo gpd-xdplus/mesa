@@ -519,6 +519,22 @@ ra_get_adjacency_bit_index(unsigned n1, unsigned n2)
 static bool
 ra_test_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
 {
+   if (g->list_adjacency) {
+      if (g->nodes[n1].adjacency.size > g->nodes[n2].adjacency.size) {
+         unsigned t = n1;
+         n1 = n2;
+         n2 = t;
+      }
+
+      struct ra_list *adj = &g->nodes[n1].adjacency;
+      for (unsigned i = 0; i < adj->size; i++) {
+         if (adj->elems[i] == n2)
+            return true;
+      }
+
+      return false;
+   }
+
    uint64_t index = ra_get_adjacency_bit_index(n1, n2);
    return BITSET_TEST(g->adjacency, index);
 }
@@ -526,14 +542,20 @@ ra_test_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
 static void
 ra_set_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
 {
-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
+   if (g->list_adjacency)
+      return;
+
+   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
    BITSET_SET(g->adjacency, index);
 }
 
 static void
 ra_clear_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
 {
-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
+   if (g->list_adjacency)
+      return;
+
+   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
    BITSET_CLEAR(g->adjacency, index);
 }
 
@@ -587,9 +609,11 @@ ra_realloc_interference_graph(struct ra_graph *g, unsigned int alloc)
    alloc = align(alloc, BITSET_WORDBITS);
    g->nodes = rerzalloc(g, g->nodes, struct ra_node, g->alloc, alloc);
    g->nodes_extra = rerzalloc(g, g->nodes_extra, struct ra_node_extra, g->alloc, alloc);
-   g->adjacency = rerzalloc(g, g->adjacency, BITSET_WORD,
-                            BITSET_WORDS(ra_get_num_adjacency_bits(g->alloc)),
-                            BITSET_WORDS(ra_get_num_adjacency_bits(alloc)));
+   if (!g->list_adjacency) {
+      g->adjacency = rerzalloc(g, g->adjacency, BITSET_WORD,
+                               BITSET_WORDS(ra_get_num_adjacency_bits(g->alloc)),
+                               BITSET_WORDS(ra_get_num_adjacency_bits(alloc)));
+   }
 
    /* Initialize new nodes. */
    for (unsigned i = g->alloc; i < alloc; i++) {
@@ -681,6 +705,34 @@ ra_add_node_interference(struct ra_graph *g,
       ra_add_node_adjacency(g, n1, n2);
       ra_add_node_adjacency(g, n2, n1);
    }
+}
+
+/**
+ * Adds an interference the caller knows is not in the graph yet.
+ */
+void
+ra_add_node_interference_unique(struct ra_graph *g,
+                                unsigned int n1, unsigned int n2)
+{
+   assert(n1 < g->count && n2 < g->count && n1 != n2);
+   assert(!ra_test_adjacency_bit(g, n1, n2));
+   ra_set_adjacency_bit(g, n1, n2);
+   ra_add_node_adjacency(g, n1, n2);
+   ra_add_node_adjacency(g, n2, n1);
+}
+
+/**
+ * Drops the n²-bit adjacency table: duplicate interferences are then found
+ * by scanning a node's adjacency list, which a large graph built mostly
+ * through ra_add_node_interference_unique() rarely needs. Call before any
+ * interference is added.
+ */
+void
+ra_use_list_adjacency(struct ra_graph *g)
+{
+   ralloc_free(g->adjacency);
+   g->adjacency = NULL;
+   g->list_adjacency = true;
 }
 
 void
@@ -1087,6 +1139,57 @@ ra_debug_get_spill_benefit(struct ra_graph *g, unsigned int n)
  * Returns a node number to be spilled according to the cost/benefit using
  * the pq test, or -1 if there are no spillable nodes.
  */
+struct spill_pick {
+   float score;
+   unsigned node;
+};
+
+static int
+cmp_spill_pick(const void *a, const void *b)
+{
+   const struct spill_pick *pa = a, *pb = b;
+
+   if (pa->score != pb->score)
+      return pa->score > pb->score ? -1 : 1;
+
+   return pa->node < pb->node ? -1 : pa->node > pb->node ? 1 : 0;
+}
+
+/**
+ * Names the nodes ra_get_best_spill_node() would pick in turn, were each
+ * pick made unspillable before the next, without walking the graph per pick.
+ */
+unsigned int
+ra_get_best_spill_nodes(struct ra_graph *g, unsigned int *nodes,
+                        unsigned int count)
+{
+   struct spill_pick *picks = malloc(g->count * sizeof(*picks));
+   unsigned int num_picks = 0;
+
+   for (unsigned int n = 0; n < g->count; n++) {
+      float cost = g->nodes_extra[n].spill_cost;
+
+      if (cost <= 0.0f)
+         continue;
+
+      if (BITSET_TEST(g->tmp.in_stack, n))
+         continue;
+
+      float score = ra_get_spill_benefit(g, n) / cost;
+      if (score > 0.0f)
+         picks[num_picks++] = (struct spill_pick){ score, n };
+   }
+
+   qsort(picks, num_picks, sizeof(*picks), cmp_spill_pick);
+
+   count = MIN2(count, num_picks);
+   for (unsigned int i = 0; i < count; i++)
+      nodes[i] = picks[i].node;
+
+   free(picks);
+   return count;
+}
+
 int
 ra_get_best_spill_node(struct ra_graph *g)
 {
