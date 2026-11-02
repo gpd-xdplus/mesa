@@ -577,6 +577,28 @@ struct pvr_cmd_buffer_xfb_state {
    struct pvr_query_pool *pool;
 };
 
+/* The variant key: the valid bindings and attributes, then the colour
+ * formats, packed; at most this long.
+ */
+#define PVR_VI_VARIANT_KEY_MAX                                                  \
+   (2 * sizeof(uint32_t) +                                                      \
+    MESA_VK_MAX_VERTEX_BINDINGS * sizeof(struct vk_vertex_binding_state) +      \
+    MESA_VK_MAX_VERTEX_ATTRIBUTES * sizeof(struct vk_vertex_attribute_state) +  \
+    sizeof(uint32_t) + PVR_MAX_COLOR_ATTACHMENTS * sizeof(VkFormat))
+
+/* The last lookups a command buffer made: a key seen again costs a compare. */
+#define PVR_VI_VARIANT_CACHE_ENTRIES 4
+struct pvr_vi_variant_cache {
+   uint32_t next;
+   struct {
+      const struct pvr_graphics_pipeline *pipeline;
+      uint64_t serial;
+      const struct pvr_graphics_pipeline *variant;
+      uint32_t key_len;
+      uint8_t key[PVR_VI_VARIANT_KEY_MAX];
+   } e[PVR_VI_VARIANT_CACHE_ENTRIES];
+};
+
 struct pvr_cmd_buffer_state {
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
@@ -585,6 +607,7 @@ struct pvr_cmd_buffer_state {
     * then the variant for the current vertex input.
     */
    const struct pvr_graphics_pipeline *gfx_vi_pipeline;
+   struct pvr_vi_variant_cache vi_cache;
 
    /* Bound graphics shader objects, by stage; active until a pipeline is
     * bound. The pipeline for them is looked up at each draw.
