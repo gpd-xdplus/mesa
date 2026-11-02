@@ -42,6 +42,18 @@ nir_lower_softfloat_func(nir_builder *b,
    nir_deref_instr *ret_deref = nir_build_deref_var(b, ret_tmp);
    params[0] = &ret_deref->def;
 
+   /* Every return path stores the result, but SSA construction cannot see
+    * that: inside a loop the temporary would become a loop-carried value
+    * (phi of its last iteration), live across the whole body. A definite
+    * write here keeps it local to the call.
+    */
+   nir_store_deref(b,
+                   ret_deref,
+                   nir_undef(b,
+                             glsl_get_vector_elements(return_type),
+                             glsl_get_bit_size(return_type)),
+                   ~0);
+
    assert(nir_op_infos[instr->op].num_inputs + 1 == softfloat_func->num_params);
    for (unsigned i = 0; i < nir_op_infos[instr->op].num_inputs; i++) {
       nir_alu_type n_type =
