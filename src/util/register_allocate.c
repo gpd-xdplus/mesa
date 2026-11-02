@@ -1000,6 +1000,9 @@ ra_select(struct ra_graph *g)
    if (g->select_reg_callback)
       select_regs = malloc(BITSET_BYTES(g->regs->count));
 
+   BITSET_WORD *blocked_regs = calloc(BITSET_WORDS(g->regs->count),
+                                      sizeof(BITSET_WORD));
+
    while (g->tmp.stack_count != 0) {
       unsigned int ri;
       unsigned int r = -1;
@@ -1013,6 +1016,7 @@ ra_select(struct ra_graph *g)
 
       if (g->select_reg_callback) {
          if (!ra_compute_available_regs(g, n, select_regs)) {
+            free(blocked_regs);
             free(select_regs);
             return false;
          }
@@ -1020,6 +1024,38 @@ ra_select(struct ra_graph *g)
          r = g->select_reg_callback(n, select_regs, g->select_reg_callback_data,
                                     g->tmp.stack_count - 1 >= g->tmp.stack_optimistic_start);
          assert(r < g->regs->count);
+      } else if (c->contig_len) {
+         /* Contiguous classes: mark every base register whose allocation
+          * would overlap an allocated neighbour, once, then take the first
+          * free one in search order (what the neighbour scan below finds).
+          */
+         struct ra_list *adj = &g->nodes[n].adjacency;
+         for (unsigned i = 0; i < adj->size; i++) {
+            unsigned int n2 = adj->elems[i];
+            if (BITSET_TEST(g->tmp.in_stack, n2))
+               continue;
+
+            struct ra_class *c2 = g->regs->classes[g->nodes[n2].class];
+            unsigned lo = g->nodes[n2].reg + 1 > c->contig_len ?
+                             g->nodes[n2].reg + 1 - c->contig_len : 0;
+            unsigned hi = MIN2(g->nodes[n2].reg + c2->contig_len,
+                               g->regs->count);
+            for (unsigned b = lo; b < hi; b++)
+               BITSET_SET(blocked_regs, b);
+         }
+
+         for (ri = 0; ri < g->regs->count; ri++) {
+            r = (start_search_reg + ri) % g->regs->count;
+            if (reg_belongs_to_class(r, c) && !BITSET_TEST(blocked_regs, r))
+               break;
+         }
+
+         if (ri >= g->regs->count) {
+            free(blocked_regs);
+            return false;
+         }
+
+         memset(blocked_regs, 0, BITSET_BYTES(g->regs->count));
       } else {
          /* Find the lowest-numbered reg which is not used by a member
           * of the graph adjacent to us.
@@ -1046,8 +1082,10 @@ ra_select(struct ra_graph *g)
             }
          }
 
-         if (ri >= g->regs->count)
+         if (ri >= g->regs->count) {
+            free(blocked_regs);
             return false;
+         }
       }
 
       g->nodes[n].reg = r;
@@ -1067,6 +1105,7 @@ ra_select(struct ra_graph *g)
          start_search_reg = r + 1;
    }
 
+   free(blocked_regs);
    free(select_regs);
 
    return true;
