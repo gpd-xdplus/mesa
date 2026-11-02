@@ -2190,6 +2190,42 @@ static pco_instr *lower_load_tex_smp_state_meta(trans_ctx *tctx,
    return pco_mov(&tctx->b, dest, state_words, .rpt = chans);
 }
 
+/* The shared register holding a sample's uniform LOD: the data word after
+ * the range names the value, the intrinsic index says where it lives.
+ */
+static unsigned shared_lod_reg(trans_ctx *tctx,
+                               nir_intrinsic_instr *intr,
+                               unsigned data_comps)
+{
+   const pco_common_data *common = &tctx->shader->data.common;
+   uint32_t ref = nir_intrinsic_smp_shared_lod_pco(intr);
+   uint32_t val = PCO_SHARED_LOD_VAL(ref);
+
+   if (PCO_SHARED_LOD_KIND(ref) == PCO_SHARED_LOD_CONST) {
+      assert(val < common->lod_consts.range.count);
+      return common->lod_consts.range.start + val;
+   }
+
+   nir_scalar s = nir_scalar_resolved(intr->src[0].ssa, data_comps);
+   assert(nir_scalar_is_intrinsic(s));
+   nir_intrinsic_instr *load = nir_instr_as_intrinsic(nir_def_instr(s.def));
+
+   if (PCO_SHARED_LOD_KIND(ref) == PCO_SHARED_LOD_PUSH) {
+      assert(load->intrinsic == nir_intrinsic_load_push_constant);
+      return common->push_consts.range.start + nir_src_as_uint(load->src[0]) +
+             s.comp;
+   }
+
+   assert(load->intrinsic == nir_intrinsic_load_ubo);
+   const pco_promoted_ubo *ubo =
+      find_promoted_ubo(common,
+                        nir_src_comp_as_uint(load->src[0], 0),
+                        nir_src_comp_as_uint(load->src[0], 1));
+   unsigned offset = nir_src_as_uint(load->src[1]) / 4 + s.comp;
+   assert(ubo && offset >= ubo->offset && offset < ubo->offset + ubo->count);
+   return ubo->start + offset - ubo->offset;
+}
+
 static pco_instr *lower_smp(trans_ctx *tctx,
                             nir_intrinsic_instr *intr,
                             pco_ref *dest,
@@ -2291,12 +2327,11 @@ static pco_instr *lower_smp(trans_ctx *tctx,
                                             &smp_state_stride);
    }
 
+   /* The TPU reads this source from the shared bank only. */
    pco_ref shared_lod = smp_flags.lod_zero ? pco_zero : pco_ref_null();
    if (smp_flags.shared_lod) {
-      shared_lod = pco_ref_new_ssa32(tctx->func);
-      pco_movi32(&tctx->b,
-                 shared_lod,
-                 pco_ref_imm32(nir_intrinsic_smp_shared_lod_pco(intr)));
+      unsigned sh = shared_lod_reg(tctx, intr, data_comps);
+      shared_lod = pco_ref_hwreg(sh, PCO_REG_CLASS_SHARED);
    }
 
    bool is_dyn = is_dynidx_tex_state || is_dynidx_smp_state;

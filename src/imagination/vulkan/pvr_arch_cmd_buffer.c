@@ -7630,6 +7630,24 @@ static VkResult pvr_setup_descriptor_mappings_for(
       buffer++;
    }
 
+   if (data->common.lod_consts.range.count) {
+      const pco_lod_const_data *consts = &data->common.lod_consts;
+      struct pvr_suballoc_bo *lod_consts_bo;
+
+      result = pvr_arch_cmd_buffer_upload_general(
+         cmd_buffer,
+         consts->vals,
+         consts->range.count * sizeof(*consts->vals),
+         &lod_consts_bo);
+      if (result != VK_SUCCESS)
+         return result;
+
+      args.buffer[buffer].addr = lod_consts_bo->dev_addr.addr;
+      args.buffer[buffer].start = consts->range.start;
+      args.buffer[buffer].count = consts->range.count;
+      buffer++;
+   }
+
    const unsigned max_buffers = PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS;
    const bool merge_dynamic =
       util_bitcount(dynamic_mask) > 1 &&

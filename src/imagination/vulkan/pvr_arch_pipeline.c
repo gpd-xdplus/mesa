@@ -2256,6 +2256,11 @@ static void pvr_setup_descriptors(pco_data *data,
    }
    assert(promoted_dwords <= PCO_MAX_PROMOTED_UBO_DWORDS);
 
+   if (data->common.lod_consts.range.count > 0) {
+      data->common.lod_consts.range.start = data->common.shareds;
+      data->common.shareds += data->common.lod_consts.range.count;
+   }
+
    if (data->common.uses.point_sampler) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
       /* Two states: the plain one, then one with the LOD pinned at zero. */
