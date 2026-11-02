@@ -227,6 +227,14 @@ typedef struct _pco_push_const_data {
    unsigned const_used; /** End of the constant-offset loads. */
 } pco_push_const_data;
 
+#define PCO_MAX_LOD_CONSTS 16U
+
+/** PCO constant sample LOD data. */
+typedef struct _pco_lod_const_data {
+   pco_range range;
+   uint32_t vals[PCO_MAX_LOD_CONSTS];
+} pco_lod_const_data;
+
 #define PCO_MAX_PROMOTED_UBOS 8U
 #define PCO_MAX_PROMOTED_UBO_DWORDS 512U
 
@@ -263,6 +271,9 @@ typedef struct _pco_common_data {
 
    pco_range point_sampler;
    pco_range ia_sampler;
+
+   /* Constant sample LODs and biases, loaded into shared registers. */
+   pco_lod_const_data lod_consts;
 
    unsigned temps; /** Number of allocated temp registers. */
    unsigned vtxins; /** Number of allocated vertex input registers. */

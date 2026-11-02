@@ -292,15 +292,18 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
    assert(!!params->lod_ddx == !!params->lod_ddy);
    assert((!!params->lod_bias + !!params->lod_replace + !!params->lod_ddx) < 2);
    uint32_t shared_lod_bits = 0;
-   if (params->lod_bias && !PCO_DEBUG(PPLOD) &&
-       nir_src_is_const(nir_src_for_ssa(params->lod_bias))) {
-      /* A constant bias goes through the shared LOD source; the per-pixel
+   nir_def *shared_lod = NULL;
+   if (params->lod_shared) {
+      /* A uniform LOD or bias is read from a shared register; the per-pixel
        * LOD path is several times slower.
        */
+      assert(params->lod_bias || params->lod_replace);
       lod_present = true;
-      shared_lod_bits = nir_src_as_uint(nir_src_for_ssa(params->lod_bias));
+      shared_lod = params->lod_bias ? params->lod_bias : params->lod_replace;
+      shared_lod_bits = params->lod_shared_ref;
       smp_flags.shared_lod = true;
-      smp_flags.lod_mode = PCO_LOD_MODE_BIAS;
+      smp_flags.lod_mode = params->lod_bias ? PCO_LOD_MODE_BIAS
+                                            : PCO_LOD_MODE_REPLACE;
    } else if (params->lod_bias) {
       lod_present = true;
       comps[count++] = params->lod_bias;
@@ -400,6 +403,12 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
    nir_def *undef = nir_undef(b, 1, 32);
    for (unsigned c = count; c < ARRAY_SIZE(comps); ++c)
       comps[c] = undef;
+
+   /* The shared LOD rides the data word after the range. */
+   if (shared_lod) {
+      assert(count < ARRAY_SIZE(comps));
+      comps[count] = shared_lod;
+   }
 
    nir_def *smp_data = nir_vec(b, comps, ARRAY_SIZE(comps));
 
@@ -842,6 +851,87 @@ bool pco_nir_lower_tex_border(nir_shader *shader, pco_data *data)
  * \param[in] cb_data User callback data.
  * \return True if progress was made.
  */
+/* The shared register a sample LOD value can be read from, if any: a
+ * compile-time constant gets a slot of its own, a push constant or promoted
+ * uniform buffer dword is already there. Anything else is per pixel.
+ */
+static bool shared_lod_ref(nir_def *v, pco_common_data *common, uint32_t *ref)
+{
+   nir_scalar s = nir_scalar_resolved(v, 0);
+
+   if (nir_scalar_is_const(s)) {
+      uint32_t bits = nir_scalar_as_uint(s);
+      pco_lod_const_data *consts = &common->lod_consts;
+      unsigned slot;
+      for (slot = 0; slot < consts->range.count; ++slot)
+         if (consts->vals[slot] == bits)
+            break;
+
+      if (slot == consts->range.count) {
+         if (slot == PCO_MAX_LOD_CONSTS)
+            return false;
+         consts->vals[consts->range.count++] = bits;
+      }
+
+      *ref = PCO_SHARED_LOD_REF(PCO_SHARED_LOD_CONST, slot);
+      return true;
+   }
+
+   if (!nir_scalar_is_intrinsic(s))
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(s.def));
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_push_constant:
+      if (!nir_src_is_const(intr->src[0]))
+         return false;
+      *ref = PCO_SHARED_LOD_REF(PCO_SHARED_LOD_PUSH, 0);
+      return true;
+
+   case nir_intrinsic_load_ubo:
+      if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) % 4 ||
+          !pco_nir_ubo_load_is_promoted(common, intr)) {
+         return false;
+      }
+      *ref = PCO_SHARED_LOD_REF(PCO_SHARED_LOD_UBO, 0);
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+/* A uniform LOD or bias is read from a shared register instead of the
+ * per-pixel LOD word; an address override without an LOD takes a bias of
+ * zero the same way.
+ */
+static void choose_shared_lod(nir_builder *b,
+                              pco_smp_params *params,
+                              pco_common_data *common)
+{
+   if (PCO_DEBUG(PPLOD) || PCO_DEBUG(NO_SHARED_LOD) || params->lod_zero ||
+       params->lod_ddx) {
+      return;
+   }
+
+   nir_def *v = params->lod_bias ? params->lod_bias : params->lod_replace;
+   if (!v) {
+      if (!params->addr_lo)
+         return;
+      v = nir_imm_int(b, 0);
+   }
+
+   uint32_t ref;
+   if (!shared_lod_ref(v, common, &ref))
+      return;
+
+   if (!params->lod_bias && !params->lod_replace)
+      params->lod_bias = v;
+
+   params->lod_shared = true;
+   params->lod_shared_ref = ref;
+}
+
 static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 {
    struct state *state = cb_data;
@@ -1249,6 +1339,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    case nir_texop_txd:
    case nir_texop_txl:
       params.sample_components = tex->def.num_components;
+      /* Internal shaders lay out their own shared registers. */
+      if (!b->shader->info.internal)
+         choose_shared_lod(b, &params, &data->common);
       smp = pco_emit_nir_smp(b, &params);
       result = &smp->def;
       break;
