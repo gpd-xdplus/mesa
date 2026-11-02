@@ -1814,7 +1814,7 @@ typedef union PACKED _pco_smp_flags {
       bool integer : 1;
       bool wrt : 1;
       bool lod_zero : 1;
-      unsigned pad : 1;
+      bool shared_lod : 1;
    };
 
    uint16_t _;
