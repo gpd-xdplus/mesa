@@ -1150,6 +1150,23 @@ static void pvr_pds_bgnd_pack_state(
    }
 }
 
+/* A pass object's load op reads the rendered layer; a single-layer render
+ * takes its plain twin.
+ */
+static const struct pvr_load_op *
+pvr_load_op_for_render(struct pvr_cmd_buffer *cmd_buffer,
+                       const struct pvr_load_op *load_op)
+{
+   const struct pvr_render_state *rstate =
+      cmd_buffer->state.render_pass_info.rstate;
+
+   if (load_op->clears_loads_state.rt_layered_mask && rstate &&
+       rstate->layers <= 1)
+      return pvr_arch_load_op_flat_get(cmd_buffer->device, load_op);
+
+   return load_op;
+}
+
 static inline VkResult pvr_load_op_state_data_create_and_upload_for_view(
    struct pvr_cmd_buffer *cmd_buffer,
    const struct pvr_load_op *load_op,
@@ -1158,6 +1175,8 @@ static inline VkResult pvr_load_op_state_data_create_and_upload_for_view(
 {
    struct pvr_pds_upload load_op_program;
    VkResult result;
+
+   load_op = pvr_load_op_for_render(cmd_buffer, load_op);
 
    /* FIXME: Should we free the PDS pixel event data or let it be freed
     * when the pool gets emptied?
@@ -4791,7 +4810,7 @@ pvr_emit_fullscreen_obj(struct pvr_cmd_buffer *const cmd_buffer,
 
 static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
                                               struct pvr_sub_cmd_gfx *sub_cmd,
-                                              struct pvr_load_op *load_op,
+                                              const struct pvr_load_op *load_op,
                                               uint32_t view_index,
                                               uint32_t isp_userpass)
 {
@@ -4801,6 +4820,8 @@ static VkResult pvr_cs_write_load_op_for_view(struct pvr_cmd_buffer *cmd_buffer,
    uint32_t pds_state[PVR_PDS_STATE_LENGTH];
    struct pvr_pds_upload shareds_update_program;
    VkResult result;
+
+   load_op = pvr_load_op_for_render(cmd_buffer, load_op);
 
    result = pvr_load_op_data_create_and_upload(cmd_buffer,
                                                load_op,
