@@ -902,31 +902,25 @@ static bool shared_lod_ref(nir_def *v, pco_common_data *common, uint32_t *ref)
 }
 
 /* A uniform LOD or bias is read from a shared register instead of the
- * per-pixel LOD word; an address override without an LOD takes a bias of
- * zero the same way.
+ * per-pixel LOD word. Address-override samples keep the per-pixel word: the
+ * TPU samples the wrong texels with a shared LOD there.
  */
 static void choose_shared_lod(nir_builder *b,
                               pco_smp_params *params,
                               pco_common_data *common)
 {
    if (PCO_DEBUG(PPLOD) || PCO_DEBUG(NO_SHARED_LOD) || params->lod_zero ||
-       params->lod_ddx) {
+       params->lod_ddx || params->addr_lo) {
       return;
    }
 
    nir_def *v = params->lod_bias ? params->lod_bias : params->lod_replace;
-   if (!v) {
-      if (!params->addr_lo)
-         return;
-      v = nir_imm_int(b, 0);
-   }
+   if (!v)
+      return;
 
    uint32_t ref;
    if (!shared_lod_ref(v, common, &ref))
       return;
-
-   if (!params->lod_bias && !params->lod_replace)
-      params->lod_bias = v;
 
    params->lod_shared = true;
    params->lod_shared_ref = ref;
