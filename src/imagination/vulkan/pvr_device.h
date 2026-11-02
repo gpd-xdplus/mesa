@@ -126,11 +126,14 @@ struct pvr_device {
 
    struct pvr_device_static_clear_state *static_clear_state;
 
+   /* SPM load programs, compiled and uploaded at first use. */
    struct {
-      struct pvr_suballoc_bo *usc_programs;
-      struct pvr_suballoc_bo *pds_programs;
+      simple_mtx_t mtx;
 
       struct pvr_spm_per_load_program_state {
+         struct pvr_suballoc_bo *usc_program;
+         struct pvr_suballoc_bo *pds_programs;
+
          pvr_dev_addr_t pds_pixel_program_offset;
       } load_program[PVR_NUM_SPM_LOAD_SHADERS];
    } spm_load_state;

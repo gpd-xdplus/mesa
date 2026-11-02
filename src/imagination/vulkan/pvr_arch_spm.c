@@ -85,149 +85,112 @@ uint64_t pvr_arch_spm_scratch_buffer_calc_required_size(
 
 VkResult pvr_arch_device_init_spm_load_state(struct pvr_device *device)
 {
+   simple_mtx_init(&device->spm_load_state.mtx, mtx_plain);
+   return VK_SUCCESS;
+}
+
+/* Compiles and uploads one load program; the device keeps it. */
+static VkResult pvr_spm_load_program_build(
+   struct pvr_device *device,
+   const struct pvr_spm_load_props *props,
+   struct pvr_spm_per_load_program_state *state)
+{
    pdsc_program *kick_usc = device->pdsc_precomp_programs.kick_usc;
-   uint32_t pds_kick_aligned_offsets[PVR_NUM_SPM_LOAD_SHADERS];
-   uint32_t usc_aligned_offsets[PVR_NUM_SPM_LOAD_SHADERS];
-   pco_shader *shaders[PVR_NUM_SPM_LOAD_SHADERS];
-   uint32_t pds_allocation_size = 0;
-   uint32_t usc_allocation_size = 0;
    struct pvr_suballoc_bo *pds_bo;
    struct pvr_suballoc_bo *usc_bo;
-   uint8_t *mem_ptr;
    VkResult result;
 
-   /* TODO: We don't need to upload all the programs since the set contains
-    * programs for devices with 8 output regs as well. We can save some memory
-    * by not uploading them on devices without the feature.
-    * It's likely that once the compiler is hooked up we'll be using the shader
-    * cache and generate the shaders as needed so this todo will be unnecessary.
-    */
-
-   /* Build and upload USC shaders. */
-
-   struct pvr_spm_load_props props;
-
-   /* Layered variants are only used under render target arrays. */
-   const unsigned layered_max =
-      PVR_HAS_FEATURE(dev_info, gs_rta_support) ? 1 : 0;
-   const unsigned shader_count =
-      PVR_NUM_SPM_LOAD_SHADERS / 2 * (layered_max + 1);
-
-   for (unsigned v = 0; v < 2 * (layered_max + 1); ++v) {
-      const bool is_multisampled = v & 1;
-      const bool layered = v >> 1;
-
-      for (unsigned output_reg_count_log2 = 0; output_reg_count_log2 <= 2;
-           ++output_reg_count_log2) {
-         unsigned output_reg_count = 1 << output_reg_count_log2;
-
-         props = (struct pvr_spm_load_props){
-            .output_reg_count = output_reg_count,
-            .tile_buffer_count = 0,
-            .is_multisampled = is_multisampled,
-            .layered = layered,
-         };
-
-         unsigned u = pvr_uscgen_spm_load_index(&props);
-         shaders[u] = pvr_uscgen_spm_load(device->pdevice->pco_ctx, &props);
-         usc_allocation_size += pco_shader_binary_size(shaders[u]);
-
-         if (output_reg_count != 4)
-            continue;
-
-         for (unsigned tile_buffer_count = 1; tile_buffer_count <= 7;
-              ++tile_buffer_count) {
-            props.tile_buffer_count = tile_buffer_count;
-
-            u = pvr_uscgen_spm_load_index(&props);
-            shaders[u] = pvr_uscgen_spm_load(device->pdevice->pco_ctx, &props);
-            usc_allocation_size += pco_shader_binary_size(shaders[u]);
-         }
-      }
-   }
+   struct pvr_spm_load_props load_props = *props;
+   pco_shader *shader =
+      pvr_uscgen_spm_load(device->pdevice->pco_ctx, &load_props);
+   pco_data *shader_data = pco_shader_data(shader);
 
    result = pvr_bo_suballoc(&device->suballoc_usc,
-                            usc_allocation_size,
+                            pco_shader_binary_size(shader),
                             4,
                             false,
                             &usc_bo);
    if (result != VK_SUCCESS)
-      return result;
+      goto err_free_shader;
 
-   mem_ptr = (uint8_t *)pvr_bo_suballoc_get_map_addr(usc_bo);
+   memcpy(pvr_bo_suballoc_get_map_addr(usc_bo),
+          pco_shader_binary_data(shader),
+          pco_shader_binary_size(shader));
 
-   unsigned offset = 0;
-   for (unsigned u = 0; u < shader_count; ++u) {
-      unsigned shader_size = pco_shader_binary_size(shaders[u]);
+   result = pvr_bo_suballoc(
+      &device->suballoc_pds,
+      pdsc_program_linked_size(kick_usc,
+                               ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_CODE_OFFSET),
+      MAX2(16, ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_ALIGNMENT),
+      false,
+      &pds_bo);
+   if (result != VK_SUCCESS)
+      goto err_free_usc;
 
-      usc_aligned_offsets[u] = offset;
-      memcpy(&mem_ptr[offset], pco_shader_binary_data(shaders[u]), shader_size);
+   struct pdsc_doutu_src0 doutu = {
+      .exe_off = usc_bo->dev_addr.addr,
+      .temps = shader_data->common.temps,
+      .sample_rate = shader_data->fs.uses.sample_shading
+                        ? PDSC_DOUTU_SAMPLE_RATE_FULL
+                        : PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
+   };
 
-      offset += shader_size;
-   }
+   void *patch_addr =
+      pdsc_program_write_linked(kick_usc,
+                                pvr_bo_suballoc_get_map_addr(pds_bo),
+                                ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_CODE_OFFSET);
 
-   /* Upload PDS programs. */
+   pdsc_patch_kick_usc(kick_usc, &doutu, patch_addr);
 
-   for (unsigned u = 0; u < shader_count; ++u) {
-      pds_kick_aligned_offsets[u] = pds_allocation_size;
-      pds_allocation_size +=
-         ALIGN_POT(pdsc_program_linked_size(
-                      kick_usc,
-                      ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_CODE_OFFSET),
-                   ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_ALIGNMENT);
-   }
+   state->pds_pixel_program_offset = pds_bo->dev_addr;
+   state->usc_program = usc_bo;
+   state->pds_programs = pds_bo;
 
-   /* FIXME: Figure out the define for alignment of 16. */
-   result = pvr_bo_suballoc(&device->suballoc_pds,
-                            pds_allocation_size,
-                            16,
-                            false,
-                            &pds_bo);
-   if (result != VK_SUCCESS) {
-      pvr_bo_suballoc_free(usc_bo);
-      return result;
-   }
-
-   mem_ptr = (uint8_t *)pvr_bo_suballoc_get_map_addr(pds_bo);
-
-   for (unsigned u = 0; u < shader_count; ++u) {
-      const pvr_dev_addr_t usc_program_dev_addr =
-         PVR_DEV_ADDR_OFFSET(usc_bo->dev_addr, usc_aligned_offsets[u]);
-
-      pco_data *shader_data = pco_shader_data(shaders[u]);
-
-      struct pdsc_doutu_src0 doutu = {
-         .exe_off = usc_program_dev_addr.addr,
-         .temps = shader_data->common.temps,
-         .sample_rate = shader_data->fs.uses.sample_shading
-                           ? PDSC_DOUTU_SAMPLE_RATE_FULL
-                           : PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
-      };
-
-      void *patch_addr = pdsc_program_write_linked(
-         kick_usc,
-         mem_ptr + pds_kick_aligned_offsets[u],
-         ROGUE_TA_STATE_PDS_SHADERBASE_ADDR_CODE_OFFSET);
-
-      pdsc_patch_kick_usc(kick_usc, &doutu, patch_addr);
-
-      device->spm_load_state.load_program[u].pds_pixel_program_offset =
-         PVR_DEV_ADDR_OFFSET(pds_bo->dev_addr, pds_kick_aligned_offsets[u]);
-   }
-
-   device->spm_load_state.usc_programs = usc_bo;
-   device->spm_load_state.pds_programs = pds_bo;
-
-   for (unsigned u = 0; u < shader_count; ++u)
-      ralloc_free(shaders[u]);
-
+   ralloc_free(shader);
    return VK_SUCCESS;
+
+err_free_usc:
+   pvr_bo_suballoc_free(usc_bo);
+
+err_free_shader:
+   ralloc_free(shader);
+   return result;
+}
+
+/* The load program for props, built on first use. */
+static VkResult pvr_spm_load_program_get(
+   struct pvr_device *device,
+   const struct pvr_spm_load_props *props,
+   struct pvr_spm_per_load_program_state **state_out)
+{
+   struct pvr_spm_load_props index_props = *props;
+   struct pvr_spm_per_load_program_state *state =
+      &device->spm_load_state
+          .load_program[pvr_uscgen_spm_load_index(&index_props)];
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&device->spm_load_state.mtx);
+   if (!state->usc_program)
+      result = pvr_spm_load_program_build(device, props, state);
+   simple_mtx_unlock(&device->spm_load_state.mtx);
+
+   *state_out = state;
+   return result;
 }
 
 void pvr_arch_device_finish_spm_load_state(struct pvr_device *device)
 {
-   pvr_bo_suballoc_free(device->spm_load_state.pds_programs);
-   pvr_bo_suballoc_free(device->spm_load_state.usc_programs);
+   for (unsigned u = 0; u < PVR_NUM_SPM_LOAD_SHADERS; ++u) {
+      struct pvr_spm_per_load_program_state *state =
+         &device->spm_load_state.load_program[u];
+
+      if (!state->usc_program)
+         continue;
+
+      pvr_bo_suballoc_free(state->pds_programs);
+      pvr_bo_suballoc_free(state->usc_program);
+   }
+   simple_mtx_destroy(&device->spm_load_state.mtx);
 }
 
 static inline enum ROGUE_PBESTATE_PACKMODE
@@ -916,8 +879,6 @@ VkResult pvr_arch_spm_init_bgobj_state(
    if (!props.output_reg_count)
       props.output_reg_count = 1;
 
-   const uint32_t spm_load_program_idx = pvr_uscgen_spm_load_index(&props);
-
    consts_buffer_size = PVR_DW_TO_BYTES(pvr_uscgen_spm_load_data_size(&props));
 
    result = pvr_bo_alloc(device,
@@ -996,8 +957,9 @@ VkResult pvr_arch_spm_init_bgobj_state(
          PVR_DEV_ADDR_OFFSET(next_scratch_buffer_addr, mem_used);
    }
 
-   load_program_state =
-      &device->spm_load_state.load_program[spm_load_program_idx];
+   result = pvr_spm_load_program_get(device, &props, &load_program_state);
+   if (result != VK_SUCCESS)
+      goto err_free_consts_buffer;
 
    result =
       pvr_pds_bgnd_program_create_and_upload(device,
