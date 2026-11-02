@@ -1598,20 +1598,30 @@ void pvr_local_arena_init(struct pvr_local_arena *arena)
    util_dynarray_init(&arena->retired, NULL);
 }
 
+static void pvr_local_arena_cur_free(struct pvr_device *device,
+                                     struct pvr_local_arena_cur *cur)
+{
+   if (!cur)
+      return;
+
+   pvr_bo_free(device, cur->info_bo);
+   pvr_bo_free(device, cur->bo);
+   free(cur);
+}
+
 void pvr_local_arena_finish(struct pvr_device *device,
                             struct pvr_local_arena *arena)
 {
-   util_dynarray_foreach (&arena->retired, struct pvr_bo *, bo)
-      pvr_bo_free(device, *bo);
+   util_dynarray_foreach (&arena->retired, struct pvr_local_arena_cur *, cur)
+      pvr_local_arena_cur_free(device, *cur);
    util_dynarray_fini(&arena->retired);
-   pvr_bo_free(device, arena->info_bo);
-   pvr_bo_free(device, arena->bo);
+   pvr_local_arena_cur_free(device, arena->cur);
    simple_mtx_destroy(&arena->mtx);
 }
 
 /* Returns the address of the {base lo, base hi, stride} block the shader
- * reads. Superseded buffers stay alive until the device goes: work already
- * submitted may still use them.
+ * reads. A buffer large enough is read without the lock; growing replaces
+ * the published block, and the old one stays valid for work in flight.
  */
 VkResult pvr_local_arena_get(struct pvr_device *device,
                              struct pvr_local_arena *arena,
@@ -1619,51 +1629,65 @@ VkResult pvr_local_arena_get(struct pvr_device *device,
                              pvr_dev_addr_t *info_addr_out)
 {
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   struct pvr_local_arena_cur *cur = p_atomic_read(&arena->cur);
    VkResult result = VK_SUCCESS;
+
+   if (cur && block_size <= cur->stride) {
+      *info_addr_out = cur->info_addr;
+      return VK_SUCCESS;
+   }
 
    simple_mtx_lock(&arena->mtx);
 
-   if (!arena->bo || block_size > arena->stride) {
+   cur = arena->cur;
+   if (!cur || block_size > cur->stride) {
       const uint32_t stride = util_next_power_of_two(MAX2(block_size, 16));
       const uint64_t size =
          (uint64_t)stride * rogue_get_total_instance_count(dev_info);
-      struct pvr_bo *bo, *info_bo;
+      struct pvr_local_arena_cur *next = calloc(1, sizeof(*next));
+
+      if (!next) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto out;
+      }
 
       result = pvr_bo_alloc(device,
                             device->heaps.general_heap,
                             size,
                             pvr_get_slc_cache_line_size(dev_info),
                             PVR_BO_ALLOC_FLAG_NO_ZERO,
-                            &bo);
-      if (result != VK_SUCCESS)
+                            &next->bo);
+      if (result != VK_SUCCESS) {
+         free(next);
          goto out;
+      }
 
       result = pvr_bo_alloc(device,
                             device->heaps.general_heap,
                             16,
                             pvr_get_slc_cache_line_size(dev_info),
                             PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                            &info_bo);
+                            &next->info_bo);
       if (result != VK_SUCCESS) {
-         pvr_bo_free(device, bo);
+         pvr_bo_free(device, next->bo);
+         free(next);
          goto out;
       }
 
-      uint32_t *info = info_bo->bo->map;
-      info[0] = bo->vma->dev_addr.addr & 0xffffffff;
-      info[1] = bo->vma->dev_addr.addr >> 32;
+      uint32_t *info = next->info_bo->bo->map;
+      info[0] = next->bo->vma->dev_addr.addr & 0xffffffff;
+      info[1] = next->bo->vma->dev_addr.addr >> 32;
       info[2] = stride;
+      next->stride = stride;
+      next->info_addr = next->info_bo->vma->dev_addr;
 
-      if (arena->bo) {
-         util_dynarray_append_typed(&arena->retired, struct pvr_bo *, arena->bo);
-         util_dynarray_append_typed(&arena->retired, struct pvr_bo *, arena->info_bo);
-      }
-      arena->bo = bo;
-      arena->info_bo = info_bo;
-      arena->stride = stride;
+      if (cur)
+         util_dynarray_append_typed(&arena->retired, struct pvr_local_arena_cur *, cur);
+      p_atomic_set(&arena->cur, next);
+      cur = next;
    }
 
-   *info_addr_out = arena->info_bo->vma->dev_addr;
+   *info_addr_out = cur->info_addr;
 
 out:
    simple_mtx_unlock(&arena->mtx);

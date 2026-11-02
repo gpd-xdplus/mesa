@@ -299,12 +299,19 @@ struct pvr_device {
    /* Spill and scratch memory, indexed by hardware instance number, so one
     * buffer per device serves every draw; it grows only with the stride.
     */
+   /* The current buffer is published as one block so a draw can read it
+    * without the lock; superseded blocks and buffers live on until the
+    * device goes.
+    */
    struct pvr_local_arena {
       simple_mtx_t mtx;
-      struct pvr_bo *bo;
-      struct pvr_bo *info_bo;
-      uint32_t stride;
-      struct util_dynarray retired;
+      struct pvr_local_arena_cur {
+         struct pvr_bo *bo;
+         struct pvr_bo *info_bo;
+         uint32_t stride;
+         pvr_dev_addr_t info_addr;
+      } *cur;
+      struct util_dynarray retired; /* struct pvr_local_arena_cur * */
    } spill_arena, scratch_arena;
 
    /* RT datasets by size: dynamic renders share up to rt_pool_ways of a
