@@ -145,6 +145,9 @@ struct pvr_pipeline {
    /* Found in the application's own cache. */
    bool app_cache_hit;
    uint32_t cache_key_prefix;
+
+   /* Unique for the process's life: tells a reused address apart. */
+   uint64_t serial;
 };
 
 struct pvr_graphics_library {
@@ -336,6 +339,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_pipeline,
 struct pvr_device;
 struct pvr_render_pass;
 
+struct pvr_vi_variant_cache;
+
 /* The pipeline compiled for the current vertex input, when dynamic, and
  * for the rendering colour formats, when given.
  */
@@ -346,6 +351,7 @@ VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
    const struct pvr_render_pass *pass,
    uint32_t color_count,
    const VkFormat *color_formats,
+   struct pvr_vi_variant_cache *cache,
    const struct pvr_graphics_pipeline **variant_out);
 #endif
 
