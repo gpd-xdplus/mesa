@@ -347,6 +347,8 @@ static VkResult pvr_render_load_op_init(
 
 static void pvr_load_op_fini(struct pvr_load_op *load_op)
 {
+   /* The twin's programs belong to the device's load-op cache. */
+   free(load_op->flat);
    pvr_bo_suballoc_free(load_op->pds_tex_state_prog.pvr_bo);
    pvr_bo_suballoc_free(load_op->pds_frag_prog.pvr_bo);
    pvr_bo_suballoc_free(load_op->usc_frag_prog_bo);

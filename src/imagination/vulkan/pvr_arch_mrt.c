@@ -12,6 +12,7 @@
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
+#include "util/u_atomic.h"
 #include "pvr_formats.h"
 #include "pvr_image.h"
 #include "pvr_mrt.h"
@@ -779,6 +780,50 @@ static VkResult pvr_pds_fragment_program_create_and_upload(
    pdsc_patch_kick_usc(p, &doutu, patch_addr);
 
    return VK_SUCCESS;
+}
+
+/* A single-layer render reads layer 0 without the address override the
+ * layered variant samples through.
+ */
+const struct pvr_load_op *
+PVR_PER_ARCH(load_op_flat_get)(struct pvr_device *device,
+                               const struct pvr_load_op *load_op)
+{
+   struct pvr_load_op *flat = p_atomic_read(&load_op->flat);
+
+   if (flat)
+      return flat;
+
+   if (!load_op->clears_loads_state.rt_layered_mask ||
+       (device->cache_disable & 2))
+      return load_op;
+
+   flat = vk_zalloc(&device->vk.alloc,
+                    sizeof(*flat),
+                    8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!flat)
+      return load_op;
+
+   *flat = *load_op;
+   flat->flat = NULL;
+   flat->programs_cached = false;
+   flat->clears_loads_state.rt_layered_mask = 0;
+
+   if (pvr_load_op_shader_get(device, NULL, flat) != VK_SUCCESS ||
+       !flat->programs_cached) {
+      vk_free(&device->vk.alloc, flat);
+      return load_op;
+   }
+
+   struct pvr_load_op *prev =
+      p_atomic_cmpxchg(&((struct pvr_load_op *)load_op)->flat, NULL, flat);
+   if (prev) {
+      vk_free(&device->vk.alloc, flat);
+      return prev;
+   }
+
+   return flat;
 }
 
 VkResult

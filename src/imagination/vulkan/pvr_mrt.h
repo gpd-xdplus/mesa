@@ -149,6 +149,12 @@ struct pvr_load_op {
    uint32_t view_indices[PVR_MAX_MULTIVIEW];
 
    uint32_t view_count;
+
+   /* The same load op reading layer 0 plainly, for single-layer renders of
+    * a pass object (whose framebuffer is unknown at creation); built on
+    * first use, programs owned by the device's load-op cache.
+    */
+   struct pvr_load_op *flat;
 };
 
 struct pvr_load_op_state {
@@ -218,6 +224,12 @@ VkResult PVR_PER_ARCH(pds_unitex_state_program_create_and_upload)(
 
 #   define pvr_arch_pds_unitex_state_program_create_and_upload \
       PVR_PER_ARCH(pds_unitex_state_program_create_and_upload)
+
+const struct pvr_load_op *
+PVR_PER_ARCH(load_op_flat_get)(struct pvr_device *device,
+                               const struct pvr_load_op *load_op);
+
+#   define pvr_arch_load_op_flat_get PVR_PER_ARCH(load_op_flat_get)
 
 VkResult
    PVR_PER_ARCH(load_op_shader_generate)(struct pvr_device *device,
