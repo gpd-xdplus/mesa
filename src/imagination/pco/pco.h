@@ -81,6 +81,18 @@ void pco_print_binary(pco_shader *shader, FILE *fp, const char *when);
 
 #include "compiler/nir/nir_builder.h"
 
+/* Shared register a sample's LOD comes from: a compile-time constant slot,
+ * a push constant dword, or a dword of a promoted uniform buffer.
+ */
+#define PCO_SHARED_LOD_KIND_SHIFT 28u
+#define PCO_SHARED_LOD_CONST 0u
+#define PCO_SHARED_LOD_PUSH 1u
+#define PCO_SHARED_LOD_UBO 2u
+#define PCO_SHARED_LOD_REF(kind, val) \
+   (((uint32_t)(kind) << PCO_SHARED_LOD_KIND_SHIFT) | (uint32_t)(val))
+#define PCO_SHARED_LOD_KIND(ref) ((ref) >> PCO_SHARED_LOD_KIND_SHIFT)
+#define PCO_SHARED_LOD_VAL(ref) ((ref) & BITFIELD_MASK(PCO_SHARED_LOD_KIND_SHIFT))
+
 typedef struct _pco_smp_params {
    nir_def *tex_state;
    nir_def *smp_state;
@@ -98,6 +110,11 @@ typedef struct _pco_smp_params {
    nir_def *lod_bias;
    nir_def *lod_replace;
    bool lod_zero;
+   /* lod_bias/lod_replace is read from the shared register lod_shared_ref
+    * names (PCO_SHARED_LOD_*), not through the per-pixel LOD word.
+    */
+   bool lod_shared;
+   uint32_t lod_shared_ref;
    nir_def *lod_ddx;
    nir_def *lod_ddy;
 

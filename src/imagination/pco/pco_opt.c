@@ -275,6 +275,10 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
    if (pco_ref_is_idx_reg(*pdest_from))
       return false;
 
+   /* RA resolves a comp into its vector's registers: no hardware dest. */
+   if (instr->op == PCO_OP_COMP && pco_ref_is_reg(*pdest_from))
+      return false;
+
    if (pco_ref_is_reg(*pdest_from) &&
        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT) {
       /* Only F16SOP writes the pixel output directly. */

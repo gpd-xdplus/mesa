@@ -3326,7 +3326,7 @@ intrinsic("load_tex_meta_pco", src_comp=[1], dest_comp=0, indices=[DESC_SET, BIN
 intrinsic("load_smp_meta_pco", src_comp=[1], dest_comp=0, indices=[DESC_SET, BINDING, COMPONENT], flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
 
 index("uint16_t", "smp_flags_pco")
-# Raw float bits of a uniform LOD or bias the sample takes through the shared LOD source.
+# Shared register slot of a uniform LOD or bias the sample takes through the shared LOD source.
 index("uint32_t", "smp_shared_lod_pco")
 
 # smp_pco(data, tex_state, smp_state)
