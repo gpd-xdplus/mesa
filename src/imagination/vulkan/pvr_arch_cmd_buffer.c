@@ -3452,6 +3452,7 @@ static bool pvr_cmd_flush_vi_variant(struct pvr_cmd_buffer *cmd_buffer)
       pass,
       state->so_rp.color_count,
       match ? NULL : state->so_rp.color_formats,
+      &state->vi_cache,
       &variant);
    if (result != VK_SUCCESS) {
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);

@@ -25,6 +25,8 @@
  */
 
 #include "pvr_iface.h"
+#include "pvr_cmd_buffer.h"
+#include "util/u_atomic.h"
 #include "pvr_pipeline.h"
 
 #include <assert.h>
@@ -532,6 +534,8 @@ void PVR_PER_ARCH(precomp_finish)(struct pvr_device *device)
    Generic pipeline functions
  ******************************************************************************/
 
+static uint64_t pvr_pipeline_serial;
+
 static void pvr_pipeline_init(struct pvr_device *device,
                               enum pvr_pipeline_type type,
                               const VkPipelineLayout layout,
@@ -542,6 +546,7 @@ static void pvr_pipeline_init(struct pvr_device *device,
 
    pipeline->type = type;
    pipeline->pipeline_flags = flags;
+   pipeline->serial = p_atomic_inc_return(&pvr_pipeline_serial);
 
    assert(!pipeline->layout);
    pipeline->layout = vk_pipeline_layout_from_handle(layout);
@@ -6928,18 +6933,17 @@ VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
    const struct pvr_render_pass *pass,
    uint32_t color_count,
    const VkFormat *color_formats,
+   struct pvr_vi_variant_cache *cache,
    const struct pvr_graphics_pipeline **variant_out)
 {
    struct pvr_vi_deferred *def = pipeline->vi_deferred;
-   struct {
-      struct vk_vertex_input_state vi;
-      uint32_t color_count;
-      VkFormat color_formats[PVR_MAX_COLOR_ATTACHMENTS];
-   } k;
-   struct vk_vertex_input_state *const vi = &k.vi;
+   struct vk_vertex_input_state vi_state;
+   struct vk_vertex_input_state *const vi = &vi_state;
+   uint8_t kbuf[PVR_VI_VARIANT_KEY_MAX];
+   uint8_t *k = kbuf;
    blake3_hash key;
 
-   memset(&k, 0, sizeof(k));
+   memset(vi, 0, sizeof(*vi));
    if (pipeline->vi_dynamic) {
       vi->bindings_valid = dyn_vi->bindings_valid;
       vi->attributes_valid = dyn_vi->attributes_valid;
@@ -6953,15 +6957,46 @@ VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
       *vi = *def->state.vi;
    }
 
+   /* Only the valid entries are hashed. */
+   memcpy(k, &vi->bindings_valid, sizeof(uint32_t));
+   k += sizeof(uint32_t);
+   memcpy(k, &vi->attributes_valid, sizeof(uint32_t));
+   k += sizeof(uint32_t);
+   u_foreach_bit (b, vi->bindings_valid) {
+      const struct vk_vertex_binding_state binding = {
+         .input_rate = vi->bindings[b].input_rate,
+         .divisor = vi->bindings[b].divisor,
+      };
+      memcpy(k, &binding, sizeof(binding));
+      k += sizeof(binding);
+   }
+   u_foreach_bit (a, vi->attributes_valid) {
+      memcpy(k, &vi->attributes[a], sizeof(vi->attributes[a]));
+      k += sizeof(vi->attributes[a]);
+   }
+   const uint32_t kcount = color_formats ? color_count : UINT32_MAX;
+   memcpy(k, &kcount, sizeof(kcount));
+   k += sizeof(kcount);
    if (color_formats) {
       assert(color_count <= PVR_MAX_COLOR_ATTACHMENTS);
-      k.color_count = color_count;
-      memcpy(k.color_formats, color_formats, color_count * sizeof(VkFormat));
-   } else {
-      k.color_count = UINT32_MAX;
+      memcpy(k, color_formats, color_count * sizeof(VkFormat));
+      k += color_count * sizeof(VkFormat);
+   }
+   const uint32_t klen = k - kbuf;
+
+   if (cache) {
+      for (unsigned i = 0; i < PVR_VI_VARIANT_CACHE_ENTRIES; i++) {
+         if (cache->e[i].pipeline == pipeline &&
+             cache->e[i].serial == pipeline->base.serial &&
+             cache->e[i].key_len == klen &&
+             !memcmp(cache->e[i].key, kbuf, klen)) {
+            *variant_out = cache->e[i].variant;
+            return VK_SUCCESS;
+         }
+      }
    }
 
-   _mesa_blake3_compute(&k, sizeof(k), key);
+   _mesa_blake3_compute(kbuf, klen, key);
 
    simple_mtx_lock(&def->mtx);
    struct hash_entry *entry = _mesa_hash_table_search(def->variants, key);
@@ -6969,7 +7004,7 @@ VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
 
    if (entry) {
       *variant_out = ((struct pvr_vi_variant *)entry->data)->pipeline;
-      return VK_SUCCESS;
+      goto out_cache;
    }
 
    struct pvr_vi_variant *v = malloc(sizeof(*v));
@@ -6982,8 +7017,7 @@ VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
                                             vi,
                                             pass,
                                             color_count,
-                                            color_formats ? k.color_formats
-                                                          : NULL,
+                                            color_formats,
                                             &v->pipeline);
    if (result != VK_SUCCESS) {
       free(v);
@@ -7003,6 +7037,16 @@ VkResult PVR_PER_ARCH(graphics_pipeline_vi_variant)(
    simple_mtx_unlock(&def->mtx);
 
    *variant_out = v->pipeline;
+
+out_cache:
+   if (cache) {
+      const unsigned i = cache->next++ % PVR_VI_VARIANT_CACHE_ENTRIES;
+      cache->e[i].pipeline = pipeline;
+      cache->e[i].serial = pipeline->base.serial;
+      cache->e[i].variant = *variant_out;
+      cache->e[i].key_len = klen;
+      memcpy(cache->e[i].key, kbuf, klen);
+   }
    return VK_SUCCESS;
 }
 
