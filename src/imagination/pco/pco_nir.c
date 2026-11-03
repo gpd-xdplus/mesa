@@ -2856,7 +2856,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                .lower_txd_clamp = true,
                .lower_tg4_offsets = true,
             });
-   NIR_PASS(_, nir, pco_nir_lower_nonseamless_cube);
+   NIR_PASS(_, nir, pco_nir_lower_nonseamless_cube, data);
    NIR_PASS(_, nir, pco_nir_lower_tex_border, data);
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);
    NIR_PASS(_, nir, nir_opt_licm, licm_tex_state_filter);

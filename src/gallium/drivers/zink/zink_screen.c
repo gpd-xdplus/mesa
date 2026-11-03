@@ -3568,6 +3568,13 @@ init_driver_workarounds(struct zink_screen *screen)
    case VK_DRIVER_ID_MESA_PANVK:
       screen->info.have_EXT_multisampled_render_to_single_sampled = false;
       break;
+   case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
+      /* pvr emulates non-seamless cubes with a branch in every cube sample;
+       * zink's own emulation compiles a variant only where one is bound.
+       */
+      screen->info.have_EXT_non_seamless_cube_map = false;
+      screen->info.nonseamless_feats.nonSeamlessCubeMap = false;
+      break;
    default:
       break;
    }

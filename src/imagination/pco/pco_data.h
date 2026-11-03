@@ -336,6 +336,7 @@ typedef struct _pco_common_data {
    bool multiview;
    /* No sampler needs the custom border colour blend. */
    bool no_border_blend;
+   bool nonseamless_cube; /** Non-seamless cube samplers may be bound. */
 } pco_common_data;
 
 /** PCO shader data. */
