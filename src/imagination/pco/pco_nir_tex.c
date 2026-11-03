@@ -856,6 +856,36 @@ bool pco_nir_lower_tex_border(nir_shader *shader, pco_data *data)
  * compile-time constant gets a slot of its own, a push constant or promoted
  * uniform buffer dword is already there. Anything else is per pixel.
  */
+/* After I/O lowering a UBO load names its descriptor as a packed constant,
+ * as translation reads it: look the promoted range up the same way.
+ */
+static bool ubo_load_promoted_packed(const pco_common_data *common,
+                                     const nir_intrinsic_instr *intr)
+{
+   if (!nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]) ||
+       intr->def.bit_size != 32)
+      return false;
+
+   unsigned desc_set, binding;
+   pco_unpack_desc(nir_src_comp_as_uint(intr->src[0], 0), &desc_set, &binding);
+   unsigned elem = nir_src_comp_as_uint(intr->src[0], 1);
+   unsigned byte_offset = nir_src_as_uint(intr->src[1]);
+   if (byte_offset % 4)
+      return false;
+   unsigned offset = byte_offset / 4;
+
+   const pco_promoted_ubo_data *promoted = &common->promoted_ubos;
+   for (unsigned u = 0; u < promoted->count; ++u) {
+      const pco_promoted_ubo *ubo = &promoted->ubos[u];
+      if (ubo->count && ubo->desc_set == desc_set && ubo->binding == binding &&
+          ubo->elem == elem) {
+         return offset >= ubo->offset &&
+                offset + intr->def.num_components <= ubo->offset + ubo->count;
+      }
+   }
+   return false;
+}
+
 static bool shared_lod_ref(nir_def *v, pco_common_data *common, uint32_t *ref)
 {
    nir_scalar s = nir_scalar_resolved(v, 0);
@@ -890,8 +920,8 @@ static bool shared_lod_ref(nir_def *v, pco_common_data *common, uint32_t *ref)
       return true;
 
    case nir_intrinsic_load_ubo:
-      if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) % 4 ||
-          !pco_nir_ubo_load_is_promoted(common, intr)) {
+      if (!pco_nir_ubo_load_is_promoted(common, intr) &&
+          !ubo_load_promoted_packed(common, intr)) {
          return false;
       }
       *ref = PCO_SHARED_LOD_REF(PCO_SHARED_LOD_UBO, 0);
