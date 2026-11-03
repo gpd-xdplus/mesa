@@ -33,6 +33,8 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 #include "util/macros.h"
 #include "util/os_misc.h"
 #include "util/libdrm.h"
@@ -301,6 +303,27 @@ droid_set_shared_buffer_mode(struct _egl_display *disp, struct _egl_surface *sur
 #endif
 }
 
+/* Two extra buffers for an app with persist.sys.frame_queue.<package>=1: a game
+ * that presents in bursts keeps 60 fps at the cost of latency.
+ */
+static int
+droid_frame_queue_app_extra(void)
+{
+   char name[128] = "", key[160], val[PROP_VALUE_MAX];
+   int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return 0;
+   ssize_t n = read(fd, name, sizeof(name) - 1);
+   close(fd);
+   if (n <= 0)
+      return 0;
+   name[n] = '\0';
+   name[strcspn(name, ":")] = '\0';
+
+   snprintf(key, sizeof(key), "persist.sys.frame_queue.%s", name);
+   return __system_property_get(key, val) > 0 && val[0] == '1' ? 2 : 0;
+}
+
 static struct _egl_surface *
 droid_create_surface(struct _egl_display *disp, EGLint type, struct _egl_config *conf,
                      void *native_window, const EGLint *attrib_list)
@@ -353,6 +376,8 @@ droid_create_surface(struct _egl_display *disp, EGLint type, struct _egl_config 
        */
       const char *extra_opt = os_get_option("MESA_EGL_EXTRA_BUFFERS");
       int extra = extra_opt ? CLAMP(atoi(extra_opt), 0, 4) : 0;
+      if (!extra)
+         extra = droid_frame_queue_app_extra();
       /* The stub libnativewindow does not export this LLNDK function. */
       int (*set_buffer_count)(struct ANativeWindow *, size_t) =
          extra ? dlsym(RTLD_DEFAULT, "ANativeWindow_setBufferCount") : NULL;
