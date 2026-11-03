@@ -639,20 +639,42 @@ static nir_intrinsic_instr *find_src1_store(nir_block *block, int rt)
    return NULL;
 }
 
-/* A 10:10:10:2 target is F16 on chip: read it back at the stored steps,
- * 10 bits of colour and 2 of alpha (alpha is the high half of dword 1).
+/* A 10:10:10:2 target is F16 on chip, so a blend can read a destination
+ * alpha the 2-bit store would not keep: round it to the stored steps.
  */
-static nir_def *round_rgb10a2_dw(nir_builder *b, nir_def *dw, unsigned idx)
+static nir_def *round_rgb10a2_alpha(nir_builder *b, nir_def *dw)
 {
-   nir_def *v = nir_fsat(b, nir_unpack_half_2x16(b, dw));
-   nir_def *comps[2];
-   for (unsigned h = 0; h < 2; ++h) {
-      const float steps = idx == 1 && h == 1 ? 3.0f : 1023.0f;
-      nir_def *x = nir_fadd_imm(b, nir_fmul_imm(b, nir_channel(b, v, h), steps),
-                                0.5f);
-      comps[h] = nir_fmul_imm(b, nir_ffloor(b, x), 1.0f / steps);
+   nir_def *v = nir_unpack_half_2x16(b, dw);
+   nir_def *a3 = nir_fmul_imm(b, nir_fsat(b, nir_channel(b, v, 1)), 3.0f);
+   nir_def *x = nir_fadd_imm(b, a3, 0.5f);
+   nir_def *a = nir_fmul_imm(b, nir_ffloor(b, x), 1.0f / 3.0f);
+   return nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, v, 0), a));
+}
+
+/* Whether a blend reads the destination alpha (colour stored as F16 is
+ * already within half a 10-bit step).
+ */
+static bool rt_reads_dst_alpha(const nir_lower_blend_rt *r)
+{
+   const enum pipe_blendfactor f[] = {
+      r->rgb.src_factor,
+      r->rgb.dst_factor,
+      r->alpha.src_factor,
+      r->alpha.dst_factor,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(f); ++i) {
+      enum pipe_blendfactor g = util_blendfactor_without_invert(f[i]);
+      if (g == PIPE_BLENDFACTOR_DST_ALPHA ||
+          g == PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE ||
+          (i >= 2 && g == PIPE_BLENDFACTOR_DST_COLOR))
+         return true;
    }
-   return nir_pack_half_2x16(b, nir_vec(b, comps, 2));
+
+   if (!(r->colormask & BITFIELD_BIT(3)))
+      return false;
+
+   return r->alpha.func == PIPE_BLEND_MIN || r->alpha.func == PIPE_BLEND_MAX ||
+          r->alpha.dst_factor != PIPE_BLENDFACTOR_ZERO;
 }
 
 struct pass_state {
@@ -727,8 +749,9 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
 
    /* The destination pixel, packed, as the blend reads it. */
    const enum pipe_format fmt = state->opts->rt[rt].format;
-   const bool rgb10a2 = fmt == PIPE_FORMAT_R10G10B10A2_UNORM ||
-                        fmt == PIPE_FORMAT_B10G10R10A2_UNORM;
+   const bool round_alpha = (fmt == PIPE_FORMAT_R10G10B10A2_UNORM ||
+                             fmt == PIPE_FORMAT_B10G10R10A2_UNORM) &&
+                            rt_reads_dst_alpha(ctx.rt);
    nir_def *dst = nir_imm_int(b, 0);
    if (ctx.reads_dst) {
       sem.fb_fetch_output = true;
@@ -741,8 +764,8 @@ static bool lower_store(nir_builder *b, nir_intrinsic_instr *store, void *data)
                                .component = dw,
                                .dest_type = nir_type_invalid | 32,
                                .io_semantics = sem);
-         if (rgb10a2)
-            dst = round_rgb10a2_dw(b, dst, dw);
+         if (round_alpha && dw == 1)
+            dst = round_rgb10a2_alpha(b, dst);
          ctx.dst_dw[dw] = dst;
       }
 
