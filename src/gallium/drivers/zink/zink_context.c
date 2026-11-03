@@ -4240,7 +4240,8 @@ update_resource_refs_for_stage(struct zink_context *ctx, mesa_shader_stage stage
 {
    unsigned max_slot[] = {
       [ZINK_DESCRIPTOR_TYPE_UBO] = ctx->di.num_ubos[stage],
-      [ZINK_DESCRIPTOR_TYPE_SAMPLER_VIEW] = ctx->di.num_samplers[stage],
+      /* texel buffers bind a view without a sampler state */
+      [ZINK_DESCRIPTOR_TYPE_SAMPLER_VIEW] = MAX2(ctx->di.num_samplers[stage], ctx->di.num_sampler_views[stage]),
       [ZINK_DESCRIPTOR_TYPE_SSBO] = ctx->di.num_ssbos[stage],
       [ZINK_DESCRIPTOR_TYPE_IMAGE] = ctx->di.num_images[stage]
    };
