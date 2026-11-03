@@ -746,9 +746,10 @@ static bool lower_nonseamless_cube(nir_builder *b,
    return true;
 }
 
-bool pco_nir_lower_nonseamless_cube(nir_shader *shader)
+bool pco_nir_lower_nonseamless_cube(nir_shader *shader, pco_data *data)
 {
-   if (shader->info.internal)
+   /* Every cube sample would branch on its sampler. */
+   if (shader->info.internal || !data->common.nonseamless_cube)
       return false;
 
    return nir_shader_tex_pass(shader,
