@@ -651,8 +651,9 @@ static nir_def *round_rgb10a2_alpha(nir_builder *b, nir_def *dw)
    return nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, v, 0), a));
 }
 
-/* Whether a blend reads the destination alpha (colour stored as F16 is
- * already within half a 10-bit step).
+/* Whether a blend factor reads the destination alpha: colour stored as F16
+ * is within half a 10-bit step, and an alpha the equation only adds or keeps
+ * is left to the store's rounding.
  */
 static bool rt_reads_dst_alpha(const nir_lower_blend_rt *r)
 {
@@ -670,11 +671,7 @@ static bool rt_reads_dst_alpha(const nir_lower_blend_rt *r)
          return true;
    }
 
-   if (!(r->colormask & BITFIELD_BIT(3)))
-      return false;
-
-   return r->alpha.func == PIPE_BLEND_MIN || r->alpha.func == PIPE_BLEND_MAX ||
-          r->alpha.dst_factor != PIPE_BLENDFACTOR_ZERO;
+   return false;
 }
 
 struct pass_state {
