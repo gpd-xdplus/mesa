@@ -2752,6 +2752,8 @@ static void pvr_early_init_shader_data(pco_data *data,
       device->vk.enabled_features.imageSlicedViewOf3D;
    data->common.no_border_blend =
       pvr_pipeline_no_border_blend(device, pCreateInfo);
+   data->common.nonseamless_cube =
+      device->vk.enabled_features.nonSeamlessCubeMap;
 
    data->common.api_stage = nir->info.stage;
 
@@ -3899,6 +3901,7 @@ static void pvr_graphics_state_hash(struct mesa_blake3 *ctx_ptr,
       device->vk.enabled_features.sampler2DViewOf3D,
       device->vk.enabled_features.transformFeedback,
       pvr_pipeline_no_border_blend(device, info),
+      device->vk.enabled_features.nonSeamlessCubeMap,
    };
    _mesa_blake3_update(&ctx, features, sizeof(features));
 
@@ -6060,6 +6063,7 @@ static void pvr_compute_pipeline_key(const struct pvr_device *device,
       device->vk.enabled_features.image2DViewOf3D,
       device->vk.enabled_features.sampler2DViewOf3D,
       pvr_pipeline_no_border_blend(device, info),
+      device->vk.enabled_features.nonSeamlessCubeMap,
    };
    _mesa_blake3_update(&ctx, features, sizeof(features));
 
