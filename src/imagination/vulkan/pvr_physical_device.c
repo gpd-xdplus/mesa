@@ -34,6 +34,7 @@
 
 #include "pvr_debug.h"
 #include "pvr_device.h"
+#include "pvr_buffer.h"
 #include "pvr_dump_info.h"
 #include "pvr_entrypoints.h"
 #include "pvr_instance.h"
@@ -934,7 +935,8 @@ static bool pvr_physical_device_get_properties(
       .maxImageDimension3D = pvr_get_texture_extent_max_z(dev_info),
       .maxImageDimensionCube = max_render_size,
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
-      .maxTexelBufferElements = 64U * 1024U,
+      /* Texel buffers are 2D textures PVR_BUFFER_VIEW_WIDTH wide. */
+      .maxTexelBufferElements = PVR_BUFFER_VIEW_WIDTH * 8192U,
       .maxUniformBufferRange = 64U * 1024U,
       .maxStorageBufferRange = 128U * 1024U * 1024U,
       .maxPushConstantsSize = PVR_MAX_PUSH_CONSTANTS_SIZE,
