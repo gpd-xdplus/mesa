@@ -1768,6 +1768,261 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    return true;
 }
 
+/* Channels read further than this past their extraction count as long-lived. */
+#define SPLIT_COMP_MIN_SPAN 32U
+/* Registers below the pressure peak that still count as at the peak. */
+#define SPLIT_COMP_PEAK_MARGIN 4
+
+/**
+ * \brief Copies the long-lived channels of a vector out of it.
+ *
+ * A vector result keeps all its registers allocated until its last extracted
+ * channel dies. When some channels are unused or die early, copying the
+ * long-lived ones into scalars of their own lets the vector die early.
+ *
+ * \param[in,out] func PCO function, indexed.
+ * \return True if any copy was inserted.
+ */
+static bool split_long_comps(pco_func *func)
+{
+   const unsigned num_ssas = func->next_ssa;
+   void *mem_ctx = ralloc_context(NULL);
+   unsigned *def_index = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   unsigned *last_use = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   uint32_t *long_chans = rzalloc_array(mem_ctx, uint32_t, num_ssas);
+   pco_instr **def_instr = rzalloc_array(mem_ctx, pco_instr *, num_ssas);
+   BITSET_WORD *other_use =
+      rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_ssas));
+   bool progress = false;
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         def_index[pdest->val] = instr->index;
+         def_instr[pdest->val] = instr;
+      }
+
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         last_use[psrc->val] = MAX2(last_use[psrc->val], instr->index);
+         if (instr->op != PCO_OP_COMP)
+            BITSET_SET(other_use, psrc->val);
+      }
+   }
+
+   /* A value from before a loop and read in it lives to the loop's end. */
+   pco_foreach_loop_in_func (loop, func) {
+      pco_block *prologue =
+         pco_cf_node_as_block(pco_cf_node_head(&loop->prologue));
+      pco_block *epilogue =
+         pco_cf_node_as_block(pco_cf_node_tail(&loop->epilogue));
+      unsigned start = pco_first_instr(prologue)->index;
+      unsigned end = pco_last_instr(epilogue)->index;
+
+      for (unsigned v = 0; v < num_ssas; ++v) {
+         if (def_instr[v] && def_index[v] < start && last_use[v] > start &&
+             last_use[v] < end) {
+            last_use[v] = end;
+         }
+      }
+   }
+
+   /* Extracted channels alias their vector: it lives until the last one. */
+   unsigned *vec_end = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   unsigned *short_end = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   unsigned num_instrs = 0;
+   pco_foreach_instr_in_func (instr, func) {
+      num_instrs = MAX2(num_instrs, instr->index + 1);
+      if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(instr->src[0]) &&
+          pco_ref_is_ssa(instr->dest[0])) {
+         unsigned v = instr->src[0].val;
+         vec_end[v] = MAX2(vec_end[v], last_use[instr->dest[0].val]);
+      }
+   }
+
+   /* Sources of a vec share its registers, as the allocator coalesces them. */
+   unsigned *root = ralloc_array(mem_ctx, unsigned, num_ssas);
+   for (unsigned v = 0; v < num_ssas; ++v)
+      root[v] = v;
+
+   pco_foreach_instr_in_func_rev (vec, func) {
+      if (vec->op != PCO_OP_VEC || vec_has_repeated_ssas(vec))
+         continue;
+
+      unsigned r = root[vec->dest[0].val];
+      pco_foreach_instr_src_ssa (psrc, vec) {
+         if (root[psrc->val] == psrc->val)
+            root[psrc->val] = r;
+      }
+   }
+
+   unsigned *start = ralloc_array(mem_ctx, unsigned, num_ssas);
+   unsigned *end = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   unsigned *width = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   memset(start, 0xff, sizeof(*start) * num_ssas);
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_COMP)
+         continue;
+
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         unsigned v = pdest->val;
+         unsigned r = root[v];
+         start[r] = MIN2(start[r], def_index[v]);
+         end[r] = MAX3(end[r], MAX2(last_use[v], vec_end[v]), def_index[v]);
+         if (r == v)
+            width[r] = pco_ref_get_chans(*pdest);
+      }
+   }
+
+   /* Register pressure per instruction, as live intervals of whole values. */
+   int *delta = rzalloc_array(mem_ctx, int, num_instrs + 1);
+   for (unsigned r = 0; r < num_ssas; ++r) {
+      if (!width[r] || start[r] == ~0U)
+         continue;
+
+      delta[start[r]] += width[r];
+      delta[MIN2(end[r], num_instrs - 1) + 1] -= width[r];
+   }
+
+   int pressure = 0;
+   int peak = 0;
+   int *at = rzalloc_array(mem_ctx, int, num_instrs);
+   for (unsigned i = 0; i < num_instrs; ++i) {
+      pressure += delta[i];
+      at[i] = pressure;
+      peak = MAX2(peak, pressure);
+   }
+
+   /* Below this every task slot fills anyway. */
+   const struct pvr_device_info *dev_info = func->parent_shader->ctx->dev_info;
+   if (peak <= (int)rogue_get_optimal_temps(dev_info) + 4) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   /* Prefix count of instructions near the peak. */
+   unsigned *near = rzalloc_array(mem_ctx, unsigned, num_instrs + 1);
+   for (unsigned i = 0; i < num_instrs; ++i)
+      near[i + 1] = near[i] + (at[i] + SPLIT_COMP_PEAK_MARGIN >= peak);
+
+   pco_foreach_instr_in_func (comp, func) {
+      if (comp->op != PCO_OP_COMP || !pco_ref_is_ssa(comp->src[0]) ||
+          !pco_ref_is_ssa(comp->dest[0]) ||
+          pco_ref_get_chans(comp->dest[0]) != 1) {
+         continue;
+      }
+
+      unsigned d = comp->dest[0].val;
+      unsigned offset = pco_ref_get_imm(comp->src[1]);
+      if (offset < 32 && last_use[d] > comp->index + SPLIT_COMP_MIN_SPAN)
+         long_chans[comp->src[0].val] |= BITFIELD_BIT(offset);
+      else
+         short_end[comp->src[0].val] =
+            MAX2(short_end[comp->src[0].val], MAX2(last_use[d], comp->index));
+   }
+
+   pco_foreach_instr_in_func_safe (comp, func) {
+      if (comp->op != PCO_OP_COMP || !pco_ref_is_ssa(comp->src[0]) ||
+          !pco_ref_is_ssa(comp->dest[0]) ||
+          pco_ref_get_chans(comp->dest[0]) != 1) {
+         continue;
+      }
+
+      unsigned v = comp->src[0].val;
+      pco_instr *vdef = def_instr[v];
+      if (!vdef || vdef->op == PCO_OP_VEC || BITSET_TEST(other_use, v))
+         continue;
+
+      unsigned chans = pco_ref_get_chans(comp->src[0]);
+      if (chans < 2 || chans > 32)
+         continue;
+
+      /* Worth it only if it frees more registers than it adds copies. */
+      unsigned copies = util_bitcount(long_chans[v]);
+      if (chans - copies <= copies)
+         continue;
+
+      unsigned offset = pco_ref_get_imm(comp->src[1]);
+      if (!(long_chans[v] & BITFIELD_BIT(offset)))
+         continue;
+
+      /* Only worth a copy if the freed registers were live near the peak. */
+      unsigned from = MAX2(short_end[v], def_index[v]) + 1;
+      unsigned to = MIN2(vec_end[v], num_instrs - 1);
+      if (from > to || near[to + 1] == near[from])
+         continue;
+
+      /* Copy right before the first reader in this block: past the wait. */
+      pco_ref d = comp->dest[0];
+      pco_instr *first = NULL;
+      list_for_each_entry_from (pco_instr, it, comp, &comp->parent_block->instrs,
+                                link) {
+         if (it == comp)
+            continue;
+
+         pco_foreach_instr_src_ssa (psrc, it) {
+            if (psrc->val == d.val) {
+               first = it;
+               break;
+            }
+         }
+
+         if (first)
+            break;
+      }
+
+      pco_cursor cursor;
+      if (first) {
+         cursor = pco_cursor_before_instr(first);
+      } else {
+         /* Read only in later blocks: copy at the end of this one, once an
+          * asynchronous result has been waited for here.
+          */
+         if (vdef->parent_block != comp->parent_block)
+            continue;
+
+         pco_ref drc = pco_ref_null();
+         pco_foreach_instr_src (psrc, vdef) {
+            if (pco_ref_is_drc(*psrc))
+               drc = *psrc;
+         }
+
+         if (!pco_ref_is_null(drc)) {
+            bool waited = false;
+            list_for_each_entry_from (pco_instr, it, vdef,
+                                      &vdef->parent_block->instrs, link) {
+               if (it->op == PCO_OP_WDF &&
+                   pco_refs_are_equal(it->src[0], drc, true)) {
+                  waited = true;
+               }
+            }
+
+            if (!waited)
+               continue;
+         }
+
+         cursor = pco_cursor_after_instr(pco_last_instr(comp->parent_block));
+      }
+
+      pco_builder b = pco_builder_create(func, cursor);
+      pco_ref copy = pco_ref_new_ssa(func, pco_ref_get_bits(d), 1);
+      pco_instr *mov = pco_mov(&b, copy, pco_ref_chans(d, 1));
+
+      pco_foreach_instr_in_func (it, func) {
+         if (it == mov)
+            continue;
+
+         pco_foreach_instr_src_ssa (psrc, it) {
+            if (psrc->val == d.val)
+               psrc->val = copy.val;
+         }
+      }
+
+      progress = true;
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
 /**
  * \brief Register allocation pass.
  *
@@ -1780,6 +2035,13 @@ bool pco_ra(pco_shader *shader)
 
    /* Instruction indices need to be ordered for live ranges. */
    pco_index(shader, false);
+
+   bool split = false;
+   pco_foreach_func_in_shader (func, shader)
+      split |= split_long_comps(func);
+
+   if (split)
+      pco_index(shader, false);
 
    unsigned max_temps = rogue_get_temps(shader->ctx->dev_info);
    unsigned opt_temps = rogue_get_optimal_temps(shader->ctx->dev_info);
