@@ -679,8 +679,9 @@ static void spill_slot_addr(pco_builder *b,
 #define SPILL_VEC_BURST 16
 
 /* Spills a vector channel by channel: the def keeps its registers and stores
- * each channel right after it. Component reads reload their channel; a whole
- * read reloads every channel into a fresh vector, pinned.
+ * each channel right after it. A component's readers reload its channel, each
+ * right before it reads; a whole read reloads every channel into a fresh
+ * vector, pinned.
  */
 static void spill_vector(unsigned index,
                          unsigned chans,
@@ -691,29 +692,29 @@ static void spill_vector(unsigned index,
    unsigned base = ctx->spilled_temps;
    ctx->spilled_temps += chans;
 
+   /* Component results become spilled scalars in the vector's slots. */
+   const unsigned num_ssas = func->next_ssa;
+   unsigned *comp_slot = calloc(num_ssas, sizeof(*comp_slot));
+   pco_foreach_instr_in_func_safe (instr, func) {
+      if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(instr->src[0]) &&
+          instr->src[0].val == index) {
+         comp_slot[instr->dest[0].val] =
+            base + pco_ref_get_imm(instr->src[1]) + 1;
+         pco_instr_delete(instr);
+      }
+   }
+
    /* Reads first, so the stores' own component reads stay as they are. */
    pco_foreach_instr_in_func_safe (instr, func) {
       enum pco_exec_cnd cnd = pco_instr_has_exec_cnd(instr)
                                  ? pco_instr_get_exec_cnd(instr)
                                  : PCO_EXEC_CND_E1_ZX;
 
-      if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(instr->src[0]) &&
-          instr->src[0].val == index) {
-         unsigned k = pco_ref_get_imm(instr->src[1]);
-         pco_builder b =
-            pco_builder_create(func, pco_cursor_before_instr(instr));
-         spill_slot_addr(&b, ctx, base + k, cnd);
-         pco_ld(&b,
-                ctx->spill_data,
-                pco_ref_drc(PCO_DRC_0),
-                pco_ref_imm8(1),
-                ctx->spill_addr,
-                .exec_cnd = cnd,
-                .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
-         pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
-         pco_mbyp(&b, instr->dest[0], ctx->spill_data, .exec_cnd = cnd);
-         pco_instr_delete(instr);
-         continue;
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val < num_ssas && comp_slot[psrc->val]) {
+            unsigned d = psrc->val;
+            spill_instr(instr, d, false, comp_slot[d] - 1, func, ctx);
+         }
       }
 
       if (comp_only)
@@ -755,6 +756,8 @@ static void spill_vector(unsigned index,
          *psrc = reload;
       }
    }
+
+   free(comp_slot);
 
    /* Then the def: store every channel once it has landed. */
    pco_foreach_instr_in_func (instr, func) {
