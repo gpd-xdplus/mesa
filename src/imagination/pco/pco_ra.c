@@ -125,7 +125,6 @@ typedef struct _pco_ra_ctx {
    pco_ref spill_addr_comps[2];
    pco_ref spill_data;
    pco_ref spill_addr;
-   struct set *spilled_vecs; /* SSA index + 1 of each spilled vector. */
    pco_ref spill_addr_data;
 } pco_ra_ctx;
 
@@ -691,9 +690,6 @@ static void spill_vector(unsigned index,
 {
    unsigned base = ctx->spilled_temps;
    ctx->spilled_temps += chans;
-   if (!ctx->spilled_vecs)
-      ctx->spilled_vecs = _mesa_set_create_u32_keys(func);
-   _mesa_set_add(ctx->spilled_vecs, (void *)(uintptr_t)(index + 1));
 
    /* Reads first, so the stores' own component reads stay as they are. */
    pco_foreach_instr_in_func_safe (instr, func) {
@@ -1407,6 +1403,15 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             ++uses[num_ssas + psrc->val];
       }
 
+      /* A spilled vector: its stores copy from comps of it. Indices change
+       * every round, so it is found by its code.
+       */
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(instr->src[0]) &&
+             BITSET_TEST(pinned, instr->dest[0].val))
+            BITSET_SET(pinned, instr->src[0].val);
+      }
+
       /* The execution mask counter is read and written with the predicate
        * ignored by every cndst and cndend: it cannot live in memory.
        */
@@ -1461,11 +1466,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             float best_score = 0.0f;
             for (unsigned u = 0; u < num_ssas; ++u) {
                if (vchans[u] < 2 || !vuses[u] || vchans[u] > 32 ||
-                   BITSET_TEST(pinned, u) || BITSET_TEST(vblocked, u) || BITSET_TEST(comps, u) ||
-                   plan_get(&plan, u) ||
-                   (ctx->spilled_vecs &&
-                    _mesa_set_search(ctx->spilled_vecs,
-                                     (void *)(uintptr_t)(u + 1))))
+                   BITSET_TEST(pinned, u) || BITSET_TEST(vblocked, u) ||
+                   BITSET_TEST(comps, u) || plan_get(&plan, u))
                   continue;
 
                float score = ra_debug_get_spill_benefit(ra_graph, u) / vuses[u];
@@ -2135,7 +2137,6 @@ bool pco_ra(pco_shader *shader)
          continue;
 
       ctx.state = PCO_RA_CTX_STATE_OPTIMAL;
-      ctx.spilled_vecs = NULL;
       ctx.allocable_temps = opt_temps;
       if (alloc_max) {
          ctx.state = PCO_RA_CTX_STATE_MAXIMUM;
