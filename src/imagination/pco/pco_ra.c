@@ -1329,11 +1329,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       const unsigned stride = entry.key;
       struct ra_class *ra_class = entry.data;
 
-      for (unsigned t = 0; t < ctx->allocable_temps - (stride - 1); ++t)
+      /* A class wider than the budget has no register: the round fails. */
+      for (unsigned t = 0; t + stride <= ctx->allocable_temps; ++t)
          ra_class_add_reg(ra_class, t);
 
       for (unsigned t = ctx->allocable_temps;
-           t < ctx->allocable_temps + ctx->allocable_vtxins - (stride - 1);
+           t + stride <= ctx->allocable_temps + ctx->allocable_vtxins;
            ++t)
          ra_class_add_reg(ra_class, t);
    }
