@@ -71,11 +71,36 @@ static int cmp_live_start(const void *a, const void *b, void *data)
    return va < vb ? -1 : va > vb;
 }
 
-/** Vector override information. */
-struct vec_override {
-   pco_ref ref;
-   unsigned offset;
+/* A vec source or comp result that can share the registers of the vector at
+ * the root of its vec nest, at an offset, instead of having its own. */
+enum coalesce_kind {
+   COALESCE_NONE = 0,
+   COALESCE_VEC_SRC,
+   COALESCE_COMP_DST,
 };
+
+struct coalesce_cand {
+   pco_ref root;
+   unsigned offset;
+   enum coalesce_kind kind;
+};
+
+/* The coalescing decisions of one allocation round, per SSA value. */
+struct coalesce_plan {
+   unsigned num_ssas;
+   struct coalesce_cand *cands;
+   /* Comp results, and vec sources another vec already coalesced. */
+   BITSET_WORD *comps;
+};
+
+static inline const struct coalesce_cand *
+plan_get(const struct coalesce_plan *plan, unsigned ssa)
+{
+   if (ssa >= plan->num_ssas || plan->cands[ssa].kind == COALESCE_NONE)
+      return NULL;
+
+   return &plan->cands[ssa];
+}
 
 enum pco_ra_ctx_state {
    PCO_RA_CTX_STATE_OPTIMAL,
@@ -775,6 +800,88 @@ static void spill_vector(unsigned index,
 }
 
 /**
+ * \brief Builds the coalescing plan of a function: every vec source and comp
+ * result shares the registers of its root vector.
+ *
+ * \param[in] func PCO function.
+ * \param[out] plan Coalescing plan.
+ * \param[in] mem_ctx Allocation context.
+ */
+static void
+build_coalesce_plan(pco_func *func, struct coalesce_plan *plan, void *mem_ctx)
+{
+   const unsigned num_ssas = func->next_ssa;
+   plan->num_ssas = num_ssas;
+   plan->cands = rzalloc_array(mem_ctx, struct coalesce_cand, num_ssas);
+   plan->comps = rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_ssas));
+
+   pco_foreach_instr_in_func_rev (instr, func) {
+      if (instr->op != PCO_OP_VEC)
+         continue;
+
+      /* Can't override vec ssa sources if they're referenced more than once. */
+      if (vec_has_repeated_ssas(instr))
+         continue;
+
+      pco_ref dest = instr->dest[0];
+      unsigned offset = 0;
+
+      const struct coalesce_cand *dest_cand = plan_get(plan, dest.val);
+      if (dest_cand) {
+         dest = dest_cand->root;
+         offset += dest_cand->offset;
+      }
+
+      pco_foreach_instr_src (psrc, instr) {
+         if (pco_ref_is_ssa(*psrc)) {
+            /* Already coalesced into another vec: this one copies it. */
+            if (plan_get(plan, psrc->val)) {
+               BITSET_SET(plan->comps, psrc->val);
+               continue;
+            }
+
+            plan->cands[psrc->val] = (struct coalesce_cand){
+               .root = dest,
+               .offset = offset,
+               .kind = COALESCE_VEC_SRC,
+            };
+         }
+
+         offset += pco_ref_get_chans(*psrc);
+      }
+   }
+
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op != PCO_OP_COMP)
+         continue;
+
+      pco_ref dest = instr->dest[0];
+      pco_ref src = instr->src[0];
+      unsigned offset = pco_ref_get_imm(instr->src[1]);
+
+      if (!pco_ref_is_ssa(dest))
+         continue;
+
+      BITSET_SET(plan->comps, dest.val);
+
+      assert(pco_ref_is_ssa(src));
+      assert(pco_ref_is_ssa(dest));
+
+      const struct coalesce_cand *src_cand = plan_get(plan, src.val);
+      if (src_cand) {
+         src = src_cand->root;
+         offset += src_cand->offset;
+      }
+
+      plan->cands[dest.val] = (struct coalesce_cand){
+         .root = src,
+         .offset = offset,
+         .kind = COALESCE_COMP_DST,
+      };
+   }
+}
+
+/**
  * \brief Performs register allocation on a function.
  *
  * \param[in,out] func PCO shader.
@@ -827,90 +934,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                        ctx->allocable_temps + ctx->allocable_vtxins,
                        !only_32bit);
 
-   BITSET_WORD *comps =
-      rzalloc_array_size(ra_regs, sizeof(*comps), BITSET_WORDS(num_ssas));
-
-   /* Overrides for vector coalescing. */
-   struct hash_table_u64 *overrides = _mesa_hash_table_u64_create(ra_regs);
-   pco_foreach_instr_in_func_rev (instr, func) {
-      if (instr->op != PCO_OP_VEC)
-         continue;
-
-      /* Can't override vec ssa sources if they're referenced more than once. */
-      if (vec_has_repeated_ssas(instr))
-         continue;
-
-      pco_ref dest = instr->dest[0];
-      unsigned offset = 0;
-
-      struct vec_override *src_override =
-         _mesa_hash_table_u64_search(overrides, dest.val);
-
-      if (src_override) {
-         dest = src_override->ref;
-         offset += src_override->offset;
-      }
-
-      pco_foreach_instr_src (psrc, instr) {
-         /* TODO: skip if vector producer is used by multiple things in a way
-          * that doesn't allow coalescing. */
-         /* TODO: can NIR scalarise things so that the only remaining vectors
-          * can be used in this way? */
-
-         if (pco_ref_is_ssa(*psrc)) {
-            /* Make sure this hasn't already been overridden somewhere else! */
-#if 1
-            if (_mesa_hash_table_u64_search(overrides, psrc->val)) {
-               BITSET_SET(comps, psrc->val);
-               continue;
-            }
-#else
-            assert(!_mesa_hash_table_u64_search(overrides, psrc->val));
-#endif
-
-            struct vec_override *src_override =
-               rzalloc_size(overrides, sizeof(*src_override));
-            src_override->ref = dest;
-            src_override->offset = offset;
-
-            _mesa_hash_table_u64_insert(overrides, psrc->val, src_override);
-         }
-
-         offset += pco_ref_get_chans(*psrc);
-      }
-   }
-
-   /* Overrides for vector component uses. */
-   pco_foreach_instr_in_func (instr, func) {
-      if (instr->op != PCO_OP_COMP)
-         continue;
-
-      pco_ref dest = instr->dest[0];
-      pco_ref src = instr->src[0];
-      unsigned offset = pco_ref_get_imm(instr->src[1]);
-
-      if (!pco_ref_is_ssa(dest))
-         continue;
-
-      BITSET_SET(comps, dest.val);
-
-      assert(pco_ref_is_ssa(src));
-      assert(pco_ref_is_ssa(dest));
-
-      struct vec_override *vec_override =
-         _mesa_hash_table_u64_search(overrides, src.val);
-
-      if (vec_override) {
-         src = vec_override->ref;
-         offset += vec_override->offset;
-      }
-
-      struct vec_override *src_override =
-         rzalloc_size(overrides, sizeof(*src_override));
-      src_override->ref = src;
-      src_override->offset = offset;
-      _mesa_hash_table_u64_insert(overrides, dest.val, src_override);
-   }
+   struct coalesce_plan plan;
+   build_coalesce_plan(func, &plan, ra_regs);
+   BITSET_WORD *comps = plan.comps;
 
    /* Allocate classes. */
    struct hash_table_u64 *ra_classes = _mesa_hash_table_u64_create(ra_regs);
@@ -922,7 +948,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             continue;
 
          /* Skip if collated. */
-         if (_mesa_hash_table_u64_search(overrides, pdest->val))
+         if (plan_get(&plan, pdest->val))
             continue;
 
          struct ra_class *ra_class = ra_alloc_contig_reg_class(ra_regs, chans);
@@ -973,11 +999,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    pco_foreach_instr_in_func (instr, func) {
       pco_foreach_instr_dest_ssa (pdest, instr) {
          pco_ref dest = *pdest;
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, dest.val);
+         const struct coalesce_cand *override = plan_get(&plan, dest.val);
 
          if (override)
-            dest = override->ref;
+            dest = override->root;
 
          live_ranges[dest.val].start =
             MIN2(live_ranges[dest.val].start, instr->index);
@@ -996,11 +1021,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       pco_foreach_instr_src_ssa (psrc, instr) {
          pco_ref src = *psrc;
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, src.val);
+         const struct coalesce_cand *override = plan_get(&plan, src.val);
 
          if (override)
-            src = override->ref;
+            src = override->root;
 
          live_ranges[src.val].end =
             MAX2(live_ranges[src.val].end, instr->index);
@@ -1070,10 +1094,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             for (unsigned i = 0; i < num_pending[drc]; i++) {
                pco_foreach_instr_src_ssa (psrc, pending[drc][i]) {
                   pco_ref src = *psrc;
-                  struct vec_override *override =
-                     _mesa_hash_table_u64_search(overrides, src.val);
+                  const struct coalesce_cand *override = plan_get(&plan, src.val);
                   if (override)
-                     src = override->ref;
+                     src = override->root;
                   live_ranges[src.val].end =
                      MAX2(live_ranges[src.val].end, instr->index);
                }
@@ -1111,11 +1134,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       bool plain = false;
 
       pco_foreach_instr_dest_ssa (pdest, instr) {
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, pdest->val);
+         const struct coalesce_cand *override = plan_get(&plan, pdest->val);
 
          if (override) {
-            ovr_ref = override->ref.val;
+            ovr_ref = override->root.val;
             break;
          }
 
@@ -1147,8 +1169,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (!pco_ref_is_ssa(dest))
          continue;
 
-      struct vec_override *vec_override =
-         _mesa_hash_table_u64_search(overrides, src_vec.val);
+      const struct coalesce_cand *vec_override = plan_get(&plan, src_vec.val);
 
       /* Already taken care of. */
       if (vec_override) {
@@ -1441,7 +1462,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             for (unsigned u = 0; u < num_ssas; ++u) {
                if (vchans[u] < 2 || !vuses[u] || vchans[u] > 32 ||
                    BITSET_TEST(pinned, u) || BITSET_TEST(vblocked, u) || BITSET_TEST(comps, u) ||
-                   _mesa_hash_table_u64_search(overrides, u) ||
+                   plan_get(&plan, u) ||
                    (ctx->spilled_vecs &&
                     _mesa_set_search(ctx->spilled_vecs,
                                      (void *)(uintptr_t)(u + 1))))
@@ -1498,16 +1519,17 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                 live_ranges[u].start,
                 live_ranges[u].end);
 
-      if (_mesa_hash_table_u64_num_entries(overrides)) {
-         printf("RA overrides:\n");
-         hash_table_u64_foreach (overrides, entry) {
-            struct vec_override *override = entry.data;
-            printf("  %%%" PRIu64 ": ref = ", entry.key);
-            pco_print_ref(func->parent_shader, override->ref);
-            printf(", offset = %u\n", override->offset);
-         }
-         printf("\n");
+      printf("RA overrides:\n");
+      for (unsigned u = 0; u < num_ssas; ++u) {
+         const struct coalesce_cand *cand = plan_get(&plan, u);
+         if (!cand)
+            continue;
+
+         printf("  %%%u: ref = ", u);
+         pco_print_ref(func->parent_shader, cand->root);
+         printf(", offset = %u\n", cand->offset);
       }
+      printf("\n");
    }
 
    /* Replace vars with allocated registers. */
@@ -1525,13 +1547,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          pco_builder b =
             pco_builder_create(func, pco_cursor_before_instr(instr));
 
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, instr->dest[0].val);
+         const struct coalesce_cand *override = plan_get(&plan, instr->dest[0].val);
 
          unsigned offset = override ? override->offset : 0;
 
          unsigned temp_dest_base =
-            override ? ra_get_node_reg(ra_graph, override->ref.val)
+            override ? ra_get_node_reg(ra_graph, override->root.val)
                      : ra_get_node_reg(ra_graph, instr->dest[0].val);
 
          struct util_dynarray copies = UTIL_DYNARRAY_INIT;
@@ -1542,7 +1563,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          enum pco_exec_cnd exec_cnd = pco_instr_get_exec_cnd(instr);
          pco_foreach_instr_src (psrc, instr) {
             if (!pco_ref_is_ssa(*psrc) ||
-                !_mesa_hash_table_u64_search(overrides, psrc->val) ||
+                !plan_get(&plan, psrc->val) ||
                 BITSET_TEST(comps, psrc->val)) {
                unsigned chans = pco_ref_get_chans(*psrc);
 
@@ -1550,11 +1571,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                if (pco_ref_is_ssa(*psrc)) {
                   temp_src_base = ra_get_node_reg(ra_graph, psrc->val);
 
-                  struct vec_override *src_override =
-                     _mesa_hash_table_u64_search(overrides, psrc->val);
+                  const struct coalesce_cand *src_override = plan_get(&plan, psrc->val);
                   if (src_override) {
                      temp_src_base =
-                        ra_get_node_reg(ra_graph, src_override->ref.val);
+                        ra_get_node_reg(ra_graph, src_override->root.val);
                      temp_src_base += src_override->offset;
                   }
                } else if (pco_ref_is_vreg(*psrc)) {
@@ -1651,14 +1671,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       pco_foreach_instr_dest_ssa (pdest, instr) {
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, pdest->val);
+         const struct coalesce_cand *override = plan_get(&plan, pdest->val);
 
          unsigned val = ra_get_node_reg(ra_graph, pdest->val);
          unsigned dest_temps = val + pco_ref_get_chans(*pdest);
          if (override) {
-            val = ra_get_node_reg(ra_graph, override->ref.val);
-            dest_temps = val + pco_ref_get_chans(override->ref);
+            val = ra_get_node_reg(ra_graph, override->root.val);
+            dest_temps = val + pco_ref_get_chans(override->root);
             val += override->offset;
          }
 
@@ -1677,12 +1696,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       pco_foreach_instr_src_ssa (psrc, instr) {
-         struct vec_override *override =
-            _mesa_hash_table_u64_search(overrides, psrc->val);
+         const struct coalesce_cand *override = plan_get(&plan, psrc->val);
 
          unsigned val =
             override
-               ? ra_get_node_reg(ra_graph, override->ref.val) + override->offset
+               ? ra_get_node_reg(ra_graph, override->root.val) + override->offset
                : ra_get_node_reg(ra_graph, psrc->val);
 
          psrc->type = PCO_REF_TYPE_REG;
@@ -1753,6 +1771,86 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    ctx->state = PCO_RA_CTX_STATE_DONE;
+   return true;
+}
+
+/**
+ * \brief Gives a comp result registers of its own: a copy of the channel,
+ * read by every reader of the result instead.
+ *
+ * \param[in,out] func PCO function.
+ * \param[in] comp Comp instruction.
+ * \param[in] vdef Instruction defining the vector.
+ * \return True if the copy was inserted.
+ */
+static bool detach_comp(pco_func *func, pco_instr *comp, pco_instr *vdef)
+{
+   /* Copy right before the first reader in this block: past the wait. */
+   pco_ref d = comp->dest[0];
+   pco_instr *first = NULL;
+   list_for_each_entry_from (pco_instr, it, comp, &comp->parent_block->instrs,
+                             link) {
+      if (it == comp)
+         continue;
+
+      pco_foreach_instr_src_ssa (psrc, it) {
+         if (psrc->val == d.val) {
+            first = it;
+            break;
+         }
+      }
+
+      if (first)
+         break;
+   }
+
+   pco_cursor cursor;
+   if (first) {
+      cursor = pco_cursor_before_instr(first);
+   } else {
+      /* Read only in later blocks: copy at the end of this one, once an
+       * asynchronous result has been waited for here.
+       */
+      if (vdef->parent_block != comp->parent_block)
+         return false;
+
+      pco_ref drc = pco_ref_null();
+      pco_foreach_instr_src (psrc, vdef) {
+         if (pco_ref_is_drc(*psrc))
+            drc = *psrc;
+      }
+
+      if (!pco_ref_is_null(drc)) {
+         bool waited = false;
+         list_for_each_entry_from (pco_instr, it, vdef,
+                                   &vdef->parent_block->instrs, link) {
+            if (it->op == PCO_OP_WDF &&
+                pco_refs_are_equal(it->src[0], drc, true)) {
+               waited = true;
+            }
+         }
+
+         if (!waited)
+            return false;
+      }
+
+      cursor = pco_cursor_after_instr(pco_last_instr(comp->parent_block));
+   }
+
+   pco_builder b = pco_builder_create(func, cursor);
+   pco_ref copy = pco_ref_new_ssa(func, pco_ref_get_bits(d), 1);
+   pco_instr *mov = pco_mov(&b, copy, pco_ref_chans(d, 1));
+
+   pco_foreach_instr_in_func (it, func) {
+      if (it == mov)
+         continue;
+
+      pco_foreach_instr_src_ssa (psrc, it) {
+         if (psrc->val == d.val)
+            psrc->val = copy.val;
+      }
+   }
+
    return true;
 }
 
@@ -1827,19 +1925,12 @@ static bool split_long_comps(pco_func *func)
    }
 
    /* Sources of a vec share its registers, as the allocator coalesces them. */
+   struct coalesce_plan plan;
+   build_coalesce_plan(func, &plan, mem_ctx);
    unsigned *root = ralloc_array(mem_ctx, unsigned, num_ssas);
-   for (unsigned v = 0; v < num_ssas; ++v)
-      root[v] = v;
-
-   pco_foreach_instr_in_func_rev (vec, func) {
-      if (vec->op != PCO_OP_VEC || vec_has_repeated_ssas(vec))
-         continue;
-
-      unsigned r = root[vec->dest[0].val];
-      pco_foreach_instr_src_ssa (psrc, vec) {
-         if (root[psrc->val] == psrc->val)
-            root[psrc->val] = r;
-      }
+   for (unsigned v = 0; v < num_ssas; ++v) {
+      const struct coalesce_cand *cand = plan_get(&plan, v);
+      root[v] = cand && cand->kind == COALESCE_VEC_SRC ? cand->root.val : v;
    }
 
    unsigned *start = ralloc_array(mem_ctx, unsigned, num_ssas);
@@ -1938,71 +2029,8 @@ static bool split_long_comps(pco_func *func)
       if (from > to || near[to + 1] == near[from])
          continue;
 
-      /* Copy right before the first reader in this block: past the wait. */
-      pco_ref d = comp->dest[0];
-      pco_instr *first = NULL;
-      list_for_each_entry_from (pco_instr, it, comp, &comp->parent_block->instrs,
-                                link) {
-         if (it == comp)
-            continue;
-
-         pco_foreach_instr_src_ssa (psrc, it) {
-            if (psrc->val == d.val) {
-               first = it;
-               break;
-            }
-         }
-
-         if (first)
-            break;
-      }
-
-      pco_cursor cursor;
-      if (first) {
-         cursor = pco_cursor_before_instr(first);
-      } else {
-         /* Read only in later blocks: copy at the end of this one, once an
-          * asynchronous result has been waited for here.
-          */
-         if (vdef->parent_block != comp->parent_block)
-            continue;
-
-         pco_ref drc = pco_ref_null();
-         pco_foreach_instr_src (psrc, vdef) {
-            if (pco_ref_is_drc(*psrc))
-               drc = *psrc;
-         }
-
-         if (!pco_ref_is_null(drc)) {
-            bool waited = false;
-            list_for_each_entry_from (pco_instr, it, vdef,
-                                      &vdef->parent_block->instrs, link) {
-               if (it->op == PCO_OP_WDF &&
-                   pco_refs_are_equal(it->src[0], drc, true)) {
-                  waited = true;
-               }
-            }
-
-            if (!waited)
-               continue;
-         }
-
-         cursor = pco_cursor_after_instr(pco_last_instr(comp->parent_block));
-      }
-
-      pco_builder b = pco_builder_create(func, cursor);
-      pco_ref copy = pco_ref_new_ssa(func, pco_ref_get_bits(d), 1);
-      pco_instr *mov = pco_mov(&b, copy, pco_ref_chans(d, 1));
-
-      pco_foreach_instr_in_func (it, func) {
-         if (it == mov)
-            continue;
-
-         pco_foreach_instr_src_ssa (psrc, it) {
-            if (psrc->val == d.val)
-               psrc->val = copy.val;
-         }
-      }
+      if (!detach_comp(func, comp, vdef))
+         continue;
 
       progress = true;
    }
