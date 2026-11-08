@@ -116,6 +116,8 @@ enum pco_debug_print {
 extern uint64_t pco_debug_print;
 
 extern const char *pco_skip_passes;
+/* Caps the temporaries register allocation may use, to force spilling. */
+extern unsigned pco_ra_temps;
 
 #define PCO_DEBUG_PRINT(flag) \
    unlikely(pco_debug_print &(PCO_DEBUG_PRINT_##flag))
