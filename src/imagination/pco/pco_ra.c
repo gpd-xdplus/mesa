@@ -1348,27 +1348,24 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       /* SSA values, then vregs, as nodes are numbered. */
       const unsigned num_spillable = num_ssas + num_vregs;
       unsigned *uses = rzalloc_array_size(ra_regs, sizeof(*uses), num_spillable);
-      /* Vector defs: channel count, reads, and whether a vec op makes them. */
+      /* Vector defs: channel count, reads, and reads not through comps. */
       uint8_t *vchans = rzalloc_array_size(ra_regs, sizeof(*vchans), num_ssas);
       unsigned *vuses = rzalloc_array_size(ra_regs, sizeof(*vuses), num_ssas);
       unsigned *vwhole = rzalloc_array_size(ra_regs, sizeof(*vwhole), num_ssas);
-      BITSET_WORD *vblocked = rzalloc_array_size(ra_regs, sizeof(BITSET_WORD), BITSET_WORDS(num_ssas));
       pco_foreach_instr_in_func (instr, func) {
-         pco_foreach_instr_dest_ssa (pdest, instr) {
+         pco_foreach_instr_dest_ssa (pdest, instr)
             vchans[pdest->val] = pco_ref_get_chans(*pdest);
-            if (instr->op == PCO_OP_VEC)
-               BITSET_SET(vblocked, pdest->val);
-         }
+
          pco_foreach_instr_src_ssa (psrc, instr) {
             if (pco_ref_get_chans(*psrc) > 1 || instr->op == PCO_OP_COMP)
                ++vuses[psrc->val];
             if (instr->op != PCO_OP_COMP)
                ++vwhole[psrc->val];
-            if (instr->op == PCO_OP_VEC)
-               BITSET_SET(vblocked, psrc->val);
          }
       }
       BITSET_WORD *pinned = rzalloc_array_size(ra_regs, sizeof(BITSET_WORD), BITSET_WORDS(num_spillable));
+      BITSET_WORD *reload_parts =
+         rzalloc_array_size(ra_regs, sizeof(BITSET_WORD), BITSET_WORDS(num_ssas));
       pco_foreach_instr_in_func (instr, func) {
          /* A reload's copy, or a value copied into the data register for
           * its store, holds the data register's contents: it stays put.
@@ -1387,12 +1384,20 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          /* A whole vector reload, and the vector its parts make. */
          if (instr->op == PCO_OP_LD &&
              pco_refs_are_equal(instr->src[2], ctx->spill_addr, true)) {
-            pco_foreach_instr_dest_ssa (pdest, instr)
+            pco_foreach_instr_dest_ssa (pdest, instr) {
                BITSET_SET(pinned, pdest->val);
+               BITSET_SET(reload_parts, pdest->val);
+            }
          }
-         if (instr->op == PCO_OP_VEC && pco_ref_is_ssa(instr->src[0]) &&
-             BITSET_TEST(pinned, instr->src[0].val)) {
-            BITSET_SET(pinned, instr->dest[0].val);
+         if (instr->op == PCO_OP_VEC) {
+            bool parts = true;
+            pco_foreach_instr_src (psrc, instr) {
+               if (!pco_ref_is_ssa(*psrc) ||
+                   !BITSET_TEST(reload_parts, psrc->val))
+                  parts = false;
+            }
+            if (parts)
+               BITSET_SET(pinned, instr->dest[0].val);
          }
 
          pco_foreach_instr_src_ssa (psrc, instr) {
@@ -1469,8 +1474,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             float best_score = 0.0f;
             for (unsigned u = 0; u < num_ssas; ++u) {
                if (vchans[u] < 2 || !vuses[u] || vchans[u] > 32 ||
-                   BITSET_TEST(pinned, u) || BITSET_TEST(vblocked, u) ||
-                   BITSET_TEST(comps, u) || plan_get(&plan, u))
+                   BITSET_TEST(pinned, u) || BITSET_TEST(comps, u) ||
+                   plan_get(&plan, u))
                   continue;
 
                float score = ra_debug_get_spill_benefit(ra_graph, u) / vuses[u];
