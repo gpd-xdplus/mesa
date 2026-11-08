@@ -28,6 +28,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -118,6 +119,7 @@ typedef struct _pco_ra_ctx {
 
    unsigned temp_alloc_offset;
    unsigned spill_rounds;
+   unsigned detach_rounds;
    unsigned peak_live; /* Most values live at once, a lower bound on pressure. */
    unsigned spilled_temps;
 
@@ -799,6 +801,365 @@ static void spill_vector(unsigned index,
 }
 
 /**
+ * \brief Gives a comp result registers of its own: a copy of the channel,
+ * read by every reader of the result instead.
+ *
+ * \param[in,out] func PCO function.
+ * \param[in] comp Comp instruction.
+ * \param[in] vdef Instruction defining the vector.
+ * \return True if the copy was inserted.
+ */
+static bool detach_comp(pco_func *func, pco_instr *comp, pco_instr *vdef)
+{
+   /* Copy right before the first reader in this block: past the wait. */
+   pco_ref d = comp->dest[0];
+   pco_instr *first = NULL;
+   list_for_each_entry_from (pco_instr, it, comp, &comp->parent_block->instrs,
+                             link) {
+      if (it == comp)
+         continue;
+
+      pco_foreach_instr_src_ssa (psrc, it) {
+         if (psrc->val == d.val) {
+            first = it;
+            break;
+         }
+      }
+
+      if (first)
+         break;
+   }
+
+   pco_cursor cursor;
+   if (first) {
+      cursor = pco_cursor_before_instr(first);
+   } else {
+      /* Read only in later blocks: copy at the end of this one, once an
+       * asynchronous result has been waited for here.
+       */
+      if (vdef->parent_block != comp->parent_block)
+         return false;
+
+      pco_ref drc = pco_ref_null();
+      pco_foreach_instr_src (psrc, vdef) {
+         if (pco_ref_is_drc(*psrc))
+            drc = *psrc;
+      }
+
+      if (!pco_ref_is_null(drc)) {
+         bool waited = false;
+         list_for_each_entry_from (pco_instr, it, vdef,
+                                   &vdef->parent_block->instrs, link) {
+            if (it->op == PCO_OP_WDF &&
+                pco_refs_are_equal(it->src[0], drc, true)) {
+               waited = true;
+            }
+         }
+
+         if (!waited)
+            return false;
+      }
+
+      cursor = pco_cursor_after_instr(pco_last_instr(comp->parent_block));
+   }
+
+   pco_builder b = pco_builder_create(func, cursor);
+   pco_ref copy = pco_ref_new_ssa(func, pco_ref_get_bits(d), 1);
+   pco_instr *mov = pco_mov(&b, copy, pco_ref_chans(d, 1));
+
+   pco_foreach_instr_in_func (it, func) {
+      if (it == mov)
+         continue;
+
+      pco_foreach_instr_src_ssa (psrc, it) {
+         if (psrc->val == d.val)
+            psrc->val = copy.val;
+      }
+   }
+
+   return true;
+}
+
+/* Rounds that detach coalesced values before spilling takes over. */
+#define RA_MAX_DETACH_ROUNDS 32
+/* What a spill reload costs in detach copies: an address, a load, a wait. */
+#define DETACH_COPY_WEIGHT 16.0f
+
+struct detach_rank {
+   float score;
+   unsigned root;
+};
+
+static int cmp_detach_rank(const void *a, const void *b)
+{
+   const struct detach_rank *ra = a, *rb = b;
+
+   if (ra->score != rb->score)
+      return ra->score > rb->score ? -1 : 1;
+
+   return ra->root < rb->root ? -1 : ra->root > rb->root ? 1 : 0;
+}
+
+static inline bool is_copy(const pco_instr *instr)
+{
+   return instr && (instr->op == PCO_OP_MBYP || instr->op == PCO_OP_MOV);
+}
+
+/* Gives a vec source registers of its own: a copy right before the vec
+ * takes its place there, so the source is no longer held in the vector.
+ */
+static void detach_vec_src(pco_func *func, pco_instr *vec, unsigned ssa)
+{
+   pco_foreach_instr_src_ssa (psrc, vec) {
+      if (psrc->val != ssa)
+         continue;
+
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(vec));
+      pco_ref copy = pco_ref_new_ssa_clone(func, *psrc);
+      pco_mbyp(&b,
+               copy,
+               *psrc,
+               .exec_cnd = pco_instr_get_exec_cnd(vec),
+               .rpt = pco_ref_get_chans(*psrc));
+      *psrc = copy;
+      return;
+   }
+}
+
+/**
+ * \brief Detaches the coalesced values of the vectors holding the most
+ * registers unread under pressure: each gets registers of its own.
+ *
+ * \param[in,out] func PCO function.
+ * \param[in,out] ctx Register allocation context.
+ * \param[in] plan Coalescing plan of the failed round.
+ * \param[in] ra_graph Interference graph of the failed round.
+ * \param[in] live_ranges Live ranges of the failed round.
+ * \return True if anything was detached.
+ */
+static bool detach_roots(pco_func *func,
+                         pco_ra_ctx *ctx,
+                         const struct coalesce_plan *plan,
+                         struct ra_graph *ra_graph,
+                         const struct live_range *live_ranges,
+                         unsigned num_vars,
+                         unsigned budget)
+{
+   const unsigned num_ssas = plan->num_ssas;
+   void *mem_ctx = ralloc_context(NULL);
+   unsigned *def_index = ralloc_array(mem_ctx, unsigned, num_ssas);
+   unsigned *last_use = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   unsigned *num_uses = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   uint8_t *chans = rzalloc_array(mem_ctx, uint8_t, num_ssas);
+   pco_instr **def_instr = rzalloc_array(mem_ctx, pco_instr *, num_ssas);
+   pco_instr **user = rzalloc_array(mem_ctx, pco_instr *, num_ssas);
+   pco_instr **claim = rzalloc_array(mem_ctx, pco_instr *, num_ssas);
+   memset(def_index, 0xff, sizeof(*def_index) * num_ssas);
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         if (pdest->val >= num_ssas)
+            continue;
+
+         def_index[pdest->val] = MIN2(def_index[pdest->val], instr->index);
+         def_instr[pdest->val] = instr;
+         chans[pdest->val] = pco_ref_get_chans(*pdest);
+      }
+
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val >= num_ssas)
+            continue;
+
+         last_use[psrc->val] = MAX2(last_use[psrc->val], instr->index);
+         ++num_uses[psrc->val];
+         user[psrc->val] = instr;
+         /* The plan coalesces a source into the last vec that reads it. */
+         if (instr->op == PCO_OP_VEC)
+            claim[psrc->val] = instr;
+      }
+   }
+
+   unsigned v;
+
+   /* Per channel of each root, the span its members and itself are live. */
+   unsigned *span_base = ralloc_array(mem_ctx, unsigned, num_ssas);
+   unsigned *root_chans = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   memset(span_base, 0xff, sizeof(*span_base) * num_ssas);
+   struct util_dynarray spans;
+   util_dynarray_init(&spans, mem_ctx);
+   BITSET_WORD *eligible =
+      rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_ssas));
+
+   for (v = 0; v < num_ssas; ++v) {
+      const struct coalesce_cand *cand = plan_get(plan, v);
+      if (!cand || def_index[v] == ~0U)
+         continue;
+
+      const unsigned r = cand->root.val;
+      const unsigned rchans = pco_ref_get_chans(cand->root);
+      if (span_base[r] == ~0U) {
+         span_base[r] = util_dynarray_num_elements(&spans, struct live_range);
+         root_chans[r] = rchans;
+         for (unsigned c = 0; c < rchans; ++c) {
+            struct live_range own = { ~0U, 0 };
+            if (def_index[r] != ~0U)
+               own = (struct live_range){ def_index[r], last_use[r] };
+            util_dynarray_append(&spans, own);
+         }
+      }
+
+      struct live_range *span =
+         util_dynarray_element(&spans, struct live_range, span_base[r]);
+      const unsigned start = def_index[v];
+      const unsigned end = MAX2(last_use[v], start);
+      for (unsigned c = cand->offset;
+           c < MIN2(cand->offset + chans[v], rchans);
+           ++c) {
+         span[c].start = MIN2(span[c].start, start);
+         span[c].end = MAX2(span[c].end, end);
+      }
+
+      if (cand->kind == COALESCE_VEC_SRC) {
+         /* Already a copy made for the vec, or too wide to copy at once. */
+         if (!claim[v] || chans[v] > 4 ||
+             (is_copy(def_instr[v]) && num_uses[v] == 1))
+            continue;
+      } else {
+         /* Already copied out, or read by the store of a spilled vector. */
+         if (!num_uses[v] || (num_uses[v] == 1 && user[v]->op == PCO_OP_MOV))
+            continue;
+
+         if (num_uses[v] == 1 && user[v]->op == PCO_OP_MBYP &&
+             pco_refs_are_equal(user[v]->dest[0], ctx->spill_data, true))
+            continue;
+
+         pco_instr *comp = def_instr[v];
+         if (!pco_ref_is_ssa(comp->src[0]) ||
+             comp->src[0].val >= num_ssas || !def_instr[comp->src[0].val])
+            continue;
+      }
+
+      BITSET_SET(eligible, v);
+   }
+
+   /* Channels live per instruction: only waste where they exceed the budget
+    * stands in the way of colouring.
+    */
+   unsigned num_instrs = 0;
+   pco_foreach_instr_in_func (instr, func)
+      num_instrs = MAX2(num_instrs, instr->index + 1);
+
+   int *delta = rzalloc_array(mem_ctx, int, num_instrs + 1);
+   for (unsigned n = 0; n < num_vars; ++n) {
+      if (live_ranges[n].start == ~0U || (n < num_ssas && plan_get(plan, n)))
+         continue;
+
+      const unsigned w = n < num_ssas ? MAX2(chans[n], 1) : 1;
+      delta[MIN2(live_ranges[n].start, num_instrs)] += w;
+      delta[MIN2(live_ranges[n].end, num_instrs - 1) + 1] -= w;
+   }
+
+   unsigned *over = rzalloc_array(mem_ctx, unsigned, num_instrs + 1);
+   int pressure = 0;
+   for (unsigned i = 0; i < num_instrs; ++i) {
+      pressure += delta[i];
+      over[i + 1] = over[i] + (pressure > (int)budget);
+   }
+
+   /* The best relief per reload a scalar spill would give: a root is worth
+    * detaching only if each of its copies relieves as much.
+    */
+   float spill_best = 0.0f;
+   for (unsigned n = 0; n < num_ssas; ++n) {
+      if (chans[n] != 1 || !num_uses[n] || plan_get(plan, n) || !def_instr[n])
+         continue;
+
+      const pco_instr *d = def_instr[n];
+      if (d->op == PCO_OP_MBYP &&
+          pco_refs_are_equal(d->src[0], ctx->spill_data, true))
+         continue;
+
+      spill_best = MAX2(spill_best,
+                        ra_debug_get_spill_benefit(ra_graph, n) / num_uses[n]);
+   }
+
+   unsigned *members = rzalloc_array(mem_ctx, unsigned, num_ssas);
+   BITSET_FOREACH_SET (v, eligible, num_ssas)
+      ++members[plan_get(plan, v)->root.val];
+
+   /* Score the roots: the relief their node gives, by the share wasted. */
+   BITSET_WORD *has_eligible =
+      rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_ssas));
+   BITSET_FOREACH_SET (v, eligible, num_ssas)
+      BITSET_SET(has_eligible, plan_get(plan, v)->root.val);
+
+   struct detach_rank *ranks =
+      ralloc_array(mem_ctx, struct detach_rank, num_ssas);
+   unsigned num_ranks = 0;
+   unsigned r;
+   BITSET_FOREACH_SET (r, has_eligible, num_ssas) {
+      const struct live_range *hull = &live_ranges[r];
+      if (hull->start == ~0U || hull->end < hull->start)
+         continue;
+
+      const unsigned hend = MIN2(hull->end, num_instrs - 1);
+      const unsigned hover = over[hend + 1] - over[MIN2(hull->start, hend)];
+      const struct live_range *span =
+         util_dynarray_element(&spans, struct live_range, span_base[r]);
+      uint64_t waste = 0;
+      for (unsigned c = 0; c < root_chans[r]; ++c) {
+         unsigned start = MAX2(span[c].start, hull->start);
+         unsigned end = MIN2(span[c].end, hend);
+         waste += span[c].start == ~0U || end < start
+                     ? hover
+                     : hover - (over[end + 1] - over[start]);
+      }
+
+      if (!waste)
+         continue;
+
+      float score = ra_debug_get_spill_benefit(ra_graph, r) * (float)waste /
+                    ((float)hover * root_chans[r]);
+      if (isfinite(score) && score > 0.0f &&
+          score * DETACH_COPY_WEIGHT >= spill_best * members[r])
+         ranks[num_ranks++] = (struct detach_rank){ score, r };
+   }
+
+   qsort(ranks, num_ranks, sizeof(*ranks), cmp_detach_rank);
+
+   /* A batch per round, doubling: every round rebuilds the graph. */
+   const unsigned round = ctx->detach_rounds++;
+   const unsigned batch = MIN2(num_ranks, 1u << MIN2(round, 10));
+   BITSET_WORD *chosen =
+      rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_ssas));
+   for (unsigned i = 0; i < batch; ++i)
+      BITSET_SET(chosen, ranks[i].root);
+
+   /* Collect first: detaching edits the code the tables describe. */
+   struct util_dynarray picks;
+   util_dynarray_init(&picks, mem_ctx);
+   BITSET_FOREACH_SET (v, eligible, num_ssas) {
+      if (BITSET_TEST(chosen, plan_get(plan, v)->root.val))
+         util_dynarray_append(&picks, v);
+   }
+
+   bool progress = false;
+   util_dynarray_foreach (&picks, unsigned, pv) {
+      const struct coalesce_cand *cand = plan_get(plan, *pv);
+      if (cand->kind == COALESCE_VEC_SRC) {
+         detach_vec_src(func, claim[*pv], *pv);
+         progress = true;
+      } else {
+         pco_instr *comp = def_instr[*pv];
+         progress |= detach_comp(func, comp, def_instr[comp->src[0].val]);
+      }
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
+/**
  * \brief Builds the coalescing plan of a function: every vec source and comp
  * result shares the registers of its root vector.
  *
@@ -1325,6 +1686,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       ralloc_free(ra_regs);
       return false;
    }
+   /* Over the budget: values held in vectors get registers of their own
+    * before anything is spilled.
+    */
+   if (!allocated && !force_spill &&
+       ctx->detach_rounds < RA_MAX_DETACH_ROUNDS &&
+       detach_roots(func, ctx, &plan, ra_graph, live_ranges, num_vars,
+                    ctx->allocable_temps + ctx->allocable_vtxins)) {
+      pco_index(func->parent_shader, false);
+      ralloc_free(ra_regs);
+      return false;
+   }
+
    if (!allocated || force_spill) {
       if (ctx->state < PCO_RA_CTX_STATE_SPILLING && !ctx->temp_alloc_offset) {
          ctx->spill_inst_addr_comps[0] = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
@@ -1781,86 +2154,6 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    ctx->state = PCO_RA_CTX_STATE_DONE;
-   return true;
-}
-
-/**
- * \brief Gives a comp result registers of its own: a copy of the channel,
- * read by every reader of the result instead.
- *
- * \param[in,out] func PCO function.
- * \param[in] comp Comp instruction.
- * \param[in] vdef Instruction defining the vector.
- * \return True if the copy was inserted.
- */
-static bool detach_comp(pco_func *func, pco_instr *comp, pco_instr *vdef)
-{
-   /* Copy right before the first reader in this block: past the wait. */
-   pco_ref d = comp->dest[0];
-   pco_instr *first = NULL;
-   list_for_each_entry_from (pco_instr, it, comp, &comp->parent_block->instrs,
-                             link) {
-      if (it == comp)
-         continue;
-
-      pco_foreach_instr_src_ssa (psrc, it) {
-         if (psrc->val == d.val) {
-            first = it;
-            break;
-         }
-      }
-
-      if (first)
-         break;
-   }
-
-   pco_cursor cursor;
-   if (first) {
-      cursor = pco_cursor_before_instr(first);
-   } else {
-      /* Read only in later blocks: copy at the end of this one, once an
-       * asynchronous result has been waited for here.
-       */
-      if (vdef->parent_block != comp->parent_block)
-         return false;
-
-      pco_ref drc = pco_ref_null();
-      pco_foreach_instr_src (psrc, vdef) {
-         if (pco_ref_is_drc(*psrc))
-            drc = *psrc;
-      }
-
-      if (!pco_ref_is_null(drc)) {
-         bool waited = false;
-         list_for_each_entry_from (pco_instr, it, vdef,
-                                   &vdef->parent_block->instrs, link) {
-            if (it->op == PCO_OP_WDF &&
-                pco_refs_are_equal(it->src[0], drc, true)) {
-               waited = true;
-            }
-         }
-
-         if (!waited)
-            return false;
-      }
-
-      cursor = pco_cursor_after_instr(pco_last_instr(comp->parent_block));
-   }
-
-   pco_builder b = pco_builder_create(func, cursor);
-   pco_ref copy = pco_ref_new_ssa(func, pco_ref_get_bits(d), 1);
-   pco_instr *mov = pco_mov(&b, copy, pco_ref_chans(d, 1));
-
-   pco_foreach_instr_in_func (it, func) {
-      if (it == mov)
-         continue;
-
-      pco_foreach_instr_src_ssa (psrc, it) {
-         if (psrc->val == d.val)
-            psrc->val = copy.val;
-      }
-   }
-
    return true;
 }
 
