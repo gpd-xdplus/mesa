@@ -2047,6 +2047,11 @@ bool pco_ra(pco_shader *shader)
    unsigned opt_temps = rogue_get_optimal_temps(shader->ctx->dev_info);
    bool alloc_max = PCO_DEBUG(RA_SKIP_OPT);
 
+   if (pco_ra_temps) {
+      max_temps = MIN2(max_temps, pco_ra_temps);
+      opt_temps = MIN2(opt_temps, max_temps);
+   }
+
    /* If any vertex input registers are already used, round up to the nearest
     * multiple of 4 as vertex input registers are allocated in blocks of 4.
     *
