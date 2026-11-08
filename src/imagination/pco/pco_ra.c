@@ -100,10 +100,6 @@ typedef struct _pco_ra_ctx {
    pco_ref spill_addr_comps[2];
    pco_ref spill_data;
    pco_ref spill_addr;
-   /* Four temps after the scalar spill registers, reserved at the first
-    * vector spill: a spilled vector is defined and reloaded there. */
-   bool spill_vec_reserved;
-   unsigned spill_vec_base;
    struct set *spilled_vecs; /* SSA index + 1 of each spilled vector. */
    pco_ref spill_addr_data;
 } pco_ra_ctx;
@@ -655,10 +651,12 @@ static void spill_slot_addr(pco_builder *b,
                .exec_cnd = cnd);
 }
 
-/* Spills a vector channel by channel. Component reads reload their channel.
- * A vector read only through components keeps its def and stores each
- * channel right after it; one read whole (up to four channels) is defined
- * and reloaded in the reserved vector temps instead.
+/* A whole vector reload: one burst load per 16 slots. */
+#define SPILL_VEC_BURST 16
+
+/* Spills a vector channel by channel: the def keeps its registers and stores
+ * each channel right after it. Component reads reload their channel; a whole
+ * read reloads every channel into a fresh vector, pinned.
  */
 static void spill_vector(unsigned index,
                          unsigned chans,
@@ -671,8 +669,6 @@ static void spill_vector(unsigned index,
    if (!ctx->spilled_vecs)
       ctx->spilled_vecs = _mesa_set_create_u32_keys(func);
    _mesa_set_add(ctx->spilled_vecs, (void *)(uintptr_t)(index + 1));
-   pco_ref vec =
-      pco_ref_hwreg_vec(ctx->spill_vec_base, PCO_REG_CLASS_TEMP, chans);
 
    /* Reads first, so the stores' own component reads stay as they are. */
    pco_foreach_instr_in_func_safe (instr, func) {
@@ -702,29 +698,38 @@ static void spill_vector(unsigned index,
       if (comp_only)
          continue;
 
-      bool loaded = false;
+      pco_ref vec = pco_ref_null();
       pco_foreach_instr_src_ssa (psrc, instr) {
          if (psrc->val != index)
             continue;
 
-         if (!loaded) {
+         if (pco_ref_is_null(vec)) {
             pco_builder b =
                pco_builder_create(func, pco_cursor_before_instr(instr));
-            for (unsigned k = 0; k < chans; ++k) {
-               spill_slot_addr(&b, ctx, base + k, cnd);
+            unsigned num_parts = DIV_ROUND_UP(chans, SPILL_VEC_BURST);
+            pco_ref parts[DIV_ROUND_UP(32, SPILL_VEC_BURST)];
+            assert(num_parts <= ARRAY_SIZE(parts));
+            vec = pco_ref_new_ssa(func, pco_ref_get_bits(*psrc), chans);
+            for (unsigned p = 0; p < num_parts; ++p) {
+               unsigned n = MIN2(chans - p * SPILL_VEC_BURST, SPILL_VEC_BURST);
+               parts[p] = num_parts == 1
+                             ? vec
+                             : pco_ref_new_ssa(func, pco_ref_get_bits(*psrc), n);
+               spill_slot_addr(&b, ctx, base + p * SPILL_VEC_BURST, cnd);
                pco_ld(&b,
-                      pco_ref_offset(pco_ref_chans(vec, 1), k),
+                      parts[p],
                       pco_ref_drc(PCO_DRC_0),
-                      pco_ref_imm8(1),
+                      pco_ref_imm8(n),
                       ctx->spill_addr,
                       .exec_cnd = cnd,
                       .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
                pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
             }
-            loaded = true;
+            if (num_parts > 1)
+               pco_vec(&b, vec, num_parts, parts, .exec_cnd = cnd);
          }
 
-         pco_ref reload = pco_ref_chans(vec, pco_ref_get_chans(*psrc));
+         pco_ref reload = vec;
          pco_ref_xfer_mods(&reload, psrc, false);
          *psrc = reload;
       }
@@ -742,11 +747,6 @@ static void spill_vector(unsigned index,
             continue;
 
          def = *pdest;
-         if (!comp_only) {
-            pco_ref spilled = vec;
-            pco_ref_xfer_mods(&spilled, pdest, false);
-            *pdest = spilled;
-         }
          found = true;
          break;
       }
@@ -756,16 +756,9 @@ static void spill_vector(unsigned index,
       pco_builder b = pco_builder_create(func, spill_store_cursor(func, instr));
 
       for (unsigned k = 0; k < chans; ++k) {
-         if (comp_only) {
-            pco_ref c = pco_ref_new_ssa32(func);
-            pco_comp(&b, c, def, pco_ref_val16(k));
-            pco_mbyp(&b, ctx->spill_data, c, .exec_cnd = cnd);
-         } else {
-            pco_mbyp(&b,
-                     ctx->spill_data,
-                     pco_ref_offset(pco_ref_chans(vec, 1), k),
-                     .exec_cnd = cnd);
-         }
+         pco_ref c = pco_ref_new_ssa32(func);
+         pco_comp(&b, c, def, pco_ref_val16(k));
+         pco_mbyp(&b, ctx->spill_data, c, .exec_cnd = cnd);
          spill_slot_addr(&b, ctx, base + k, cnd);
          pco_st32(&b,
                   ctx->spill_data,
@@ -1346,21 +1339,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             if (instr->op == PCO_OP_VEC)
                BITSET_SET(vblocked, pdest->val);
          }
-         bool vec_reload = false;
-         pco_foreach_instr_src (psrc, instr) {
-            if (ctx->spill_vec_reserved && pco_ref_is_reg(*psrc) &&
-                pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_TEMP &&
-                pco_ref_get_temp(*psrc) >= ctx->spill_vec_base &&
-                pco_ref_get_temp(*psrc) < ctx->spill_vec_base + 4)
-               vec_reload = true;
-         }
          pco_foreach_instr_src_ssa (psrc, instr) {
             if (pco_ref_get_chans(*psrc) > 1 || instr->op == PCO_OP_COMP)
                ++vuses[psrc->val];
             if (instr->op != PCO_OP_COMP)
                ++vwhole[psrc->val];
-            /* A second spilled vector here would share the reserved temps. */
-            if (vec_reload || instr->op == PCO_OP_VEC)
+            if (instr->op == PCO_OP_VEC)
                BITSET_SET(vblocked, psrc->val);
          }
       }
@@ -1378,6 +1362,17 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                pco_foreach_instr_src_ssa (psrc, instr)
                   BITSET_SET(pinned, psrc->val);
             }
+         }
+
+         /* A whole vector reload, and the vector its parts make. */
+         if (instr->op == PCO_OP_LD &&
+             pco_refs_are_equal(instr->src[2], ctx->spill_addr, true)) {
+            pco_foreach_instr_dest_ssa (pdest, instr)
+               BITSET_SET(pinned, pdest->val);
+         }
+         if (instr->op == PCO_OP_VEC && pco_ref_is_ssa(instr->src[0]) &&
+             BITSET_TEST(pinned, instr->src[0].val)) {
+            BITSET_SET(pinned, instr->dest[0].val);
          }
 
          pco_foreach_instr_src_ssa (psrc, instr) {
@@ -1444,9 +1439,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             unsigned best = ~0;
             float best_score = 0.0f;
             for (unsigned u = 0; u < num_ssas; ++u) {
-               if (vchans[u] < 2 || !vuses[u] ||
-                   (vwhole[u] && vchans[u] > 4) ||
-                   BITSET_TEST(vblocked, u) || BITSET_TEST(comps, u) ||
+               if (vchans[u] < 2 || !vuses[u] || vchans[u] > 32 ||
+                   BITSET_TEST(pinned, u) || BITSET_TEST(vblocked, u) || BITSET_TEST(comps, u) ||
                    _mesa_hash_table_u64_search(overrides, u) ||
                    (ctx->spilled_vecs &&
                     _mesa_set_search(ctx->spilled_vecs,
@@ -1462,12 +1456,6 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
             if (best != ~0) {
                bool comp_only = !vwhole[best];
-               if (!comp_only && !ctx->spill_vec_reserved) {
-                  ctx->spill_vec_reserved = true;
-                  ctx->spill_vec_base = ctx->temp_alloc_offset;
-                  ctx->temp_alloc_offset += 4;
-                  ctx->allocable_temps -= 4;
-               }
                spill_vector(best, vchans[best], comp_only, func, ctx);
                break;
             }
