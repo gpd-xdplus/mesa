@@ -1362,14 +1362,23 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    case nir_texop_tex:
    case nir_texop_txb:
    case nir_texop_txd:
-   case nir_texop_txl:
-      params.sample_components = tex->def.num_components;
+   case nir_texop_txl: {
+      /* Only the channels the shader reads come back from the TPU; trailing
+       * unread channels are neither returned nor given registers.
+       */
+      unsigned read = nir_def_components_read(&tex->def);
+      params.sample_components =
+         read ? MIN2(util_last_bit(read), tex->def.num_components)
+              : tex->def.num_components;
       /* Internal shaders lay out their own shared registers. */
       if (!b->shader->info.internal)
          choose_shared_lod(b, &params, &data->common);
       smp = pco_emit_nir_smp(b, &params);
       result = &smp->def;
+      if (result->num_components < tex->def.num_components)
+         result = nir_pad_vector(b, result, tex->def.num_components);
       break;
+   }
 
    case nir_texop_tg4:
       params.sample_raw = true;
