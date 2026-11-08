@@ -107,6 +107,9 @@ uint64_t pco_debug_print = 0U;
 DEBUG_GET_ONCE_OPTION(pco_skip_passes, "PCO_SKIP_PASSES", "")
 const char *pco_skip_passes = "";
 
+DEBUG_GET_ONCE_NUM_OPTION(pco_ra_temps, "PCO_RA_TEMPS", 0)
+unsigned pco_ra_temps = 0U;
+
 DEBUG_GET_ONCE_OPTION(pco_color, "PCO_COLOR", NULL)
 bool pco_color = false;
 
@@ -116,6 +119,7 @@ static void pco_debug_init_once(void)
    pco_debug = debug_get_option_pco_debug();
    pco_debug_print = debug_get_option_pco_debug_print();
    pco_skip_passes = debug_get_option_pco_skip_passes();
+   pco_ra_temps = debug_get_option_pco_ra_temps();
 
    /* Apps have no stdout: PCO_PRINT_FILE sends the prints to a file. */
    const char *print_file = os_get_option("PCO_PRINT_FILE");
