@@ -15607,7 +15607,13 @@ pvr_stencil_has_self_dependency(const struct pvr_cmd_buffer_state *const state)
    for (uint32_t i = 0; i < current_subpass->input_count; i++) {
       if (input_attachments[i].attachment_idx ==
           current_subpass->depth_stencil_attachment) {
-         return input_attachments[i].aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT;
+         const struct pvr_render_pass_attachment *attachment =
+            &state->render_pass_info.pass
+                ->attachments[current_subpass->depth_stencil_attachment];
+
+         /* A reference's aspect mask does not stop a stencil view's read. */
+         return (input_attachments[i].aspect_mask |
+                 attachment->aspects) & VK_IMAGE_ASPECT_STENCIL_BIT;
       }
    }
 
