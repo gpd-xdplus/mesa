@@ -910,6 +910,8 @@ static bool detach_comp(pco_func *func, pco_instr *comp, pco_instr *vdef)
 #define RA_MAX_DETACH_ROUNDS 32
 /* What a spill reload costs in detach copies: an address, a load, a wait. */
 #define DETACH_COPY_WEIGHT 16.0f
+/* How much a vector's relief per reload must exceed the best scalar's. */
+#define SPILL_VECTOR_MARGIN 2.0f
 
 struct detach_rank {
    float score;
@@ -1840,22 +1842,68 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       unsigned *picks = ralloc_array(ra_regs, unsigned, batch);
       unsigned num_picks = ra_get_best_spill_nodes(ra_graph, picks, batch);
 
-      /* The graph names one node a round; the rest of the batch goes by the
-       * interference each scalar relieves per read, ranked once.
+      /* One ranking: interference relieved per reload, a vector's reloads
+       * counted per channel. The graph names one scalar node a round.
+       * Vectors read whole wait until nothing else is left: their reloads
+       * need contiguous registers and fragment the budget.
        */
       struct spill_rank *ranks =
          ralloc_array(ra_regs, struct spill_rank, num_spillable);
       unsigned num_ranks = 0;
       unsigned next_rank = 0;
+      float best_vec_score = 0.0f;
+      unsigned best_vec = ~0;
+      float last_vec_score = 0.0f;
+      unsigned last_vec = ~0;
       for (unsigned u = 0; u < num_spillable; ++u) {
-         if (BITSET_TEST(pinned, u) || !uses[u])
+         if (BITSET_TEST(pinned, u))
             continue;
 
-         float score = ra_debug_get_spill_benefit(ra_graph, u) / uses[u];
-         if (score > 0.0f)
-            ranks[num_ranks++] = (struct spill_rank){ score, u };
+         if (uses[u]) {
+            float score = ra_debug_get_spill_benefit(ra_graph, u) / uses[u];
+            if (isfinite(score) && score > 0.0f)
+               ranks[num_ranks++] = (struct spill_rank){ score, u };
+         } else if (u < num_ssas && vchans[u] > 1 && vchans[u] <= 32 &&
+                    vuses[u] && !BITSET_TEST(comps, u) &&
+                    !plan_get(&plan, u)) {
+            float benefit = ra_debug_get_spill_benefit(ra_graph, u);
+            float score = benefit / vuses[u];
+            if (isfinite(score) && score > last_vec_score) {
+               last_vec_score = score;
+               last_vec = u;
+            }
+
+            if (vwhole[u])
+               continue;
+
+            score = benefit / (float)(vuses[u] * vchans[u]);
+            if (isfinite(score) && score > best_vec_score) {
+               best_vec_score = score;
+               best_vec = u;
+            }
+         }
       }
       qsort(ranks, num_ranks, sizeof(*ranks), cmp_spill_rank);
+
+      /* A vector goes alone: its spill rewrites its comps and readers. It
+       * must clearly beat the best scalar, or be all that is left.
+       */
+      float best_scalar_score =
+         num_picks ? ra_debug_get_spill_benefit(ra_graph, picks[0]) /
+                        MAX2(uses[picks[0]], 1u)
+         : num_ranks ? ranks[0].score
+                     : 0.0f;
+      bool only_vectors = !num_picks && !num_ranks;
+      if (only_vectors)
+         best_vec = last_vec;
+      if (best_vec != ~0 &&
+          (only_vectors ||
+           best_vec_score > best_scalar_score * SPILL_VECTOR_MARGIN)) {
+         spill_vector(best_vec, vchans[best_vec], !vwhole[best_vec], func, ctx);
+         pco_index(func->parent_shader, false);
+         ralloc_free(ra_regs);
+         return false;
+      }
 
       unsigned *nodes = ralloc_array(ra_regs, unsigned, batch);
       unsigned num_nodes = 0;
@@ -1868,49 +1916,21 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                spill_index = u;
          }
 
-         /* Only vectors left: spill the one relieving most interference per read. */
-         if (spill_index == ~0 && !n) {
-            unsigned best = ~0;
-            float best_score = 0.0f;
-            for (unsigned u = 0; u < num_ssas; ++u) {
-               if (vchans[u] < 2 || !vuses[u] || vchans[u] > 32 ||
-                   BITSET_TEST(pinned, u) || BITSET_TEST(comps, u) ||
-                   plan_get(&plan, u))
-                  continue;
-
-               float score = ra_debug_get_spill_benefit(ra_graph, u) / vuses[u];
-               if (score > best_score) {
-                  best_score = score;
-                  best = u;
-               }
-            }
-
-            if (best != ~0) {
-               bool comp_only = !vwhole[best];
-               spill_vector(best, vchans[best], comp_only, func, ctx);
-               break;
-            }
-         }
-
-         if (spill_index == ~0) {
-            if (n)
-               break;
-
-            fprintf(stderr, "FATAL: Failed to get best spill node.\n");
-            abort();
-         }
-
-         if (spill_index >= num_spillable) {
-            if (n)
-               break;
-
-            fprintf(stderr, "FATAL: Failed to get best spill node.\n");
-            abort();
-         }
+         if (spill_index == ~0 || spill_index >= num_spillable)
+            break;
 
          BITSET_SET(done, spill_index);
          nodes[num_nodes++] = spill_index;
          ra_set_node_spill_cost(ra_graph, spill_index, -1.0f);
+      }
+
+      if (!num_nodes) {
+         unsigned num_pinned = __bitset_count(pinned, BITSET_WORDS(num_spillable));
+         fprintf(stderr,
+                 "FATAL: Failed to get best spill node: nothing left at %u temps "
+                 "(%u of %u values pinned, the rest coalesced or unread).\n",
+                 ctx->allocable_temps, num_pinned, num_spillable);
+         abort();
       }
       spill_batch(nodes, num_nodes, num_ssas, num_vregs, func, ctx);
 
