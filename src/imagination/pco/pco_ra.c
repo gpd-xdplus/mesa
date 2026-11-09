@@ -73,11 +73,13 @@ static int cmp_live_start(const void *a, const void *b, void *data)
 }
 
 /* A vec source or comp result that can share the registers of the vector at
- * the root of its vec nest, at an offset, instead of having its own. */
+ * the root of its vec nest, at an offset, instead of having its own; or the
+ * result of a plain copy, sharing the registers of what it copies. */
 enum coalesce_kind {
    COALESCE_NONE = 0,
    COALESCE_VEC_SRC,
    COALESCE_COMP_DST,
+   COALESCE_COPY,
 };
 
 struct coalesce_cand {
@@ -1085,7 +1087,10 @@ static bool detach_roots(pco_func *func,
          span[c].end = MAX2(span[c].end, end);
       }
 
-      if (cand->kind == COALESCE_VEC_SRC) {
+      if (cand->kind == COALESCE_COPY) {
+         /* Sharing its source's register never holds one longer. */
+         continue;
+      } else if (cand->kind == COALESCE_VEC_SRC) {
          /* Already a copy made for the vec, or too wide to copy at once. */
          if (!claim[v] || chans[v] > 4 ||
              (is_copy(def_instr[v]) && num_uses[v] == 1))
@@ -1278,6 +1283,52 @@ build_coalesce_plan(pco_func *func, struct coalesce_plan *plan, void *mem_ctx)
 
          offset += pco_ref_get_chans(*psrc);
       }
+   }
+
+   /* A plain scalar copy shares its source's register: the copy goes once
+    * allocated. Not a source made by a vec or comp (those are shared the
+    * other way), not a result a vec reads (the vec would take it as its own).
+    */
+   BITSET_WORD *vec_made =
+      rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_ssas));
+   BITSET_WORD *vec_read =
+      rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(num_ssas));
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_VEC || instr->op == PCO_OP_COMP) {
+         pco_foreach_instr_dest_ssa (pdest, instr)
+            BITSET_SET(vec_made, pdest->val);
+      }
+
+      if (instr->op == PCO_OP_VEC) {
+         pco_foreach_instr_src_ssa (psrc, instr)
+            BITSET_SET(vec_read, psrc->val);
+      }
+   }
+
+   pco_foreach_instr_in_func (instr, func) {
+      if (!is_copy(instr) || instr->num_dests != 1 || instr->num_srcs != 1 ||
+          !pco_instr_has_default_exec(instr))
+         continue;
+
+      pco_ref dest = instr->dest[0];
+      pco_ref src = instr->src[0];
+      if (!pco_ref_is_ssa(dest) || !pco_ref_is_ssa(src) ||
+          pco_ref_has_mods_set(dest) || pco_ref_has_mods_set(src) ||
+          pco_ref_get_chans(dest) != 1 || pco_ref_get_chans(src) != 1 ||
+          pco_ref_get_bits(dest) != pco_ref_get_bits(src))
+         continue;
+
+      if (plan_get(plan, dest.val) || plan_get(plan, src.val) ||
+          BITSET_TEST(plan->comps, dest.val) ||
+          BITSET_TEST(plan->comps, src.val) ||
+          BITSET_TEST(vec_made, src.val) || BITSET_TEST(vec_read, dest.val))
+         continue;
+
+      plan->cands[dest.val] = (struct coalesce_cand){
+         .root = src,
+         .offset = 0,
+         .kind = COALESCE_COPY,
+      };
    }
 
    pco_foreach_instr_in_func (instr, func) {
@@ -2258,9 +2309,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
       }
 
-      /* Drop no-ops. */
-      if (instr->op == PCO_OP_MBYP &&
-          (pco_ref_is_ssa(instr->src[0]) || pco_ref_is_vreg(instr->src[0])) &&
+      /* Drop the scalar copies coalesced into their source: temporaries
+       * only, a pixel output copied onto itself is a write-back. */
+      if (is_copy(instr) && instr->num_dests == 1 && instr->num_srcs == 1 &&
+          pco_instr_has_default_exec(instr) &&
+          pco_ref_is_temp(instr->src[0]) &&
+          pco_ref_get_chans(instr->dest[0]) == 1 &&
           pco_refs_are_equal(instr->src[0], instr->dest[0], true)) {
          pco_instr_delete(instr);
       }
