@@ -6626,6 +6626,9 @@ static inline void pvr_cmd_buffer_state_from_render_pass_inheritance(
    state->render_pass_info.framebuffer =
       pvr_framebuffer_from_handle(inheritance_info->framebuffer);
    state->render_pass_info.subpass_idx = inheritance_info->subpass;
+   /* The render the inherited subpass is scheduled in. */
+   state->render_pass_info.current_hw_subpass =
+      pass->hw_setup->subpass_map[inheritance_info->subpass].render;
    state->render_pass_info.isp_userpass =
       pass->subpasses[inheritance_info->subpass].isp_userpass;
 
