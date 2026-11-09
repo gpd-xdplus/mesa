@@ -475,9 +475,16 @@ static bool lower_pfo_load(nir_builder *b,
          for (unsigned u = 0; u < repl->num_components; ++u) {
             const float steps = u == 3 ? 3.0f : 1023.0f;
             nir_def *c = nir_channel(b, repl, u);
-            comps[u] = nir_fmul_imm(b,
-                                    nir_fround_even(b, nir_fmul_imm(b, c, steps)),
-                                    1.0f / steps);
+            nir_def *k = nir_fround_even(b, nir_fmul_imm(b, c, steps));
+            comps[u] = nir_fmul_imm(b, k, 1.0f / steps);
+
+            /* 1023 * (1/1023) lands one ulp under 1.0 on the USC. */
+            if (u != 3) {
+               comps[u] = nir_bcsel(b,
+                                    nir_fge_imm(b, k, steps),
+                                    nir_imm_float(b, 1.0f),
+                                    comps[u]);
+            }
          }
          repl = nir_vec(b, comps, repl->num_components);
          break;
