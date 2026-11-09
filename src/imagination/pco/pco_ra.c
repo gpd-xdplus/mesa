@@ -800,6 +800,22 @@ static void spill_vector(unsigned index,
    }
 }
 
+static inline bool is_block_end_ctrl(const pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_CNDST:
+   case PCO_OP_CNDEF:
+   case PCO_OP_CNDSM:
+   case PCO_OP_CNDLT:
+   case PCO_OP_CNDEND:
+   case PCO_OP_BR:
+      return true;
+
+   default:
+      return false;
+   }
+}
+
 /**
  * \brief Gives a comp result registers of its own: a copy of the channel,
  * read by every reader of the result instead.
@@ -860,7 +876,17 @@ static bool detach_comp(pco_func *func, pco_instr *comp, pco_instr *vdef)
             return false;
       }
 
-      cursor = pco_cursor_after_instr(pco_last_instr(comp->parent_block));
+      /* Before the mask updates and branch that end the block: after them
+       * the copy would run under the next region's mask.
+       */
+      pco_instr *last = pco_last_instr(comp->parent_block);
+      while (last && last != comp && is_block_end_ctrl(last))
+         last = pco_prev_instr(last);
+
+      if (!last || last == comp)
+         return false;
+
+      cursor = pco_cursor_after_instr(last);
    }
 
    pco_builder b = pco_builder_create(func, cursor);
