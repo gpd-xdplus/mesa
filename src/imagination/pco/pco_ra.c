@@ -120,6 +120,9 @@ typedef struct _pco_ra_ctx {
    unsigned temp_alloc_offset;
    unsigned spill_rounds;
    unsigned detach_rounds;
+   /* Copies detached at the optimal budget, undone if it still fails. */
+   struct util_dynarray *detach_log;
+   bool retry_optimal;
    unsigned peak_live; /* Most values live at once, a lower bound on pressure. */
    unsigned spilled_temps;
 
@@ -823,9 +826,13 @@ static inline bool is_block_end_ctrl(const pco_instr *instr)
  * \param[in,out] func PCO function.
  * \param[in] comp Comp instruction.
  * \param[in] vdef Instruction defining the vector.
+ * \param[in,out] log Inserted copies, or NULL.
  * \return True if the copy was inserted.
  */
-static bool detach_comp(pco_func *func, pco_instr *comp, pco_instr *vdef)
+static bool detach_comp(pco_func *func,
+                        pco_instr *comp,
+                        pco_instr *vdef,
+                        struct util_dynarray *log)
 {
    /* Copy right before the first reader in this block: past the wait. */
    pco_ref d = comp->dest[0];
@@ -892,6 +899,8 @@ static bool detach_comp(pco_func *func, pco_instr *comp, pco_instr *vdef)
    pco_builder b = pco_builder_create(func, cursor);
    pco_ref copy = pco_ref_new_ssa(func, pco_ref_get_bits(d), 1);
    pco_instr *mov = pco_mov(&b, copy, pco_ref_chans(d, 1));
+   if (log)
+      util_dynarray_append(log, mov);
 
    pco_foreach_instr_in_func (it, func) {
       if (it == mov)
@@ -908,6 +917,9 @@ static bool detach_comp(pco_func *func, pco_instr *comp, pco_instr *vdef)
 
 /* Rounds that detach coalesced values before spilling takes over. */
 #define RA_MAX_DETACH_ROUNDS 32
+/* Detach rounds at the optimal budget, and how far over it they start. */
+#define RA_MAX_TIGHTEN_ROUNDS 8
+#define RA_TIGHTEN_MARGIN 16
 /* What a spill reload costs in detach copies: an address, a load, a wait. */
 #define DETACH_COPY_WEIGHT 16.0f
 /* How much a vector's relief per reload must exceed the best scalar's. */
@@ -936,7 +948,10 @@ static inline bool is_copy(const pco_instr *instr)
 /* Gives a vec source registers of its own: a copy right before the vec
  * takes its place there, so the source is no longer held in the vector.
  */
-static void detach_vec_src(pco_func *func, pco_instr *vec, unsigned ssa)
+static void detach_vec_src(pco_func *func,
+                           pco_instr *vec,
+                           unsigned ssa,
+                           struct util_dynarray *log)
 {
    pco_foreach_instr_src_ssa (psrc, vec) {
       if (psrc->val != ssa)
@@ -944,13 +959,36 @@ static void detach_vec_src(pco_func *func, pco_instr *vec, unsigned ssa)
 
       pco_builder b = pco_builder_create(func, pco_cursor_before_instr(vec));
       pco_ref copy = pco_ref_new_ssa_clone(func, *psrc);
-      pco_mbyp(&b,
-               copy,
-               *psrc,
-               .exec_cnd = pco_instr_get_exec_cnd(vec),
-               .rpt = pco_ref_get_chans(*psrc));
+      pco_instr *mbyp = pco_mbyp(&b,
+                                 copy,
+                                 *psrc,
+                                 .exec_cnd = pco_instr_get_exec_cnd(vec),
+                                 .rpt = pco_ref_get_chans(*psrc));
+      if (log)
+         util_dynarray_append(log, mbyp);
+
       *psrc = copy;
       return;
+   }
+}
+
+/* Removes logged detach copies, newest first: their readers read the
+ * copied value again. */
+static void undo_detaches(pco_func *func, struct util_dynarray *log)
+{
+   while (util_dynarray_num_elements(log, pco_instr *)) {
+      pco_instr *copy = util_dynarray_pop(log, pco_instr *);
+      unsigned from = copy->dest[0].val;
+      unsigned to = copy->src[0].val;
+
+      pco_foreach_instr_in_func (it, func) {
+         pco_foreach_instr_src_ssa (psrc, it) {
+            if (psrc->val == from)
+               psrc->val = to;
+         }
+      }
+
+      pco_instr_delete(copy);
    }
 }
 
@@ -1175,11 +1213,14 @@ static bool detach_roots(pco_func *func,
    util_dynarray_foreach (&picks, unsigned, pv) {
       const struct coalesce_cand *cand = plan_get(plan, *pv);
       if (cand->kind == COALESCE_VEC_SRC) {
-         detach_vec_src(func, claim[*pv], *pv);
+         detach_vec_src(func, claim[*pv], *pv, ctx->detach_log);
          progress = true;
       } else {
          pco_instr *comp = def_instr[*pv];
-         progress |= detach_comp(func, comp, def_instr[comp->src[0].val]);
+         progress |= detach_comp(func,
+                                 comp,
+                                 def_instr[comp->src[0].val],
+                                 ctx->detach_log);
       }
    }
 
@@ -1643,7 +1684,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          peak = MAX2(peak, count);
       }
 
-      if (peak > ctx->allocable_temps + ctx->allocable_vtxins) {
+      unsigned margin = ctx->detach_log ? RA_TIGHTEN_MARGIN : 0;
+      if (peak > ctx->allocable_temps + ctx->allocable_vtxins + margin) {
          ctx->peak_live = peak;
          ralloc_free(ra_regs);
          return false;
@@ -1705,13 +1747,22 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
    /* More values live at once than registers: the optimal budget cannot fit. */
    if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !force_spill &&
-       ctx->peak_live > ctx->allocable_temps + ctx->allocable_vtxins) {
+       ctx->peak_live > ctx->allocable_temps + ctx->allocable_vtxins +
+                           (ctx->detach_log ? RA_TIGHTEN_MARGIN : 0)) {
       ralloc_free(ra_regs);
       return false;
    }
 
    bool allocated = ra_allocate(ra_graph);
    if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !allocated && !force_spill) {
+      /* Detaching may fit the optimal budget; the caller undoes it if not. */
+      if (ctx->detach_log && ctx->detach_rounds < RA_MAX_TIGHTEN_ROUNDS &&
+          detach_roots(func, ctx, &plan, ra_graph, live_ranges, num_vars,
+                       ctx->allocable_temps + ctx->allocable_vtxins)) {
+         ctx->retry_optimal = true;
+         pco_index(func->parent_shader, false);
+      }
+
       ralloc_free(ra_regs);
       return false;
    }
@@ -2379,7 +2430,7 @@ static bool split_long_comps(pco_func *func)
       if (from > to || near[to + 1] == near[from])
          continue;
 
-      if (!detach_comp(func, comp, vdef))
+      if (!detach_comp(func, comp, vdef, NULL))
          continue;
 
       progress = true;
@@ -2491,16 +2542,31 @@ bool pco_ra(pco_shader *shader)
          ctx.allocable_temps = max_temps;
       }
       progress |= preproc_vecs(func);
+      struct util_dynarray detach_log;
+      util_dynarray_init(&detach_log, NULL);
+      ctx.detach_log =
+         ctx.state == PCO_RA_CTX_STATE_OPTIMAL ? &detach_log : NULL;
+      ctx.detach_rounds = 0;
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
+         ctx.retry_optimal = false;
          progress |= pco_ra_func(func, &ctx);
-         if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
+         if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL && !ctx.retry_optimal) {
             /* Fallback to maximum temp allocation in case optimal allocation
-             * fails
+             * fails, without the copies detached for it.
              */
+            if (util_dynarray_num_elements(&detach_log, pco_instr *)) {
+               undo_detaches(func, &detach_log);
+               pco_index(shader, false);
+            }
+
+            ctx.detach_log = NULL;
+            ctx.detach_rounds = 0;
             ctx.allocable_temps = max_temps;
             ctx.state = PCO_RA_CTX_STATE_MAXIMUM;
          }
       }
+      ctx.detach_log = NULL;
+      util_dynarray_fini(&detach_log);
       shader->data.common.temps = MAX2(shader->data.common.temps, func->temps);
       shader->data.common.vtxins =
          MAX2(shader->data.common.vtxins, func->vtxins);
