@@ -1736,9 +1736,17 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (pco_instr_get_rpt(instr) < 2)
          continue;
 
+      /* A coalesced value is placed by its root, not by its own node. */
       pco_foreach_instr_dest_ssa (pdest, instr) {
+         const struct coalesce_cand *dest_cand = plan_get(&plan, pdest->val);
+         unsigned dest_node = dest_cand ? dest_cand->root.val : pdest->val;
+
          pco_foreach_instr_src_ssa (psrc, instr) {
-            ra_add_node_interference(ra_graph, pdest->val, psrc->val);
+            const struct coalesce_cand *src_cand = plan_get(&plan, psrc->val);
+            unsigned src_node = src_cand ? src_cand->root.val : psrc->val;
+
+            if (dest_node != src_node)
+               ra_add_node_interference(ra_graph, dest_node, src_node);
          }
       }
    }
@@ -2225,6 +2233,29 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             psrc->reg_class = PCO_REG_CLASS_VTXIN;
             psrc->val = val - ctx->allocable_temps;
          }
+      }
+
+      /* A repeat copies upwards one register at a time: a destination
+       * starting inside the source would read what it has just written.
+       */
+      if (instr->op == PCO_OP_MBYP && pco_instr_get_rpt(instr) > 1 &&
+          pco_ref_is_reg(instr->src[0]) && pco_ref_is_reg(instr->dest[0]) &&
+          pco_ref_get_reg_class(instr->src[0]) ==
+             pco_ref_get_reg_class(instr->dest[0]) &&
+          instr->dest[0].val > instr->src[0].val &&
+          instr->dest[0].val < instr->src[0].val + pco_instr_get_rpt(instr)) {
+         pco_builder b =
+            pco_builder_create(func, pco_cursor_before_instr(instr));
+
+         for (unsigned u = pco_instr_get_rpt(instr); u--;) {
+            pco_mbyp(&b,
+                     pco_ref_offset(pco_ref_chans(instr->dest[0], 1), u),
+                     pco_ref_offset(pco_ref_chans(instr->src[0], 1), u),
+                     .exec_cnd = pco_instr_get_exec_cnd(instr));
+         }
+
+         pco_instr_delete(instr);
+         continue;
       }
 
       /* Drop no-ops. */
