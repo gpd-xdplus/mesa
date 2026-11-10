@@ -7633,21 +7633,31 @@ static VkResult pvr_setup_descriptor_mappings_for(
       buffer++;
    }
 
-   if (data->common.lod_consts.range.count) {
-      const pco_lod_const_data *consts = &data->common.lod_consts;
-      struct pvr_suballoc_bo *lod_consts_bo;
+   if (data->common.lod_consts.range.count + data->common.imm_consts.used) {
+      /* One table: the LOD constants, then the immediates behind them. */
+      const pco_lod_const_data *lods = &data->common.lod_consts;
+      const pco_imm_const_data *imms = &data->common.imm_consts;
+      uint32_t vals[PCO_MAX_LOD_CONSTS + PCO_MAX_IMM_CONSTS];
+      const unsigned count = lods->range.count + imms->used;
+      struct pvr_suballoc_bo *consts_bo;
 
-      result = pvr_arch_cmd_buffer_upload_general(
-         cmd_buffer,
-         consts->vals,
-         consts->range.count * sizeof(*consts->vals),
-         &lod_consts_bo);
+      assert(!lods->range.count || !imms->used ||
+             imms->range.start == lods->range.start + lods->range.count);
+
+      memcpy(vals, lods->vals, lods->range.count * sizeof(*vals));
+      memcpy(&vals[lods->range.count], imms->vals, imms->used * sizeof(*vals));
+
+      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
+                                                  vals,
+                                                  count * sizeof(*vals),
+                                                  &consts_bo);
       if (result != VK_SUCCESS)
          return result;
 
-      args.buffer[buffer].addr = lod_consts_bo->dev_addr.addr;
-      args.buffer[buffer].start = consts->range.start;
-      args.buffer[buffer].count = consts->range.count;
+      args.buffer[buffer].addr = consts_bo->dev_addr.addr;
+      args.buffer[buffer].start =
+         lods->range.count ? lods->range.start : imms->range.start;
+      args.buffer[buffer].count = count;
       buffer++;
    }
 
