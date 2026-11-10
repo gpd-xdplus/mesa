@@ -3046,7 +3046,7 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
  */
 static void reserve_imm_consts(nir_shader *nir, pco_common_data *common)
 {
-   unsigned max = debug_get_num_option("PCO_IMM_CONSTS", 48);
+   unsigned max = debug_get_num_option("PCO_IMM_CONSTS", PCO_MAX_IMM_CONSTS);
    max = MIN2(max, PCO_MAX_IMM_CONSTS);
 
    uint32_t vals[PCO_MAX_IMM_CONSTS];
