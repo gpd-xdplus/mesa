@@ -245,6 +245,14 @@ static inline unsigned process_coords(nir_builder *b,
                          ? nir_f2i32_rtne(b, *float_array_index)
                          : nir_channel(b, *int_coords, num_comps - 1);
 
+   /* A layer converted from a signed integer: use the integer. */
+   if (coords_are_float) {
+      nir_scalar layer = nir_scalar_resolved(coords, num_comps - 1);
+      if (nir_scalar_is_alu(layer) && nir_scalar_alu_op(layer) == nir_op_i2f32)
+         *int_array_index =
+            nir_mov_scalar(b, nir_scalar_chase_alu_src(layer, 0));
+   }
+
    *float_coords = nir_trim_vector(b, *float_coords, num_comps - 1);
    *int_coords = nir_trim_vector(b, *int_coords, num_comps - 1);
 
