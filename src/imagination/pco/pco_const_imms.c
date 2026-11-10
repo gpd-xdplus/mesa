@@ -212,3 +212,167 @@ bool pco_const_imms(pco_shader *shader)
 
    return progress;
 }
+
+/**
+ * \brief Whether an immediate is available as a constant register.
+ *
+ * \param[in] imm The immediate.
+ * \return True if a constant register holds it.
+ */
+bool pco_imm_has_const_reg(uint32_t imm)
+{
+   return constreg_lookup(imm) != NULL;
+}
+
+struct shared_imm {
+   uint32_t val;
+   unsigned weight;
+};
+
+static int shared_imm_cmp(const void *lhs, const void *rhs)
+{
+   const struct shared_imm *l = lhs;
+   const struct shared_imm *r = rhs;
+
+   if (l->weight != r->weight)
+      return l->weight > r->weight ? -1 : 1;
+
+   return l->val < r->val ? -1 : l->val > r->val;
+}
+
+/* Operands of the pseudo-instructions expanded after register allocation
+ * must stay temporaries: nothing legalizes what they expand to.
+ */
+static BITSET_WORD *late_pseudo_srcs(pco_func *func)
+{
+   BITSET_WORD *pinned = rzalloc_array(NULL, BITSET_WORD,
+                                       BITSET_WORDS(func->next_ssa));
+
+   pco_foreach_instr_in_func (instr, func) {
+      switch (instr->op) {
+      case PCO_OP_DYNIDX:
+      case PCO_OP_SMP_DYNIDX:
+      case PCO_OP_SMP_WRT_DYNIDX:
+      case PCO_OP_MOV_OFFSET:
+      case PCO_OP_OP_ATOMIC_OFFSET:
+         pco_foreach_instr_src_ssa (psrc, instr)
+            BITSET_SET(pinned, psrc->val);
+         break;
+
+      default:
+         break;
+      }
+   }
+
+   return pinned;
+}
+
+static bool is_shareable_movi(pco_instr *instr, const BITSET_WORD *pinned)
+{
+   return instr->op == PCO_OP_MOVI32 && pco_instr_has_default_exec(instr) &&
+          pco_ref_is_ssa(instr->dest[0]) &&
+          pco_ref_is_scalar(instr->dest[0]) &&
+          !BITSET_TEST(pinned, instr->dest[0].val);
+}
+
+static bool block_in_loop(const pco_block *block)
+{
+   for (const pco_cf_node *node = block->cf_node.parent; node;
+        node = node->parent) {
+      if (node->type == PCO_CF_NODE_TYPE_LOOP)
+         return true;
+   }
+
+   return false;
+}
+
+/**
+ * \brief Reads the immediates left without a constant register from the
+ * shared registers reserved for them, those in loops first.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_shared_imms(pco_shader *shader)
+{
+   pco_imm_const_data *consts = &shader->data.common.imm_consts;
+   if (!consts->placed || !consts->range.count)
+      return false;
+
+   struct util_dynarray imms = UTIL_DYNARRAY_INIT;
+   pco_foreach_func_in_shader (func, shader) {
+      BITSET_WORD *pinned = late_pseudo_srcs(func);
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (!is_shareable_movi(instr, pinned))
+            continue;
+
+         uint32_t val = pco_ref_get_imm(instr->src[0]);
+         unsigned weight = block_in_loop(instr->parent_block) ? 16 : 1;
+
+         bool found = false;
+         util_dynarray_foreach (&imms, struct shared_imm, imm) {
+            if (imm->val != val)
+               continue;
+
+            imm->weight += weight;
+            found = true;
+            break;
+         }
+
+         if (!found) {
+            struct shared_imm imm = { .val = val, .weight = weight };
+            util_dynarray_append(&imms, imm);
+         }
+      }
+
+      ralloc_free(pinned);
+   }
+
+   unsigned num_imms = util_dynarray_num_elements(&imms, struct shared_imm);
+   if (num_imms)
+      qsort(imms.data, num_imms, sizeof(struct shared_imm), shared_imm_cmp);
+
+   assert(!consts->used);
+   util_dynarray_foreach (&imms, struct shared_imm, imm) {
+      if (consts->used == consts->range.count)
+         break;
+
+      consts->vals[consts->used++] = imm->val;
+   }
+
+   util_dynarray_fini(&imms);
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      BITSET_WORD *pinned = late_pseudo_srcs(func);
+
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (!is_shareable_movi(instr, pinned))
+            continue;
+
+         uint32_t val = pco_ref_get_imm(instr->src[0]);
+         unsigned slot;
+         for (slot = 0; slot < consts->used; ++slot)
+            if (consts->vals[slot] == val)
+               break;
+
+         if (slot == consts->used)
+            continue;
+
+         pco_builder b =
+            pco_builder_create(func, pco_cursor_before_instr(instr));
+         pco_mov(&b,
+                 instr->dest[0],
+                 pco_ref_hwreg(consts->range.start + slot,
+                               PCO_REG_CLASS_SHARED));
+
+         pco_instr_delete(instr);
+         progress = true;
+      }
+
+      ralloc_free(pinned);
+   }
+
+   return progress;
+}

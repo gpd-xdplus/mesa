@@ -3040,6 +3040,60 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
+/* Reserves a shared register for each distinct 32-bit constant an ALU
+ * instruction reads that has no constant register; the driver places them.
+ * PCO_IMM_CONSTS caps the count (0: none).
+ */
+static void reserve_imm_consts(nir_shader *nir, pco_common_data *common)
+{
+   unsigned max = debug_get_num_option("PCO_IMM_CONSTS", 48);
+   max = MIN2(max, PCO_MAX_IMM_CONSTS);
+
+   uint32_t vals[PCO_MAX_IMM_CONSTS];
+   unsigned count = 0;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_load_const)
+               continue;
+
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            if (lc->def.bit_size != 32)
+               continue;
+
+            bool alu_use = false;
+            nir_foreach_use (src, &lc->def) {
+               if (nir_src_use_instr(src)->type == nir_instr_type_alu) {
+                  alu_use = true;
+                  break;
+               }
+            }
+
+            if (!alu_use)
+               continue;
+
+            for (unsigned c = 0; c < lc->def.num_components; ++c) {
+               uint32_t val = lc->value[c].u32;
+               if (pco_imm_has_const_reg(val))
+                  continue;
+
+               unsigned u;
+               for (u = 0; u < count; ++u)
+                  if (vals[u] == val)
+                     break;
+
+               if (u == count && count < max)
+                  vals[count++] = val;
+            }
+         }
+      }
+   }
+
+   common->imm_consts.range.count = count;
+   common->imm_consts.used = 0;
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
@@ -3098,6 +3152,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                                    remat_load_const,
                                    nir_metadata_none,
                                    NULL);
+
+      reserve_imm_consts(nir, &data->common);
    }
 
    /* Re-index everything. */

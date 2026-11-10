@@ -235,6 +235,16 @@ typedef struct _pco_lod_const_data {
    uint32_t vals[PCO_MAX_LOD_CONSTS];
 } pco_lod_const_data;
 
+#define PCO_MAX_IMM_CONSTS 64U
+
+/** PCO immediates held in shared registers. */
+typedef struct _pco_imm_const_data {
+   pco_range range; /** Reserved registers, directly after the LOD ones. */
+   bool placed; /** The driver gave the range its registers. */
+   unsigned used;
+   uint32_t vals[PCO_MAX_IMM_CONSTS];
+} pco_imm_const_data;
+
 #define PCO_MAX_PROMOTED_UBOS 8U
 #define PCO_MAX_PROMOTED_UBO_DWORDS 512U
 
@@ -274,6 +284,9 @@ typedef struct _pco_common_data {
 
    /* Constant sample LODs and biases, loaded into shared registers. */
    pco_lod_const_data lod_consts;
+
+   /* Immediates with no constant register, loaded into shared registers. */
+   pco_imm_const_data imm_consts;
 
    unsigned temps; /** Number of allocated temp registers. */
    unsigned vtxins; /** Number of allocated vertex input registers. */
