@@ -42,6 +42,15 @@ typedef struct _trans_ctx {
 
    nir_fp_analysis_state fp_state; /** Float class analysis. */
    nir_function_impl *fp_impl; /** Function fp_state belongs to. */
+
+   /** Buffer addresses up to the variable part of an offset, for reuse. */
+   struct {
+      unsigned sh_index;
+      const nir_def *var;
+      nir_block *block;
+      pco_ref addr[2];
+   } buf_addrs[16];
+   unsigned num_buf_addrs;
 } trans_ctx;
 
 /* Forward declarations. */
@@ -1312,6 +1321,106 @@ find_promoted_ubo(const pco_common_data *common,
    return NULL;
 }
 
+/* A buffer's base, plus the variable part of a load's offset if it has one,
+ * plus the descriptor's dynamic offset: loads of the fields of one array
+ * element share it and add only their constant.
+ */
+static bool buffer_addr_upto_const(trans_ctx *tctx,
+                                   nir_intrinsic_instr *intr,
+                                   unsigned sh_index,
+                                   pco_ref addr[2],
+                                   uint32_t *const_offset)
+{
+   nir_block *block = intr->instr.block;
+   const nir_def *var = NULL;
+   *const_offset = 0;
+
+   if (nir_src_is_const(intr->src[1])) {
+      *const_offset = nir_src_as_uint(intr->src[1]);
+   } else {
+      nir_scalar offset = nir_scalar_resolved(intr->src[1].ssa, 0);
+      nir_scalar lhs = offset;
+      if (nir_scalar_is_alu(offset) &&
+          nir_scalar_alu_op(offset) == nir_op_iadd) {
+         nir_scalar rhs = nir_scalar_chase_alu_src(offset, 1);
+         lhs = nir_scalar_chase_alu_src(offset, 0);
+         if (nir_scalar_is_const(lhs)) {
+            nir_scalar tmp = lhs;
+            lhs = rhs;
+            rhs = tmp;
+         }
+
+         if (nir_scalar_is_const(rhs))
+            *const_offset = nir_scalar_as_uint(rhs);
+         else
+            lhs = offset;
+      }
+
+      if (lhs.def->num_components != 1 || lhs.def->bit_size != 32)
+         return false;
+
+      var = lhs.def;
+   }
+
+   unsigned slot = tctx->num_buf_addrs;
+   for (unsigned u = 0; u < tctx->num_buf_addrs; ++u) {
+      if (tctx->buf_addrs[u].sh_index != sh_index ||
+          tctx->buf_addrs[u].var != var)
+         continue;
+
+      if (nir_block_dominates(tctx->buf_addrs[u].block, block)) {
+         addr[0] = tctx->buf_addrs[u].addr[0];
+         addr[1] = tctx->buf_addrs[u].addr[1];
+         return true;
+      }
+
+      slot = u;
+      break;
+   }
+
+   if (slot == ARRAY_SIZE(tctx->buf_addrs))
+      return false;
+
+   pco_ref base_addr[2];
+   pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
+
+   if (var) {
+      pco_ref var_addr[2];
+      pco_ref_new_ssa_addr_comps(tctx->func, var_addr);
+      pco_add64_32(&tctx->b,
+                   var_addr[0],
+                   var_addr[1],
+                   base_addr[0],
+                   base_addr[1],
+                   pco_ref_nir_def_t(var, tctx),
+                   pco_ref_null(),
+                   .s = true);
+
+      base_addr[0] = var_addr[0];
+      base_addr[1] = var_addr[1];
+   }
+
+   pco_ref_new_ssa_addr_comps(tctx->func, addr);
+   pco_add64_32(&tctx->b,
+                addr[0],
+                addr[1],
+                base_addr[0],
+                base_addr[1],
+                pco_ref_offset(pco_ref_hwreg(sh_index, PCO_REG_CLASS_SHARED), 3),
+                pco_ref_null(),
+                .s = true);
+
+   tctx->buf_addrs[slot].sh_index = sh_index;
+   tctx->buf_addrs[slot].var = var;
+   tctx->buf_addrs[slot].block = block;
+   tctx->buf_addrs[slot].addr[0] = addr[0];
+   tctx->buf_addrs[slot].addr[1] = addr[1];
+   if (slot == tctx->num_buf_addrs)
+      ++tctx->num_buf_addrs;
+
+   return true;
+}
+
 static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                     nir_intrinsic_instr *intr,
                                     pco_ref dest,
@@ -1397,6 +1506,37 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    }
 
    pco_ref base_addr[2];
+   uint32_t const_offset;
+   if (!is_dynidx &&
+       buffer_addr_upto_const(tctx, intr, sh_index, base_addr, &const_offset)) {
+      pco_ref addr_comps[2] = { base_addr[0], base_addr[1] };
+
+      if (const_offset) {
+         pco_ref const_offset_ref = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, const_offset_ref, pco_ref_imm32(const_offset));
+
+         pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
+         pco_add64_32(&tctx->b,
+                      addr_comps[0],
+                      addr_comps[1],
+                      base_addr[0],
+                      base_addr[1],
+                      const_offset_ref,
+                      pco_ref_null(),
+                      .s = true);
+      }
+
+      pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
+      pco_vec(&tctx->b, addr, ARRAY_SIZE(addr_comps), addr_comps);
+
+      return pco_ld(&tctx->b,
+                    dest,
+                    pco_ref_drc(PCO_DRC_0),
+                    pco_ref_imm8(chans),
+                    addr,
+                    .mcu_cache_mode_ld = get_ld_cache_mode(intr, tctx));
+   }
+
    pco_ref_hwreg_addr_comps(sh_index, PCO_REG_CLASS_SHARED, base_addr);
 
    if (is_dynidx) {
@@ -4903,6 +5043,9 @@ static pco_func *trans_func(trans_ctx *tctx, nir_function_impl *impl)
 
    func->name = ralloc_strdup(func, nfunc->name);
    func->next_ssa = impl->ssa_alloc;
+
+   nir_metadata_require(impl, nir_metadata_dominance);
+   tctx->num_buf_addrs = 0;
 
    /* TODO: Function parameter support. */
    assert(func->num_params == 0 && func->params == NULL);
