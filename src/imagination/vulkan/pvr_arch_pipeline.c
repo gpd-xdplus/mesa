@@ -2261,6 +2261,20 @@ static void pvr_setup_descriptors(pco_data *data,
       data->common.shareds += data->common.lod_consts.range.count;
    }
 
+   /* Immediates directly after: only as far as an operand reaches without
+    * an index register.
+    */
+   if (data->common.imm_consts.range.count > 0) {
+      unsigned room = data->common.shareds < 256 ? 256 - data->common.shareds
+                                                 : 0;
+
+      data->common.imm_consts.placed = true;
+      data->common.imm_consts.range.start = data->common.shareds;
+      data->common.imm_consts.range.count =
+         MIN2(data->common.imm_consts.range.count, room);
+      data->common.shareds += data->common.imm_consts.range.count;
+   }
+
    if (data->common.uses.point_sampler) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
       /* Two states: the plain one, then one with the LOD pinned at zero. */
