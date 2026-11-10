@@ -147,6 +147,67 @@ static inline void set_body_exec_cnd(struct list_head *body,
    }
 }
 
+/* Sets p0 for an if. A condition compared in the block right before the if
+ * is compared again straight into p0 (true: p0 holds the condition); any
+ * other is tested for zero (false: p0 holds its inverse).
+ */
+static bool emit_if_pred(pco_builder *b, pco_if *pif)
+{
+   /* The sibling before the if, not the traversal order's previous node. */
+   struct list_head *siblings = pco_parent_cf_node_head(&pif->cf_node);
+   pco_cf_node *prev =
+      &pif->cf_node != pco_cf_node_head(siblings)
+         ? list_entry(pif->cf_node.link.prev, pco_cf_node, link)
+         : NULL;
+   pco_ref cond = pif->cond;
+   bool inverted = false;
+
+   if (prev && prev->type == PCO_CF_NODE_TYPE_BLOCK && pco_ref_is_ssa(cond) &&
+       !PCO_DEBUG(NO_PRED_CMP)) {
+      pco_block *block = pco_cf_node_as_block(prev);
+
+      pco_foreach_instr_in_block_rev (instr, block) {
+         if (instr->num_dests < 1 || !pco_ref_is_ssa(instr->dest[0]) ||
+             instr->dest[0].val != cond.val)
+            continue;
+
+         if (!pco_instr_has_default_exec(instr))
+            break;
+
+         /* A not: look for what it inverts. */
+         if (instr->op == PCO_OP_LOGICAL &&
+             pco_instr_get_logiop(instr) == PCO_LOGIOP_XNOR &&
+             pco_ref_is_ssa(instr->src[1]) &&
+             pco_refs_are_equal(instr->src[3], pco_zero, true)) {
+            cond = instr->src[1];
+            inverted = !inverted;
+            continue;
+         }
+
+         if (instr->op != PCO_OP_BCMP)
+            break;
+
+         pco_pcmp(b,
+                  pco_ref_null(),
+                  pco_ref_pred(PCO_PRED_P0),
+                  instr->src[0],
+                  instr->src[1],
+                  .tst_op_main = pco_instr_get_tst_op_main(instr),
+                  .tst_type_main = pco_instr_get_tst_type_main(instr));
+
+         return !inverted;
+      }
+   }
+
+   pco_tstz(b,
+            pco_ref_null(),
+            pco_ref_pred(PCO_PRED_P0),
+            pif->cond,
+            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+
+   return false;
+}
+
 static inline void
 lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
 {
@@ -158,12 +219,7 @@ lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
    /* Setup the prologue. */
    pco_builder b = pco_builder_create(func, pco_cursor_after_block(prologue));
 
-   /* TODO: see if the cond producer can set p0 directly. */
-   pco_tstz(&b,
-            pco_ref_null(),
-            pco_ref_pred(PCO_PRED_P0),
-            pif->cond,
-            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   invert_cond ^= emit_if_pred(&b, pif);
 
    set_body_exec_cnd(&pif->then_body,
                      invert_cond ? PCO_EXEC_CND_E1_Z1 : PCO_EXEC_CND_E1_Z0);
@@ -198,12 +254,7 @@ lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
    pco_builder b = pco_builder_create(func, pco_cursor_after_block(prologue));
    pco_ref emc = pco_emc_ref(func, &b);
 
-   /* TODO: see if the cond producer can set p0 directly. */
-   pco_tstz(&b,
-            pco_ref_null(),
-            pco_ref_pred(PCO_PRED_P0),
-            pif->cond,
-            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   invert_cond ^= emit_if_pred(&b, pif);
 
    pco_cndst(&b,
              pco_ref_pred(PCO_PRED_PE),
