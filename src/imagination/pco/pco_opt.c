@@ -1482,6 +1482,31 @@ bool pco_opt_fuse_sel(pco_shader *shader)
             defs[instr->dest[0].val] = instr;
       }
 
+      /* A select on "integer != 0" tests for zero itself: test the integer. */
+      pco_foreach_instr_in_func (sel, func) {
+         if (sel->op != PCO_OP_BCSEL || !pco_ref_is_ssa(sel->src[0]))
+            continue;
+
+         pco_instr *cmp = defs[sel->src[0].val];
+         if (!cmp || cmp->op != PCO_OP_BCMP ||
+             !pco_instr_has_default_exec(cmp) ||
+             pco_instr_get_tst_op_main(cmp) != PCO_TST_OP_MAIN_NOTEQUAL ||
+             (pco_instr_get_tst_type_main(cmp) != PCO_TST_TYPE_MAIN_S32 &&
+              pco_instr_get_tst_type_main(cmp) != PCO_TST_TYPE_MAIN_U32))
+            continue;
+
+         pco_ref val = cmp->src[0];
+         if (!pco_ref_is_ssa(val) || pco_ref_has_mods_set(val) ||
+             pco_ref_get_chans(val) != 1 || pco_ref_get_bits(val) != 32 ||
+             !pco_refs_are_equal(cmp->src[1], pco_zero, true))
+            continue;
+
+         --uses[sel->src[0].val];
+         ++uses[val.val];
+         sel->src[0] = val;
+         progress = true;
+      }
+
       pco_foreach_instr_in_func_safe (sel, func) {
          /* Source indices: phase 0 candidate, phase 1 candidate, pass-through. */
          int p0 = -1, p1 = -1, extra = -1;
