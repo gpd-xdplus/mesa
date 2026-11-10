@@ -1820,3 +1820,118 @@ bool pco_opt_pair_alu(pco_shader *shader)
 
    return progress;
 }
+
+/* One index register of one function: every write a constant set-up, every
+ * indexed operand within reach of the lowest of them.
+ */
+static bool hoist_idx_setups(pco_func *func, unsigned num)
+{
+   struct idx_use {
+      pco_ref *ref;
+      unsigned abs;
+   };
+
+   struct util_dynarray uses = UTIL_DYNARRAY_INIT;
+   struct util_dynarray setups = UTIL_DYNARRAY_INIT;
+   unsigned base = ~0u;
+   bool ok = true;
+
+   pco_foreach_block_in_func (block, func) {
+      bool have_cur = false;
+      unsigned cur = 0;
+
+      pco_foreach_instr_in_block (instr, block) {
+         pco_foreach_instr_src (psrc, instr) {
+            if (!pco_ref_is_idx_reg(*psrc) || psrc->idx_reg.num != num)
+               continue;
+
+            if (pco_ref_is_self_idx_reg(*psrc) || !have_cur) {
+               ok = false;
+               continue;
+            }
+
+            struct idx_use use = { psrc, cur + psrc->idx_reg.offset };
+            util_dynarray_append(&uses, use);
+         }
+
+         pco_foreach_instr_dest (pdest, instr) {
+            if (!pco_ref_is_idx_reg(*pdest) || pdest->idx_reg.num != num)
+               continue;
+
+            if (!pco_ref_is_self_idx_reg(*pdest)) {
+               if (!have_cur) {
+                  ok = false;
+                  continue;
+               }
+
+               struct idx_use use = { pdest, cur + pdest->idx_reg.offset };
+               util_dynarray_append(&uses, use);
+               continue;
+            }
+
+            if (instr->op != PCO_OP_MOVI32 || !pco_ref_is_imm(instr->src[0])) {
+               ok = false;
+               continue;
+            }
+
+            cur = pco_ref_get_imm(instr->src[0]);
+            have_cur = true;
+            base = MIN2(base, cur);
+            util_dynarray_append(&setups, instr);
+         }
+      }
+   }
+
+   unsigned num_setups = util_dynarray_num_elements(&setups, pco_instr *);
+   ok &= num_setups > 1;
+
+   util_dynarray_foreach (&uses, struct idx_use, use) {
+      if (!ok)
+         break;
+
+      ok = use->abs - base + pco_ref_get_chans(*use->ref) - 1 <=
+           ROGUE_MAX_REG_OFFSET;
+   }
+
+   if (ok) {
+      util_dynarray_foreach (&uses, struct idx_use, use)
+         use->ref->idx_reg.offset = use->abs - base;
+
+      util_dynarray_foreach (&setups, pco_instr *, setup)
+         pco_instr_delete(*setup);
+
+      pco_builder b =
+         pco_builder_create(func,
+                            pco_cursor_before_block(pco_func_first_block(func)));
+      pco_movi32(&b,
+                 pco_ref_hwreg_idx(num, num, PCO_REG_CLASS_INDEX),
+                 pco_ref_imm32(base));
+   }
+
+   util_dynarray_fini(&uses);
+   util_dynarray_fini(&setups);
+
+   return ok;
+}
+
+/**
+ * \brief Sets an index register up once per function where all it ever
+ * holds is constant bases close enough to share one.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if any set-ups were hoisted.
+ */
+bool pco_opt_idx_setups(pco_shader *shader)
+{
+   bool progress = false;
+
+   if (list_length(&shader->funcs) != 1)
+      return false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      for (unsigned num = 0; num < 2; ++num)
+         progress |= hoist_idx_setups(func, num);
+   }
+
+   return progress;
+}

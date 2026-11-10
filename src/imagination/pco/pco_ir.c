@@ -64,6 +64,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_schedule_pairs);
    PCO_PASS(_, shader, pco_ra);
    PCO_PASS(_, shader, pco_post_ra_legalize);
+   PCO_PASS(_, shader, pco_opt_idx_setups);
    PCO_PASS(_, shader, pco_opt_pair_alu);
    PCO_PASS(_, shader, pco_end);
    PCO_PASS(_, shader, pco_group_instrs);
