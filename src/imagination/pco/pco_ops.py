@@ -519,6 +519,7 @@ O_UADD_CARRY = hw_op('uadd_carry', OM_ALU, 2, 2)
 O_UADD_SAT = hw_op('uadd_sat', OM_ALU, 1, 3)
 
 O_TSTZ = hw_op('tstz', OM_ALU + [OM_TST_TYPE_MAIN], 2, 1, [], [[RM_ELEM]])
+O_PCMP = hw_op('pcmp', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 2, 2, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG]])
 O_TSTP = hw_op('tstp', OM_ALU + [OM_TST_OP_MAIN, OM_TST_TYPE_MAIN], 2, 2)
 O_ST32 = hw_op('st32', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_ST, OM_IDF], 0, 5)
 O_ST32_REGBL = hw_op('st32.regbl', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_ST, OM_IDF], 0, 5)
