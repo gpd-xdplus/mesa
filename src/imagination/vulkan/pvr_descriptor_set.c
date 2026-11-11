@@ -668,12 +668,46 @@ void pvr_GetDescriptorSetLayoutSupport(
    const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
    VkDescriptorSetLayoutSupport *pSupport)
 {
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+   VkDescriptorSetVariableDescriptorCountLayoutSupport *variable_count =
+      vk_find_struct(pSupport->pNext,
+                     DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT);
+   const VkDescriptorSetLayoutBinding *variable_binding = NULL;
    uint32_t descriptor_count = 0;
+   uint32_t fixed_count = 0;
 
-   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
-      descriptor_count += pCreateInfo->pBindings[i].descriptorCount;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[i];
+
+      descriptor_count += binding->descriptorCount;
+
+      if (binding_flags && i < binding_flags->bindingCount &&
+          (binding_flags->pBindingFlags[i] &
+           VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
+         variable_binding = binding;
+      else
+         fixed_count += binding->descriptorCount;
+   }
 
    pSupport->supported = descriptor_count <= PVR_MAX_DESCRIPTORS_PER_SET;
+
+   if (!variable_count)
+      return;
+
+   /* What the variable binding may hold beside the other bindings. */
+   variable_count->maxVariableDescriptorCount = 0;
+   if (variable_binding && fixed_count <= PVR_MAX_DESCRIPTORS_PER_SET) {
+      uint32_t count = PVR_MAX_DESCRIPTORS_PER_SET - fixed_count;
+
+      /* An inline uniform block counts bytes, in multiples of four. */
+      if (variable_binding->descriptorType ==
+          VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+         count = MIN2(count, PVR_MAX_INLINE_UNIFORM_BLOCK_SIZE) & ~3U;
+
+      variable_count->maxVariableDescriptorCount = count;
+   }
 }
 
 void pvr_GetDescriptorSetLayoutSizeEXT(VkDevice _device,

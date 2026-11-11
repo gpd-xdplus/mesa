@@ -1176,7 +1176,7 @@ static bool pvr_physical_device_get_properties(
       .dynamicPrimitiveTopologyUnrestricted = false,
 
       /* Vulkan 1.3 / VK_EXT_inline_uniform_block */
-      .maxInlineUniformBlockSize = 256U,
+      .maxInlineUniformBlockSize = PVR_MAX_INLINE_UNIFORM_BLOCK_SIZE,
       .maxPerStageDescriptorInlineUniformBlocks = 4U,
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4U,
       .maxDescriptorSetInlineUniformBlocks = 4U,
