@@ -678,14 +678,21 @@ static bool unroll_nonuniform_instr(nir_builder *b,
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_input_attachment_load:
+   case nir_intrinsic_image_deref_depth_input_attachment_load:
+   case nir_intrinsic_image_deref_stencil_input_attachment_load:
       break;
    default:
       return false;
    }
 
-   /* Only texel buffers go through the texture state path. */
+   /* Only texel buffers and input attachments go through the texture state
+    * path.
+    */
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    if (!(nir_intrinsic_access(intr) & ACCESS_NON_UNIFORM) ||
-       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
+       (dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_SUBPASS &&
+        dim != GLSL_SAMPLER_DIM_SUBPASS_MS))
       return false;
 
    nir_deref_instr *deref = nonuniform_deref(&intr->src[0]);
