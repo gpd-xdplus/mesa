@@ -1803,7 +1803,10 @@ static void pvr_init_fs_input_attachments(
    const struct pvr_renderpass_hwsetup_subpass *hw_subpass)
 {
    pco_fs_data *fs = &data->fs;
-   for (unsigned u = 0; u < subpass->input_count; ++u) {
+   /* Inputs past the on-chip table are read from their images. */
+   const unsigned input_count =
+      MIN2(subpass->input_count, ARRAY_SIZE(fs->ia_formats));
+   for (unsigned u = 0; u < input_count; ++u) {
       unsigned idx = subpass->input_attachments[u].attachment_idx;
       if (idx == VK_ATTACHMENT_UNUSED)
          continue;
@@ -1991,7 +1994,10 @@ static void pvr_setup_fs_input_attachments(
    const struct pvr_renderpass_hwsetup_subpass *hw_subpass)
 {
    pco_fs_data *fs = &data->fs;
-   for (unsigned u = 0; u < subpass->input_count; ++u) {
+   /* Inputs past the on-chip table are read from their images. */
+   const unsigned input_count =
+      MIN2(subpass->input_count, ARRAY_SIZE(fs->ia_formats));
+   for (unsigned u = 0; u < input_count; ++u) {
       unsigned idx = subpass->input_attachments[u].attachment_idx;
       if (idx == VK_ATTACHMENT_UNUSED)
          continue;
