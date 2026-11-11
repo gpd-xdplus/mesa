@@ -951,7 +951,7 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorStorageBuffers = 16,
       .maxPerStageDescriptorSampledImages = 16,
       .maxPerStageDescriptorStorageImages = 8,
-      .maxPerStageDescriptorInputAttachments = 4,
+      .maxPerStageDescriptorInputAttachments = 8,
       .maxPerStageResources = 200,
       /* Per-set limits cover all six stages (tess and geometry exposed). */
       .maxDescriptorSetSamplers = 6U * 16U,
@@ -961,7 +961,7 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetStorageBuffersDynamic = 4U,
       .maxDescriptorSetSampledImages = 6U * 16U,
       .maxDescriptorSetStorageImages = 144U,
-      .maxDescriptorSetInputAttachments = 4U,
+      .maxDescriptorSetInputAttachments = 8U,
 
       /* Vertex Shader Limits */
       .maxVertexInputAttributes = 16U,
@@ -1135,7 +1135,7 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorUpdateAfterBindStorageBuffers = 16,
       .maxPerStageDescriptorUpdateAfterBindSampledImages = 16,
       .maxPerStageDescriptorUpdateAfterBindStorageImages = 8,
-      .maxPerStageDescriptorUpdateAfterBindInputAttachments = 4,
+      .maxPerStageDescriptorUpdateAfterBindInputAttachments = 8,
       .maxPerStageUpdateAfterBindResources = 200,
       .maxDescriptorSetUpdateAfterBindSamplers = 6U * 16U,
       .maxDescriptorSetUpdateAfterBindUniformBuffers = 6U * 15U,
@@ -1144,7 +1144,7 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = 4U,
       .maxDescriptorSetUpdateAfterBindSampledImages = 6U * 16U,
       .maxDescriptorSetUpdateAfterBindStorageImages = 144U,
-      .maxDescriptorSetUpdateAfterBindInputAttachments = 4U,
+      .maxDescriptorSetUpdateAfterBindInputAttachments = 8U,
       .filterMinmaxSingleComponentFormats = false,
       .filterMinmaxImageComponentMapping = false,
       .framebufferIntegerColorSampleCounts = max_sample_bits,
