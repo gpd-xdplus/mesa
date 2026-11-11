@@ -244,8 +244,17 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
              image_dim == GLSL_SAMPLER_DIM_SUBPASS_MS;
 
    if (ia) {
+      /* Each element of an array is the next input attachment index; only a
+       * constant element names one on-chip location.
+       */
+      nir_def *ia_elem = array_elem_from_deref(b, deref);
+      bool is_array = deref->deref_type == nir_deref_type_array;
+      bool const_elem = !is_array || nir_src_is_const(deref->arr.index);
       unsigned ia_idx = var->data.index;
-      bool onchip = ia_idx < ARRAY_SIZE(data->fs.ia_formats) &&
+      if (is_array && const_elem)
+         ia_idx += nir_src_as_uint(deref->arr.index);
+
+      bool onchip = const_elem && ia_idx < ARRAY_SIZE(data->fs.ia_formats) &&
                     data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
 
       bool is_stencil = onchip && (data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx));
@@ -261,11 +270,10 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
       }
 
       if (onchip) {
-         nir_def *elem = array_elem_from_deref(b, deref);
          nir_def *index = nir_vec4(b,
                                    nir_imm_int(b, desc_set),
                                    nir_imm_int(b, binding),
-                                   elem,
+                                   ia_elem,
                                    nir_imm_int(b, ia_idx));
 
          nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) | var->data.access);
