@@ -28,6 +28,9 @@
 typedef struct _pco_shader pco_shader;
 
 /** Generic range struct. */
+/** Subpass input attachment indices that can be read from on-chip storage. */
+#define PCO_MAX_INPUT_ATTACHMENTS 16U
+
 typedef struct _pco_range {
    unsigned start;
    unsigned count;
@@ -84,13 +87,13 @@ typedef struct _pco_fs_data {
    enum pipe_format output_formats[FRAG_RESULT_MAX];
 
    /** On-chip input attachment mappings. */
-   pco_range ias_onchip[8];
+   pco_range ias_onchip[PCO_MAX_INPUT_ATTACHMENTS];
 
    /** On-chip input attachment formats. */
-   enum pipe_format ia_formats[8];
+   enum pipe_format ia_formats[PCO_MAX_INPUT_ATTACHMENTS];
 
-   uint8_t ia_tile_buffers;
-   uint8_t ia_has_stencil;
+   uint16_t ia_tile_buffers;
+   uint16_t ia_has_stencil;
 
    unsigned num_tile_buffers;
 
