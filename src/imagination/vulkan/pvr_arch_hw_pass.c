@@ -2048,6 +2048,7 @@ pvr_merge_subpass(const struct pvr_device *device,
       ctx->hw_render = &hw_setup->renders[hw_setup->render_count];
       memset(ctx->hw_render, 0U, sizeof(*hw_render));
       ctx->hw_render->ds_attach_idx = VK_ATTACHMENT_UNUSED;
+      ctx->hw_render->ds_attach_resolve_idx = VK_ATTACHMENT_UNUSED;
       hw_setup->render_count++;
       ctx->hw_render->depth_init = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       ctx->hw_render->stencil_init = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
