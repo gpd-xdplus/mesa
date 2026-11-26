@@ -1799,13 +1799,18 @@ static VkResult pvr_render_targets_dataset_init(
    bool share);
 
 /* Whether the render's tiles that no primitive reaches end up as they began:
- * nothing clears or resolves at the start or end of the render.
+ * nothing that is kept clears or resolves at the start or end of the render.
  */
 static bool
 pvr_render_preserves_empty_tiles(const struct pvr_renderpass_hwsetup_render *hw_render)
 {
-   if (hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-       hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+   /* A depth or stencil clear that the render does not store leaves nothing
+    * behind on a tile without primitives.
+    */
+   if ((hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+        hw_render->depth_store) ||
+       (hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+        hw_render->stencil_store) ||
        hw_render->ds_attach_resolve_idx != VK_ATTACHMENT_UNUSED) {
       return false;
    }
