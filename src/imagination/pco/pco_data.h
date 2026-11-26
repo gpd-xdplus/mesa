@@ -104,6 +104,9 @@ typedef struct _pco_fs_data {
    /* Colour attachments the shader leaves alone: written back as read. */
    uint8_t unwritten_outputs;
 
+   /* Those in tile buffers: kept as they are, but earlier writes must land. */
+   uint8_t unwritten_tile_buffers;
+
    /* Blend options. */
    nir_lower_blend_options blend_opts;
    pco_range blend_consts;

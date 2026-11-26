@@ -295,6 +295,7 @@ static void gather_fs_data(nir_shader *nir, pco_data *data)
    data->fs.uses.fbfetch |= data->fs.meta_present.color_write_enable;
    /* Written back from the tile; the late gather sees only pixel outputs. */
    data->fs.uses.fbfetch |= !!data->fs.unwritten_outputs;
+   data->fs.uses.fbfetch |= !!data->fs.unwritten_tile_buffers;
 
    data->fs.uses.visible_output |= nir->info.writes_memory;
 
