@@ -687,7 +687,6 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
    const uint32_t *pbe_cs_words,
    const unsigned *tile_buffer_ids,
    unsigned long *layer_size,
-   const uint32_t *layer_stride_dw,
    unsigned pixel_output_width,
    struct pvr_pds_upload *const pds_upload_out)
 {
@@ -701,11 +700,6 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
       .state_words = pbe_cs_words,
    };
 
-   if (layer_stride_dw) {
-      memcpy(props.layer_stride_dw,
-             layer_stride_dw,
-             sizeof(uint32_t) * emit_count);
-   }
    uint32_t usc_temp_count;
    bool usc_eot_cached;
    VkResult result;
@@ -1662,9 +1656,6 @@ struct pvr_emit_state {
 
    unsigned long layer_size[PVR_MAX_COLOR_ATTACHMENTS];
 
-   /* Per emit, in 32-bit units: see pvr_eot_props::layer_stride_dw. */
-   uint32_t layer_stride_dw[PVR_MAX_COLOR_ATTACHMENTS];
-
    uint32_t emit_count;
 };
 
@@ -1719,6 +1710,8 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             const struct pvr_image_plane *plane = pvr_single_plane_const(image);
 
             emit_state->layer_size[emit_state->emit_count] = plane->layer_size;
+         } else {
+            emit_state->layer_size[emit_state->emit_count] = 0;
          }
 
          if (surface->need_resolve && skip_resolves) {
@@ -1749,18 +1742,6 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
             mrt_resource->type == USC_MRT_RESOURCE_TYPE_MEMORY
                ? mrt_resource->mem.tile_buffer
                : ~0;
-
-         /* A render target array's layers share one PBE state. A 3D image's
-          * render targets are its slices, which the PBE steps through itself.
-          */
-         const struct pvr_image *image = pvr_image_view_get_image(iview);
-         if (PVR_HAS_FEATURE(dev_info, gs_rta_support) && rstate->layers > 1 &&
-             image->vk.image_type != VK_IMAGE_TYPE_3D) {
-            const struct pvr_image_plane *plane = pvr_single_plane_const(image);
-
-            emit_state->layer_stride_dw[emit_state->emit_count] =
-               plane->layer_size / sizeof(uint32_t);
-         }
 
          pvr_setup_pbe_state(dev_info,
                              rstate,
@@ -1920,7 +1901,6 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
             emit_state.pbe_cs_words[0],
             emit_state.tile_buffer_ids,
             emit_state.layer_size,
-            emit_state.layer_stride_dw,
             pixel_output_width,
             &pds_pixel_event_program);
          if (result != VK_SUCCESS)

@@ -207,17 +207,6 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
          state1 = nir_channel(&b, state, 1);
       }
 
-      /* The address is in 32-bit units, bits 34+ in the low bits of word 1. */
-      if (props->layer_stride_dw[u]) {
-         nir_def *offset =
-            nir_imul_imm(&b, nir_load_layer_id(&b), props->layer_stride_dw[u]);
-         nir_def *low = nir_iadd(&b, state0, offset);
-         nir_def *carry = nir_b2i32(&b, nir_ult(&b, low, offset));
-
-         state0 = low;
-         state1 = nir_iadd(&b, state1, carry);
-      }
-
       last_emit = nir_emitpix_pco(&b, state0, state1);
    }
 
@@ -1319,7 +1308,9 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
           * the texture address to the required layer.
           */
          nir_def *addr_override = NULL;
-         if (load_op->clears_loads_state.rta_load_clear) {
+         if (load_op->clears_loads_state.rta_load_clear &&
+             !(load_op->clears_loads_state.rt_2d_view_3d_mask &
+               BITFIELD_BIT(rt_idx))) {
             nir_def *array_index = nir_load_layer_id(&b);
             nir_def *array_stride =
                nir_channel(&b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
@@ -1332,6 +1323,7 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
 
             addr_override =
                nir_uadd64_32(&b, base_addr_lo, base_addr_hi, array_offset);
+            data.common.uses.usclib = true;
          }
 
          pco_smp_params params = {
@@ -1363,21 +1355,6 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
                                   nir_u2f32(&b, nir_load_layer_id(&b)));
             }
             params.coords = nir_vector_insert_imm(&b, params.coords, z_slice, 2);
-         } else if (load_op->clears_loads_state.rt_layered_mask &
-                    BITFIELD_BIT(rt_idx)) {
-            /* One PBE state serves every layer; so does this texture state. */
-            nir_def *base = usclib_tex_state_address(&b, tex_state);
-            nir_def *offset =
-               nir_imul(&b,
-                        nir_load_layer_id(&b),
-                        nir_channel(&b, tex_meta, PCO_IMAGE_META_LAYER_SIZE));
-            nir_def *addr = nir_uadd64_32(&b,
-                                          nir_channel(&b, base, 0),
-                                          nir_channel(&b, base, 1),
-                                          offset);
-            params.addr_lo = nir_channel(&b, addr, 0);
-            params.addr_hi = nir_channel(&b, addr, 1);
-            data.common.uses.usclib = true;
          }
 
          nir_intrinsic_instr *smp = pco_emit_nir_smp(&b, &params);

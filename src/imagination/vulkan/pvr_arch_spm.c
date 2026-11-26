@@ -398,7 +398,7 @@ struct pvr_eot_key {
    uint32_t state_words[PVR_MAX_COLOR_ATTACHMENTS *
                         ROGUE_NUM_PBESTATE_STATE_WORDS];
    uint64_t tile_buffer_addrs[PVR_MAX_COLOR_ATTACHMENTS];
-   uint32_t layer_stride_dw[PVR_MAX_COLOR_ATTACHMENTS];
+   uint32_t rta_element_stride[PVR_MAX_COLOR_ATTACHMENTS];
 };
 
 struct pvr_eot_cache_entry {
@@ -483,8 +483,8 @@ VkResult PVR_PER_ARCH(eot_program_get)(struct pvr_device *device,
    memcpy(key.tile_buffer_addrs,
           props->tile_buffer_addrs,
           sizeof(uint64_t) * props->emit_count);
-   memcpy(key.layer_stride_dw,
-          props->layer_stride_dw,
+   memcpy(key.rta_element_stride,
+          props->rta_element_stride,
           sizeof(uint32_t) * props->emit_count);
 
    simple_mtx_lock(&device->eot_cache_mtx);
@@ -703,7 +703,7 @@ VkResult pvr_arch_spm_init_eot_state(
 
    /* Each layer stores to its own copy of the whole layout above. */
    for (uint32_t u = 0; u < total_render_target_used; u++) {
-      props.layer_stride_dw[u] =
+      props.rta_element_stride[u] =
          rstate->spm_layer_stride / sizeof(uint32_t);
    }
 
