@@ -36,11 +36,6 @@ struct pvr_eot_props {
    unsigned num_output_regs;
 
    uint64_t tile_buffer_addrs[PVR_MAX_COLOR_ATTACHMENTS];
-
-   /* In a render target array, the distance between layers in 32-bit units;
-    * each render target's tiles go that much further per layer.
-    */
-   uint32_t layer_stride_dw[PVR_MAX_COLOR_ATTACHMENTS];
 };
 
 nir_shader *pvr_usc_fs_pfo_passthrough_nir (pco_ctx *ctx);

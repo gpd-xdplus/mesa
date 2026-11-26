@@ -309,6 +309,7 @@ struct pvr_load_op_key {
    uint16_t rt_2d_view_3d_mask;
    uint16_t rt_layered_mask;
    uint16_t unresolved_msaa_mask;
+   uint16_t rta_load_clear;
    int32_t depth_clear_to_reg;
    uint32_t num_render_targets;
    uint32_t dest_vk_format[PVR_LOAD_OP_CLEARS_LOADS_MAX_RTS];
@@ -354,6 +355,7 @@ static bool pvr_load_op_key_init(const struct pvr_load_op *load_op,
    key->rt_load_mask = load_op->clears_loads_state.rt_load_mask;
    key->rt_2d_view_3d_mask = load_op->clears_loads_state.rt_2d_view_3d_mask;
    key->rt_layered_mask = load_op->clears_loads_state.rt_layered_mask;
+   key->rta_load_clear = load_op->clears_loads_state.rta_load_clear;
    key->unresolved_msaa_mask =
       load_op->clears_loads_state.unresolved_msaa_mask;
    key->depth_clear_to_reg = load_op->clears_loads_state.depth_clear_to_reg;
@@ -809,6 +811,7 @@ PVR_PER_ARCH(load_op_flat_get)(struct pvr_device *device,
    flat->flat = NULL;
    flat->programs_cached = false;
    flat->clears_loads_state.rt_layered_mask = 0;
+   flat->clears_loads_state.rta_load_clear = false;
 
    if (pvr_load_op_shader_get(device, NULL, flat) != VK_SUCCESS ||
        !flat->programs_cached) {
