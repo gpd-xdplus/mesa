@@ -1962,18 +1962,25 @@ static void pvr_drop_fs_masked_outputs(const pco_data *data,
  * not: an attachment it leaves alone gets an output the compiler writes back
  * from the tile.
  */
-static void pvr_init_fs_unwritten_outputs(pco_data *data, nir_shader *nir)
+static void pvr_init_fs_unwritten_outputs(pco_data *data,
+                                          nir_shader *nir,
+                                          bool hides_tile_buffers)
 {
    for (unsigned u = 0; u < PVR_MAX_COLOR_ATTACHMENTS; ++u) {
       gl_frag_result location = FRAG_RESULT_DATA0 + u;
       enum pipe_format format = data->fs.output_formats[location];
-      /* A tile buffer keeps what the shader leaves alone; only the output
-       * registers need the write-back.
-       */
       if (format == PIPE_FORMAT_NONE || location == data->fs.z_replicate ||
-          (data->fs.output_tile_buffers & BITFIELD_BIT(u)) ||
           nir_find_variable_with_location(nir, nir_var_shader_out, location))
          continue;
+
+      /* A tile buffer keeps what the shader leaves alone and needs no
+       * write-back, but the fragments under this one must still be shaded.
+       */
+      if (data->fs.output_tile_buffers & BITFIELD_BIT(u)) {
+         if (!hides_tile_buffers)
+            data->fs.unwritten_tile_buffers |= BITFIELD_BIT(u);
+         continue;
+      }
 
       enum glsl_base_type base = util_format_is_pure_uint(format) ? GLSL_TYPE_UINT
                                  : util_format_is_pure_sint(format) ? GLSL_TYPE_INT
@@ -2476,7 +2483,16 @@ pvr_preprocess_shader_data(pco_data *data,
 
       pvr_init_fs_blend(data, state->cb);
       pvr_drop_fs_masked_outputs(data, nir, state->cb);
-      pvr_init_fs_unwritten_outputs(data, nir);
+      /* At 8 samples an ordered pass over tile buffers locks the fragment
+       * data master up: such a draw stays opaque and may hide writes to them.
+       */
+      pvr_init_fs_unwritten_outputs(
+         data,
+         nir,
+         state->ms &&
+            !BITSET_TEST(state->dynamic,
+                         MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
+            state->ms->rasterization_samples == VK_SAMPLE_COUNT_8_BIT);
       pvr_init_fs_tile_buffers(data);
 
       data->fs.uses.alpha_to_coverage = false;
