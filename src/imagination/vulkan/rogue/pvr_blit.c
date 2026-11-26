@@ -1270,60 +1270,29 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                  region->imageSubresource.aspectMask);
 
       for (uint32_t j = region->imageOffset.z; j < max_depth_slice; j++) {
-         const uint32_t row_pitch =
-            dst_surface.stride * vk_format_get_blocksize(dst_format);
-         uint32_t rows = 1;
-         uint32_t row_count;
+         struct pvr_transfer_cmd *transfer_cmd;
+         VkResult result;
 
-         /* The texel unwind for addresses off 4 bytes only keeps the first
-          * row in place, and an odd stride in texels misplaces every row, so
-          * such copies go one row per transfer.
-          */
-         if (((dst_surface.dev_addr.addr | row_pitch) & 3U) == 0 &&
-             !(dst_surface.stride & 1U))
-            rows = dst_rect.extent.height;
+         /* TODO: See if we can allocate all the transfer cmds in one go. */
+         transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+         if (!transfer_cmd)
+            return vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-         row_count = DIV_ROUND_UP(dst_rect.extent.height, rows);
+         transfer_cmd->sources[0].mappings[0].src_rect = src_rect;
+         transfer_cmd->sources[0].mappings[0].dst_rect = dst_rect;
+         transfer_cmd->sources[0].mapping_count++;
 
-         for (uint32_t r = 0; r < row_count; r++) {
-            struct pvr_transfer_cmd *transfer_cmd;
-            VkResult result;
+         transfer_cmd->sources[0].surface = src_surface;
+         transfer_cmd->source_count = 1;
 
-            /* TODO: See if we can allocate all the transfer cmds in one go. */
-            transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
-            if (!transfer_cmd)
-               return vk_error(cmd_buffer->device,
-                               VK_ERROR_OUT_OF_HOST_MEMORY);
+         transfer_cmd->dst = dst_surface;
+         transfer_cmd->scissor = dst_rect;
 
-            transfer_cmd->sources[0].mappings[0].src_rect = src_rect;
-            transfer_cmd->sources[0].mappings[0].dst_rect = dst_rect;
-            transfer_cmd->sources[0].mapping_count++;
-
-            transfer_cmd->sources[0].surface = src_surface;
-            transfer_cmd->source_count = 1;
-
-            transfer_cmd->dst = dst_surface;
-            transfer_cmd->scissor = dst_rect;
-
-            if (rows < dst_rect.extent.height) {
-               struct pvr_rect_mapping *m =
-                  &transfer_cmd->sources[0].mappings[0];
-
-               m->src_rect.offset.y += r * rows;
-               m->src_rect.extent.height = rows;
-               m->dst_rect.offset.y = 0;
-               m->dst_rect.extent.height = rows;
-               transfer_cmd->scissor = m->dst_rect;
-               transfer_cmd->dst.dev_addr.addr += (uint64_t)r * rows * row_pitch;
-               transfer_cmd->dst.height = rows;
-            }
-
-            result =
-               pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
-            if (result != VK_SUCCESS) {
-               vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
-               return result;
-            }
+         result =
+            pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
+         if (result != VK_SUCCESS) {
+            vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+            return result;
          }
 
          dst_surface.dev_addr.addr += buffer_slice_size;
@@ -1383,76 +1352,13 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
       UNREACHABLE("");
    }
 
-   const enum pipe_format pformat = vk_format_to_pipe_format(
-      vk_format_get_plane_aspect_format(image->vk.format, aspect_mask));
-   const uint32_t block_height = util_format_get_blockheight(pformat);
-   const uint32_t row_length = region->bufferRowLength
-                                  ? region->bufferRowLength
-                                  : region->imageExtent.width;
-   const uint32_t height = region->imageExtent.height;
-   /* The PBE line stride and row count are in blocks. */
-   const uint32_t row_blocks =
-      DIV_ROUND_UP(row_length, util_format_get_blockwidth(pformat));
-   const uint32_t height_blocks = DIV_ROUND_UP(height, block_height);
-
-   if (!(row_blocks & 1U) || height_blocks == 1U || !(height_blocks & 1U)) {
-      return pvr_copy_image_to_buffer_region_format(cmd_buffer,
-                                                    image,
-                                                    buffer_dev_addr,
-                                                    buffer_alignment,
-                                                    region,
-                                                    src_format,
-                                                    dst_format);
-   }
-
-   /* An odd line stride is written as two half-height surfaces at double
-    * stride, which needs an even row count: the last row goes on its own.
-    * Rows are block rows for compressed formats.
-    */
-   const uint32_t image_height =
-      region->bufferImageHeight ? region->bufferImageHeight : height;
-   const VkDeviceSize row_size =
-      (VkDeviceSize)row_blocks * vk_format_get_blocksize(dst_format);
-   const uint32_t split = (height_blocks - 1U) * block_height;
-   const uint32_t layer_count =
-      vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
-   VkDeviceSize offset = region->bufferOffset;
-
-   for (uint32_t l = 0; l < layer_count; l++) {
-      for (uint32_t z = 0; z < region->imageExtent.depth; z++) {
-         VkBufferImageCopy2 part = *region;
-
-         part.imageSubresource.baseArrayLayer += l;
-         part.imageSubresource.layerCount = 1;
-         part.imageOffset.z += z;
-         part.imageExtent.depth = 1;
-         part.bufferRowLength = row_length;
-         part.bufferImageHeight = 0;
-
-         for (uint32_t i = 0; i < 2; i++) {
-            part.imageOffset.y = region->imageOffset.y + (i ? split : 0);
-            part.imageExtent.height = i ? height - split : split;
-            part.bufferOffset =
-               offset + (i ? (VkDeviceSize)(height_blocks - 1U) * row_size : 0);
-
-            VkResult result =
-               pvr_copy_image_to_buffer_region_format(cmd_buffer,
-                                                      image,
-                                                      buffer_dev_addr,
-                                                      buffer_alignment,
-                                                      &part,
-                                                      src_format,
-                                                      dst_format);
-            if (result != VK_SUCCESS)
-               return result;
-         }
-
-         offset += (VkDeviceSize)DIV_ROUND_UP(image_height, block_height) *
-                   row_size;
-      }
-   }
-
-   return VK_SUCCESS;
+   return pvr_copy_image_to_buffer_region_format(cmd_buffer,
+                                                 image,
+                                                 buffer_dev_addr,
+                                                 buffer_alignment,
+                                                 region,
+                                                 src_format,
+                                                 dst_format);
 }
 
 void pvr_rogue_CmdCopyImageToBuffer2(
@@ -1750,12 +1656,6 @@ static VkResult pvr_cmd_copy_buffer_region(struct pvr_cmd_buffer *cmd_buffer,
          width = PVR_MAX_TRANSFER_SIZE_IN_TEXELS;
          height = texels / PVR_MAX_TRANSFER_SIZE_IN_TEXELS;
          height = MIN2(height, PVR_MAX_TRANSFER_SIZE_IN_TEXELS);
-
-         /* The texel unwind for addresses off 4 bytes only keeps the first
-          * row in place: later rows overwrite the bytes before the range.
-          */
-         if ((src_align | dst_align) & 3U)
-            height = 1;
       } else {
          width = texels;
          height = 1;
