@@ -117,11 +117,6 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
    static_assert(PDSC_PRE_TEMP_CS_LID_YZ + 2 == PDSC_PRE_TEMP_CCS_WGID_Z,
                  "PDSC_PRE_TEMP_CS_LID_YZ + 2 != PDSC_PRE_TEMP_CCS_WGID_Z");
 
-   /* Setup a zero. */
-   ALLOC_TEMP64(p, tzero64);
-   pdsc_limm(p, pdsc_ref_lo32(tzero64), pdsc_ref_imm(0));
-   pdsc_limm(p, pdsc_ref_hi32(tzero64), pdsc_ref_imm(0));
-
    /* For comparison. */
    ALLOC_TEMP64(p, tcmp);
 
@@ -205,11 +200,10 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
 
       /* Skip doutu if src0 is zero/uninitialised. */
 
-      pdsc_instr_t cmp =
-         pdsc_cmp(p,
-                  tzero64,
-                  pdsc_ref_null() /* To be replaced after the doutu. */,
-                  .cop = PDSC_COP_NE);
+      /* GX6250 compares a temp with an immediate, not with a constant. */
+      pdsc_instr_t mov =
+         pdsc_mov64(p, tcmp, pdsc_ref_null() /* Replaced after the doutu. */);
+      pdsc_cmp(p, tcmp, pdsc_ref_imm(0), .cop = PDSC_COP_NE);
       /* P0 is true if doutu_src0 is non-zero. */
 
       pdsc_instr_t not_p0 = pdsc_branch_push(p, PDSC_PRED_P0, true);
@@ -218,7 +212,7 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
                                          PVR_COMPUTE_SHADER_ID_CCS_DOUTU,
                                          false,
                                          .mods.cc = true);
-         pdsc_src_set(p, cmp, 1, pdsc_src_get(p, doutu, 0));
+         pdsc_src_set(p, mov, 0, pdsc_src_get(p, doutu, 0));
       }
       pdsc_branch_pop(p, not_p0);
 
@@ -274,11 +268,9 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
                  false);
 
       /* P0 is true if ld_src0 is non-zero. */
-      pdsc_instr_t cmp =
-         pdsc_cmp(p,
-                  tzero64,
-                  pdsc_ref_null() /* To be replaced after the ld. */,
-                  .cop = PDSC_COP_NE);
+      pdsc_instr_t mov =
+         pdsc_mov64(p, tcmp, pdsc_ref_null() /* Replaced after the ld. */);
+      pdsc_cmp(p, tcmp, pdsc_ref_imm(0), .cop = PDSC_COP_NE);
 
       /* Perform load if ld_src0 is non-zero. */
       pdsc_setc(p, PDSC_PRED_P0);
@@ -288,7 +280,7 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
                                 PVR_COMPUTE_SHADER_ID_CS_CR_LD_SRC0,
                                 false,
                                 .mods.cc = true);
-      pdsc_src_set(p, cmp, 1, pdsc_src_get(p, ld, 0));
+      pdsc_src_set(p, mov, 0, pdsc_src_get(p, ld, 0));
 
       /* At this point, ld_data64x2 will either be all zeroes, or the result of
        * the load.
@@ -462,6 +454,28 @@ void pdsc_patch_compute_shader(pdsc_program *p,
       .count8 = pdsc_ref_get_chans(zero_ld_dest),
       .srcadd = args->cond_render_addr & ~0b1111,
    };
+
+   /* An empty write issues nothing: flag the last write that does. */
+   if (ccs_lid_z.bsize == PDSC_DOUTW_BSIZE_NONE) {
+      ccs_lid_z.last_issue = false;
+
+      if (ccs_lid_xy.bsize != PDSC_DOUTW_BSIZE_NONE)
+         ccs_lid_xy.last_issue = true;
+      else if (ccs_wgid_z.bsize != PDSC_DOUTW_BSIZE_NONE)
+         ccs_wgid_z.last_issue = true;
+      else if (ccs_wgid_xy.bsize != PDSC_DOUTW_BSIZE_NONE)
+         ccs_wgid_xy.last_issue = true;
+      else if (ccs_num_wgs_src1.bsize)
+         ccs_num_wgs_src1.last_issue = true;
+      else if (ccs_zero_src1.bsize)
+         ccs_zero_src1.last_issue = true;
+   }
+
+   if (cs_lid_z.bsize == PDSC_DOUTW_BSIZE_NONE &&
+       cs_lid_xy.bsize != PDSC_DOUTW_BSIZE_NONE) {
+      cs_lid_z.last_issue = false;
+      cs_lid_xy.last_issue = true;
+   }
 
    struct pdsc_doutu_src0 cs_doutu = {
       .dual_phase = false,
