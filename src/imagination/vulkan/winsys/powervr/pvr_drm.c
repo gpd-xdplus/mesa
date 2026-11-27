@@ -412,7 +412,9 @@ pvr_drm_override_features(struct pvr_drm_winsys *drm_ws,
 
    /* GS RTA support requires support in the FW */
    uint32_t fw_gs_rta_support_min_version = PVR_FW_VERSION_PACK(1, 1);
+   /* A kernel without the FW info query reports no version to judge by. */
    if (PVR_HAS_FEATURE(dev_info, gs_rta_support) &&
+       drm_ws->drm_version >= PVR_DRM_VERSION_PACK(1, 1, 0) &&
        fw_info->fw_version < fw_gs_rta_support_min_version) {
       mesa_logw("Missing FW support for GS RTA support, feature disabled. "
                 "Upgrade to a newer FW version. Min Required %d.%d",
