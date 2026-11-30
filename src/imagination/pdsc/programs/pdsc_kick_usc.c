@@ -23,7 +23,8 @@ pdsc_program *pdsc_kick_usc_gen(void *mem_ctx, enum pdsc_feature features)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "kick_usc");
 
-   pdsc_doutu(p, PVR_KICK_USC_ID_DOUTU_SRC0, false);
+   /* GX6250 ends a pixel task on the DOUTU, not on the halt. */
+   pdsc_doutu(p, PVR_KICK_USC_ID_DOUTU_SRC0, false, .mods.end = true);
 
    pdsc_halt(p);
 

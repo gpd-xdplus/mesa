@@ -23,8 +23,13 @@ static inline pdsc_program *pdsc_coeff_loading(void *mem_ctx,
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "coeff_loading");
 
-   for (unsigned i = 0; i < num_fpu_iterators; i++)
-      pdsc_douti(p, PVR_COEFF_LOADING_ID_DOUTI_0 + i, false);
+   /* GX6250 ends the task on the last DOUTI, not on the halt. */
+   for (unsigned i = 0; i < num_fpu_iterators; i++) {
+      pdsc_douti(p,
+                 PVR_COEFF_LOADING_ID_DOUTI_0 + i,
+                 false,
+                 .mods.end = i == num_fpu_iterators - 1);
+   }
 
    pdsc_halt(p);
 
