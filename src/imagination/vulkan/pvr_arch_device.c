@@ -695,7 +695,28 @@ static VkResult pvr_device_init_pdsc_precomp_programs(struct pvr_device *device)
    upload(compute_shader);
    upload(descriptor);
    upload(fence);
-   upload(fence_terminate);
+   /* The terminate waits on every cluster: built for this device's count. */
+   device->pdsc_precomp_programs.fence_terminate =
+      pdsc_fence_terminate_clusters_gen(
+         NULL,
+         device->pdevice->pdsc_features,
+         PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info, num_clusters, 1U));
+   pdsc_finalize_program(device->pdsc_precomp_programs.fence_terminate);
+   pdsc_validate_program(device->pdsc_precomp_programs.fence_terminate);
+   pdsc_encode_program(device->pdsc_precomp_programs.fence_terminate);
+   result = pvr_gpu_upload_pds(
+      device,
+      NULL,
+      0,
+      0,
+      pdsc_program_code(device->pdsc_precomp_programs.fence_terminate),
+      pdsc_program_code_size(device->pdsc_precomp_programs.fence_terminate) /
+         sizeof(uint32_t),
+      16,
+      16,
+      &device->pdsc_precomp_programs.fence_terminate_code);
+   if (result != VK_SUCCESS)
+      goto err_pvr_finish_pdsc_precomp_programs;
    upload(kick_usc);
    upload(pixel_event);
    upload(pixel_event_eor);
