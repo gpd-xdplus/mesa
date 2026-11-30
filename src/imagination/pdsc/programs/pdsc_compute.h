@@ -16,6 +16,25 @@ enum pdsc_feature;
 pdsc_program *pdsc_compute_shader_gen(void *mem_ctx,
                                       enum pdsc_feature features);
 
+/* The DOUT writes a compute shader variant issues. */
+enum pdsc_compute_write {
+   PDSC_COMPUTE_WRITE_ZERO = 1 << 0,
+   PDSC_COMPUTE_WRITE_NUM_WGS = 1 << 1,
+   PDSC_COMPUTE_WRITE_WGID_XY = 1 << 2,
+   PDSC_COMPUTE_WRITE_WGID_Z = 1 << 3,
+   PDSC_COMPUTE_WRITE_CCS_LID_XY = 1 << 4,
+   PDSC_COMPUTE_WRITE_CCS_LID_Z = 1 << 5,
+   PDSC_COMPUTE_WRITE_CS_LID_XY = 1 << 6,
+   PDSC_COMPUTE_WRITE_CS_LID_Z = 1 << 7,
+};
+
+#define PDSC_COMPUTE_WRITES_ALL 0xffu
+#define PDSC_COMPUTE_WRITES_COUNT (PDSC_COMPUTE_WRITES_ALL + 1)
+
+pdsc_program *pdsc_compute_shader_writes_gen(void *mem_ctx,
+                                             enum pdsc_feature features,
+                                             unsigned writes);
+
 struct pdsc_compute_arguments {
    uint32_t global_base_group[3];
 
@@ -49,5 +68,7 @@ struct pdsc_compute_arguments {
 void pdsc_patch_compute_shader(pdsc_program *p,
                                struct pdsc_compute_arguments *args,
                                uint32_t *const_buffer);
+
+unsigned pdsc_compute_shader_writes(const struct pdsc_compute_arguments *args);
 
 #endif /* PDSC_COMPUTE_H */

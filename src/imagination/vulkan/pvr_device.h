@@ -28,6 +28,7 @@
 
 #include "ds/pvr_driver_ds.h"
 #include "pdsc/pdsc.h"
+#include "pdsc/programs/pdsc_compute.h"
 #include "pdsc/programs/pdsc_descriptor.h"
 #include "pvr_bo.h"
 #include "pvr_buffer.h"
@@ -52,6 +53,7 @@ struct pvr_compute_query_shader {
    struct pvr_suballoc_bo *usc_bo;
 
    struct pvr_pds_upload pds_prim_code;
+   uint32_t pds_code_offset;
    uint32_t primary_data_size_dw;
    uint32_t primary_num_temps;
 };
@@ -250,6 +252,17 @@ struct pvr_device {
       pdsc_program *p;
       struct pvr_pds_upload code;
    } pds_descriptor_variants[PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS + 1][2];
+
+   /* Compute programs by the writes a dispatch issues, built at first use:
+    * GX6250 does not finish a task that issued an empty DOUT.
+    */
+   struct {
+      simple_mtx_t mtx;
+      struct pvr_pds_compute_variant {
+         pdsc_program *p;
+         struct pvr_pds_upload code;
+      } v[PDSC_COMPUTE_WRITES_COUNT];
+   } pds_compute_variants;
 
    simple_mtx_t rs_mtx;
    struct list_head render_states;
@@ -476,6 +489,13 @@ pvr_address_binding_report(struct pvr_device *device,
 }
 
 #ifdef PVR_PER_ARCH
+
+const struct pvr_pds_compute_variant *
+PVR_PER_ARCH(pds_compute_variant_get)(struct pvr_device *device,
+                                      unsigned writes);
+
+#   define pvr_arch_pds_compute_variant_get \
+      PVR_PER_ARCH(pds_compute_variant_get)
 
 VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      const VkDeviceCreateInfo *pCreateInfo,
