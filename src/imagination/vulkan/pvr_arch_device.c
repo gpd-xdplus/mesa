@@ -599,6 +599,15 @@ pvr_device_finish_pdsc_precomp_programs(struct pvr_device *device)
    finish(fence);
    finish(descriptor);
 
+   for (unsigned u = 0; u < ARRAY_SIZE(device->pds_compute_variants.v); u++) {
+      struct pvr_pds_compute_variant *v = &device->pds_compute_variants.v[u];
+
+      pvr_bo_suballoc_free(v->code.pvr_bo);
+      ralloc_free(v->p);
+      *v = (struct pvr_pds_compute_variant){ 0 };
+   }
+   simple_mtx_destroy(&device->pds_compute_variants.mtx);
+
    for (unsigned n = 0; n < ARRAY_SIZE(device->pds_descriptor_variants); n++) {
       for (unsigned sec = 0; sec < 2; sec++) {
          struct pvr_pds_descriptor_variant *v =
@@ -654,6 +663,44 @@ static VkResult pvr_device_upload_pdsc_program(
                              code);
 }
 
+const struct pvr_pds_compute_variant *
+PVR_PER_ARCH(pds_compute_variant_get)(struct pvr_device *device,
+                                      unsigned writes)
+{
+   struct pvr_pds_compute_variant *v = &device->pds_compute_variants.v[writes];
+
+   assert(writes < ARRAY_SIZE(device->pds_compute_variants.v));
+
+   simple_mtx_lock(&device->pds_compute_variants.mtx);
+   if (!v->p) {
+      pdsc_program *p =
+         pdsc_compute_shader_writes_gen(NULL,
+                                        device->pdevice->pdsc_features,
+                                        writes);
+      pdsc_finalize_program(p);
+      pdsc_validate_program(p);
+      pdsc_encode_program(p);
+
+      VkResult result =
+         pvr_gpu_upload_pds(device,
+                            NULL,
+                            0,
+                            0,
+                            pdsc_program_code(p),
+                            pdsc_program_code_size(p) / sizeof(uint32_t),
+                            16,
+                            16,
+                            &v->code);
+      if (result == VK_SUCCESS)
+         v->p = p;
+      else
+         ralloc_free(p);
+   }
+   simple_mtx_unlock(&device->pds_compute_variants.mtx);
+
+   return v->p ? v : NULL;
+}
+
 static VkResult pvr_device_init_pdsc_precomp_programs(struct pvr_device *device)
 {
    VkResult result;
@@ -704,6 +751,7 @@ static VkResult pvr_device_init_pdsc_precomp_programs(struct pvr_device *device)
    }
 
    upload(compute_shader);
+   simple_mtx_init(&device->pds_compute_variants.mtx, mtx_plain);
    upload(descriptor);
 
    for (unsigned n = 0; n < ARRAY_SIZE(device->pds_descriptor_variants); n++) {

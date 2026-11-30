@@ -71,7 +71,22 @@ static VkResult pvr_create_compute_query_precomp_program(
    if (result != VK_SUCCESS)
       return result;
 
-   pdsc_program *p = device->pdsc_precomp_programs.compute_shader;
+   struct pdsc_compute_arguments args = {
+      .cs_lid_count = 1,
+      .wgid_count = 1,
+      .shader_addr = query_prog->usc_bo->dev_addr.addr,
+      .shader_temps = precomp_data->temps,
+   };
+
+   const struct pvr_pds_compute_variant *variant =
+      pvr_arch_pds_compute_variant_get(device, pdsc_compute_shader_writes(&args));
+   if (!variant) {
+      result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto err_free_usc_bo;
+   }
+
+   pdsc_program *p = variant->p;
+   query_prog->pds_code_offset = variant->code.code_offset;
 
    result = pvr_gpu_upload_pds(device,
                                pdsc_program_data(p),
@@ -89,12 +104,6 @@ static VkResult pvr_create_compute_query_precomp_program(
    uint32_t *pds_data =
       pvr_bo_suballoc_get_map_addr(query_prog->pds_prim_code.pvr_bo);
 
-   struct pdsc_compute_arguments args = {
-      .cs_lid_count = 1,
-      .wgid_count = 1,
-      .shader_addr = query_prog->usc_bo->dev_addr.addr,
-      .shader_temps = precomp_data->temps,
-   };
    pdsc_patch_compute_shader(p, &args, pds_data);
 
    query_prog->primary_data_size_dw = pdsc_program_data_size(p);
@@ -278,8 +287,7 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
       UNREACHABLE("Invalid query type");
    }
 
-   pipeline.pds_code_offset =
-      device->pdsc_precomp_programs.compute_shader_code.code_offset;
+   pipeline.pds_code_offset = query_prog->pds_code_offset;
    pipeline.pds_data_offset = query_prog->pds_prim_code.data_offset;
 
    pipeline.pds_shared_update_code_offset =

@@ -8070,25 +8070,7 @@ static void pvr_compute_update_kernel(
    const pco_data *const cs_data = &pipeline->cs_data;
    const unsigned max_coeffs = dev_runtime_info->cdm_max_local_mem_size_regs;
 
-   pdsc_program *compute_shader = device->pdsc_precomp_programs.compute_shader;
-   const struct pvr_pds_upload *compute_shader_code =
-      &device->pdsc_precomp_programs.compute_shader_code;
-
-   /* Upload and patch PDS data segment. */
-   struct pvr_pds_upload pds_data_upload;
-   VkResult result =
-      pvr_cmd_buffer_upload_pds_data(cmd_buffer,
-                                     pdsc_program_data(compute_shader),
-                                     pdsc_program_data_size(compute_shader) /
-                                        sizeof(uint32_t),
-                                     16,
-                                     &pds_data_upload);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      return;
-   }
-
-   uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_data_upload.pvr_bo);
+   VkResult result;
    struct pvr_suballoc_bo *shader_bo = pipeline->shader_state.shader_bo;
    const pco_range *sys_vals = cs_data->common.sys_vals;
 
@@ -8149,6 +8131,33 @@ static void pvr_compute_update_kernel(
       args.num_wgs_addr = num_wgs_bo->dev_addr.addr;
    }
 
+   const struct pvr_pds_compute_variant *variant =
+      pvr_arch_pds_compute_variant_get(cmd_buffer->device,
+                                       pdsc_compute_shader_writes(&args));
+   if (!variant) {
+      vk_command_buffer_set_error(&cmd_buffer->vk,
+                                  VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   pdsc_program *compute_shader = variant->p;
+   const struct pvr_pds_upload *compute_shader_code = &variant->code;
+
+   /* Upload and patch PDS data segment. */
+   struct pvr_pds_upload pds_data_upload;
+   result = pvr_cmd_buffer_upload_pds_data(cmd_buffer,
+                                           pdsc_program_data(compute_shader),
+                                           pdsc_program_data_size(
+                                              compute_shader) /
+                                              sizeof(uint32_t),
+                                           16,
+                                           &pds_data_upload);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+      return;
+   }
+
+   uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_data_upload.pvr_bo);
    pdsc_patch_compute_shader(compute_shader, &args, pds_data);
 
    struct pvr_compute_kernel_info info = {
