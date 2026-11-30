@@ -507,6 +507,7 @@ VkResult pvr_device_init_graphics_static_clear_state(struct pvr_device *device)
          device,
          state->usc_multi_layer_vertex_shader_bo,
          state->vertices_bo,
+         0,
          &state->rta_pds);
       if (result != VK_SUCCESS)
          goto err_free_pds_program;
@@ -611,6 +612,7 @@ VkResult pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
    struct pvr_device *device,
    const struct pvr_suballoc_bo *usc_shader_bo,
    const struct pvr_suballoc_bo *vertices_bo,
+   uint32_t base_array_layer,
    struct pvr_pds_upload *const upload_out)
 {
    pdsc_program *vertex_shader = device->pdsc_precomp_programs.vertex_shader;
@@ -639,6 +641,7 @@ VkResult pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
                             stream_stride,
                             true,
                             3,
+                            base_array_layer,
                             0,
                             usc_shader_bo->dev_addr.addr,
                             pds_data);
@@ -677,6 +680,7 @@ VkResult pvr_pds_clear_vertex_shader_program_create_and_upload(
                             vertices_bo->dev_addr.addr,
                             stream_stride,
                             false,
+                            0,
                             0,
                             0,
                             usc_shader_bo->dev_addr.addr,
