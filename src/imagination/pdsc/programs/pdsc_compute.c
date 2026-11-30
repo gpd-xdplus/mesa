@@ -87,6 +87,18 @@ enum pvr_compute_shader_ref_id {
 
 pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
 {
+   return pdsc_compute_shader_writes_gen(mem_ctx,
+                                         features,
+                                         PDSC_COMPUTE_WRITES_ALL);
+}
+
+/* Only the writes in the mask are emitted: GX6250 does not finish a task
+ * that issued a DOUT with nothing to transfer.
+ */
+pdsc_program *pdsc_compute_shader_writes_gen(void *mem_ctx,
+                                             enum pdsc_feature features,
+                                             unsigned writes)
+{
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "compute_shader");
 
    /* First four temps in ccs. */
@@ -141,16 +153,20 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
       /* Zero out coefficients/local/workgroup memory
        * (if requested by the driver).
        */
-      pdsc_doutd(p,
-                 PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC0,
-                 PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC1,
-                 false);
+      if (writes & PDSC_COMPUTE_WRITE_ZERO) {
+         pdsc_doutd(p,
+                    PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC0,
+                    PVR_COMPUTE_SHADER_ID_CCS_ZERO_SRC1,
+                    false);
+      }
 
       /* Write out num workgroups (if requested by the driver). */
-      pdsc_doutd(p,
-                 PVR_COMPUTE_SHADER_ID_CCS_NUM_WGS_SRC0,
-                 PVR_COMPUTE_SHADER_ID_CCS_NUM_WGS_SRC1,
-                 false);
+      if (writes & PDSC_COMPUTE_WRITE_NUM_WGS) {
+         pdsc_doutd(p,
+                    PVR_COMPUTE_SHADER_ID_CCS_NUM_WGS_SRC0,
+                    PVR_COMPUTE_SHADER_ID_CCS_NUM_WGS_SRC1,
+                    false);
+      }
 
       /* Offset the workgroup IDs. */
       pdsc_add32(p, ccs_wgid_x, ccs_wgid_x, base_wgid_x);
@@ -161,16 +177,20 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
       pdsc_ref doutw_ccs_wgid__z = pdsc_ref_64_2x32(ccs_lid_xyz, ccs_wgid_z);
 
       /* Write out the workgroup ID(s) (if requested by the driver). */
-      pdsc_doutw(p,
-                 doutw_ccs_wgid_xy,
-                 PVR_COMPUTE_SHADER_ID_CCS_WGID_XY,
-                 pdsc_ref_null(),
-                 false);
-      pdsc_doutw(p,
-                 doutw_ccs_wgid__z,
-                 PVR_COMPUTE_SHADER_ID_CCS_WGID_Z,
-                 pdsc_ref_null(),
-                 false);
+      if (writes & PDSC_COMPUTE_WRITE_WGID_XY) {
+         pdsc_doutw(p,
+                    doutw_ccs_wgid_xy,
+                    PVR_COMPUTE_SHADER_ID_CCS_WGID_XY,
+                    pdsc_ref_null(),
+                    false);
+      }
+      if (writes & PDSC_COMPUTE_WRITE_WGID_Z) {
+         pdsc_doutw(p,
+                    doutw_ccs_wgid__z,
+                    PVR_COMPUTE_SHADER_ID_CCS_WGID_Z,
+                    pdsc_ref_null(),
+                    false);
+      }
 
       /* Unpack the local ID(s). */
       /* We just do multiple shifts so we don't need to allocate consts. */
@@ -187,16 +207,20 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
       pdsc_ref doutw_ccs_lid__z = pdsc_ref_64_2x32(ccs_lid_xyz, ccs_lid_z);
 
       /* Write out the local IDs (if requested by the driver). */
-      pdsc_doutw(p,
-                 doutw_ccs_lid_xy,
-                 PVR_COMPUTE_SHADER_ID_CCS_LID_XY,
-                 pdsc_ref_null(),
-                 false);
-      pdsc_doutw(p,
-                 doutw_ccs_lid__z,
-                 PVR_COMPUTE_SHADER_ID_CCS_LID_Z,
-                 pdsc_ref_null(),
-                 false);
+      if (writes & PDSC_COMPUTE_WRITE_CCS_LID_XY) {
+         pdsc_doutw(p,
+                    doutw_ccs_lid_xy,
+                    PVR_COMPUTE_SHADER_ID_CCS_LID_XY,
+                    pdsc_ref_null(),
+                    false);
+      }
+      if (writes & PDSC_COMPUTE_WRITE_CCS_LID_Z) {
+         pdsc_doutw(p,
+                    doutw_ccs_lid__z,
+                    PVR_COMPUTE_SHADER_ID_CCS_LID_Z,
+                    pdsc_ref_null(),
+                    false);
+      }
 
       /* Skip doutu if src0 is zero/uninitialised. */
 
@@ -257,16 +281,20 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
       pdsc_ref doutw_cs_lid_z_ = pdsc_ref_64_2x32(cs_pad, cs_lid_z);
 
       /* Write out the local IDs (if requested by the driver). */
-      pdsc_doutw(p,
-                 doutw_cs_lid_xy,
-                 PVR_COMPUTE_SHADER_ID_CS_LID_XY,
-                 pdsc_ref_null(),
-                 false);
-      pdsc_doutw(p,
-                 doutw_cs_lid_z_,
-                 PVR_COMPUTE_SHADER_ID_CS_LID_Z,
-                 pdsc_ref_null(),
-                 false);
+      if (writes & PDSC_COMPUTE_WRITE_CS_LID_XY) {
+         pdsc_doutw(p,
+                    doutw_cs_lid_xy,
+                    PVR_COMPUTE_SHADER_ID_CS_LID_XY,
+                    pdsc_ref_null(),
+                    false);
+      }
+      if (writes & PDSC_COMPUTE_WRITE_CS_LID_Z) {
+         pdsc_doutw(p,
+                    doutw_cs_lid_z_,
+                    PVR_COMPUTE_SHADER_ID_CS_LID_Z,
+                    pdsc_ref_null(),
+                    false);
+      }
 
       /* P0 is true if ld_src0 is non-zero. */
       pdsc_instr_t mov =
@@ -576,5 +604,37 @@ void pdsc_patch_compute_shader(pdsc_program *p,
          .value = pdsc_doutu_src0_pack(p, &cs_doutu),
       },
    };
-   pdsc_patch_program(p, ARRAY_SIZE(patches), patches, const_buffer);
+   /* A variant leaves out the writes it does not issue. */
+   unsigned num_patches = 0;
+   for (unsigned u = 0; u < ARRAY_SIZE(patches); u++) {
+      if (pdsc_get_const_index(p, patches[u].patch_id) !=
+          PDSC_CONST_INDEX_NOT_FOUND)
+         patches[num_patches++] = patches[u];
+   }
+
+   pdsc_patch_program(p, num_patches, patches, const_buffer);
+}
+
+unsigned pdsc_compute_shader_writes(const struct pdsc_compute_arguments *args)
+{
+   unsigned writes = 0;
+
+   if (args->zero_count)
+      writes |= PDSC_COMPUTE_WRITE_ZERO;
+   if (args->num_wgs_count)
+      writes |= PDSC_COMPUTE_WRITE_NUM_WGS;
+   if (args->wgid_count)
+      writes |= PDSC_COMPUTE_WRITE_WGID_XY;
+   if (args->wgid_count == 3)
+      writes |= PDSC_COMPUTE_WRITE_WGID_Z;
+   if (args->ccs_lid_count)
+      writes |= PDSC_COMPUTE_WRITE_CCS_LID_XY;
+   if (args->ccs_lid_count == 3)
+      writes |= PDSC_COMPUTE_WRITE_CCS_LID_Z;
+   if (args->cs_lid_count)
+      writes |= PDSC_COMPUTE_WRITE_CS_LID_XY;
+   if (args->cs_lid_count == 3)
+      writes |= PDSC_COMPUTE_WRITE_CS_LID_Z;
+
+   return writes;
 }
