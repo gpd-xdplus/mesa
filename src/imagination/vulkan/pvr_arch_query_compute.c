@@ -118,7 +118,8 @@ static VkResult pvr_write_compute_query_pds_data_section(
 {
    VkResult result;
 
-   pdsc_program *p = cmd_buffer->device->pdsc_precomp_programs.descriptor;
+   /* One buffer, no secondary program. */
+   pdsc_program *p = cmd_buffer->device->pds_descriptor_variants[1][0].p;
    pipeline->pds_shared_update_data_size_dw =
       pdsc_program_data_size(p) / sizeof(uint32_t);
 
@@ -137,7 +138,7 @@ static VkResult pvr_write_compute_query_pds_data_section(
          .count = pipeline->const_shared_regs_count,
       },
    };
-   pdsc_patch_descriptor(p, &args, pds_data);
+   pdsc_patch_descriptor_linear(p, &args, 1, pds_data);
 
    pipeline->pds_shared_update_data_offset =
       pvr_bo->dev_addr.addr -
@@ -282,7 +283,7 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
    pipeline.pds_data_offset = query_prog->pds_prim_code.data_offset;
 
    pipeline.pds_shared_update_code_offset =
-      device->pdsc_precomp_programs.descriptor_code.code_offset;
+      device->pds_descriptor_variants[1][0].code.code_offset;
    pipeline.pds_data_size_dw = query_prog->primary_data_size_dw;
    pipeline.pds_temps_used = query_prog->primary_num_temps;
 

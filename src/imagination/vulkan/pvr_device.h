@@ -27,6 +27,7 @@
 
 #include "ds/pvr_driver_ds.h"
 #include "pdsc/pdsc.h"
+#include "pdsc/programs/pdsc_descriptor.h"
 #include "pvr_bo.h"
 #include "pvr_buffer.h"
 #include "pvr_common.h"
@@ -240,6 +241,14 @@ struct pvr_device {
       pdsc_program *xfb_query_begin;
       pdsc_program *xfb_query_end;
    } pdsc_precomp_programs;
+
+   /* Straight-line descriptor programs by buffer count and secondary kick:
+    * GX6250 does not run the branching one as a vertex or pixel secondary.
+    */
+   struct pvr_pds_descriptor_variant {
+      pdsc_program *p;
+      struct pvr_pds_upload code;
+   } pds_descriptor_variants[PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS + 1][2];
 
    simple_mtx_t rs_mtx;
    struct list_head render_states;

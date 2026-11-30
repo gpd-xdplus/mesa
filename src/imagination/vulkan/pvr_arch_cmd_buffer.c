@@ -7161,14 +7161,12 @@ static VkResult pvr_setup_descriptor_mappings_for(
    const struct pvr_suballoc_bo *shader_bo,
    const struct pvr_stage_allocation_descriptor_state *descriptor_state,
    const pvr_dev_addr_t *const num_worgroups_buff_addr,
-   uint32_t *const descriptor_data_offset_out)
+   struct pvr_pds_descriptor_data *const descriptor_data_out)
 {
    struct pvr_device_info *dev_info = &cmd_buffer->device->pdevice->dev_info;
    VkResult result;
 
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
-
-   pdsc_program *p = cmd_buffer->device->pdsc_precomp_programs.descriptor;
 
    struct pdsc_descriptor_arguments args = { 0 };
 
@@ -7761,20 +7759,36 @@ static VkResult pvr_setup_descriptor_mappings_for(
       }
    }
 
+   /* GX6250 locks up on a PDS task that issues nothing: no program then. */
+   if (!buffer && !args.sec_shader_addr) {
+      *descriptor_data_out = (struct pvr_pds_descriptor_data){
+         .data_offset = PVR_PDS_DESCRIPTOR_DATA_NONE,
+      };
+      return VK_SUCCESS;
+   }
+
+   const struct pvr_pds_descriptor_variant *variant =
+      &cmd_buffer->device
+          ->pds_descriptor_variants[buffer][!!args.sec_shader_addr];
    struct pvr_pds_upload pds_upload;
 
-   pvr_cmd_buffer_upload_pds_data(cmd_buffer,
-                                  pdsc_program_data(p),
-                                  pdsc_program_data_size(p) / sizeof(uint32_t),
-                                  16,
-                                  &pds_upload);
+   result = pvr_cmd_buffer_upload_pds_data(
+      cmd_buffer,
+      pdsc_program_data(variant->p),
+      pdsc_program_data_size(variant->p) / sizeof(uint32_t),
+      16,
+      &pds_upload);
+   if (result != VK_SUCCESS)
+      return result;
 
    uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_upload.pvr_bo);
-   pdsc_patch_descriptor(p, &args, pds_data);
+   pdsc_patch_descriptor_linear(variant->p, &args, buffer, pds_data);
 
-   *descriptor_data_offset_out =
-      pds_upload.pvr_bo->dev_addr.addr -
-      cmd_buffer->device->heaps.pds_heap->base_addr.addr;
+   *descriptor_data_out = (struct pvr_pds_descriptor_data){
+      .data_offset = pds_upload.pvr_bo->dev_addr.addr -
+                     cmd_buffer->device->heaps.pds_heap->base_addr.addr,
+      .variant = variant,
+   };
 
    return VK_SUCCESS;
 }
@@ -7784,7 +7798,7 @@ static VkResult pvr_setup_descriptor_mappings(
    enum pvr_stage_allocation stage,
    const struct pvr_stage_allocation_descriptor_state *descriptor_state,
    const pvr_dev_addr_t *const num_worgroups_buff_addr,
-   uint32_t *const descriptor_data_offset_out)
+   struct pvr_pds_descriptor_data *const descriptor_data_out)
 {
    const struct pvr_graphics_pipeline *const gfx_pipeline =
       cmd_buffer->state.gfx_pipeline;
@@ -7828,7 +7842,7 @@ static VkResult pvr_setup_descriptor_mappings(
                                             shader_bo,
                                             descriptor_state,
                                             num_worgroups_buff_addr,
-                                            descriptor_data_offset_out);
+                                            descriptor_data_out);
 }
 
 static void pvr_compute_update_shared(struct pvr_cmd_buffer *cmd_buffer,
@@ -7843,7 +7857,8 @@ static void pvr_compute_update_shared(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_compute_kernel_info info;
 
    /* No shared regs, no need to use an allocation kernel. */
-   if (!const_shared_regs)
+   if (!const_shared_regs ||
+       state->pds_compute_descriptor.data_offset == PVR_PDS_DESCRIPTOR_DATA_NONE)
       return;
 
    /* Accumulate the MAX number of shared registers across the kernels in this
@@ -7869,25 +7884,19 @@ static void pvr_compute_update_shared(struct pvr_cmd_buffer *cmd_buffer,
       .local_size = { 1, 1, 1 },
    };
 
-   info.pds_data_offset = state->pds_compute_descriptor_data_offset;
-   info.pds_data_size =
-      DIV_ROUND_UP(pdsc_program_data_size(
-                      cmd_buffer->device->pdsc_precomp_programs.descriptor),
-                   ROGUE_CDMCTRL_KERNEL0_PDS_DATA_SIZE_UNIT_SIZE);
-   info.pds_temp_size =
-      DIV_ROUND_UP(pdsc_program_temps_used(
-                      cmd_buffer->device->pdsc_precomp_programs.descriptor),
-                   ROGUE_CDMCTRL_KERNEL0_PDS_TEMP_SIZE_UNIT_SIZE);
-   info.pds_code_offset =
-      cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset;
+   const struct pvr_pds_descriptor_variant *variant =
+      state->pds_compute_descriptor.variant;
 
-   info.pds_data_offset = state->pds_compute_descriptor_data_offset;
+   info.pds_data_offset = state->pds_compute_descriptor.data_offset;
    info.pds_data_size =
-      DIV_ROUND_UP(pdsc_program_data_size(
-                      cmd_buffer->device->pdsc_precomp_programs.descriptor),
+      DIV_ROUND_UP(pdsc_program_data_size(variant->p),
                    ROGUE_CDMCTRL_KERNEL0_PDS_DATA_SIZE_UNIT_SIZE);
-   info.pds_code_offset =
-      cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset;
+   /* GX6250 loses a dispatch's last workgroup behind a kernel with no temps. */
+   info.pds_temp_size =
+      MAX2(1,
+           DIV_ROUND_UP(pdsc_program_temps_used(variant->p),
+                        ROGUE_CDMCTRL_KERNEL0_PDS_TEMP_SIZE_UNIT_SIZE));
+   info.pds_code_offset = variant->code.code_offset;
 
    /* We don't need to pad the workgroup size. */
 
@@ -7931,10 +7940,12 @@ void pvr_arch_compute_update_shared_private(
       .global_size = { 1, 1, 1 },
       .local_size = { 1, 1, 1 },
    };
+   /* GX6250 loses a dispatch's last workgroup behind a kernel with no temps. */
    info.pds_temp_size =
-      DIV_ROUND_UP(pdsc_program_temps_used(
-                      cmd_buffer->device->pdsc_precomp_programs.descriptor),
-                   ROGUE_CDMCTRL_KERNEL0_PDS_TEMP_SIZE_UNIT_SIZE);
+      MAX2(1,
+           DIV_ROUND_UP(pdsc_program_temps_used(
+                           cmd_buffer->device->pds_descriptor_variants[1][0].p),
+                        ROGUE_CDMCTRL_KERNEL0_PDS_TEMP_SIZE_UNIT_SIZE));
 
    /* We don't need to pad the workgroup size. */
 
@@ -8263,7 +8274,7 @@ pvr_cmd_dispatch_cs(struct pvr_cmd_buffer *cmd_buffer,
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const struct pvr_compute_pipeline *saved_pipeline = state->compute_pipeline;
-   const uint32_t saved_desc_offset = state->pds_compute_descriptor_data_offset;
+   const struct pvr_pds_descriptor_data saved_desc = state->pds_compute_descriptor;
    VkResult result;
 
    state->compute_pipeline = pipeline;
@@ -8280,7 +8291,7 @@ pvr_cmd_dispatch_cs(struct pvr_cmd_buffer *cmd_buffer,
       NULL,
       &pipeline->descriptor_state,
       NULL,
-      &state->pds_compute_descriptor_data_offset);
+      &state->pds_compute_descriptor);
 
    if (result == VK_SUCCESS) {
       pvr_compute_update_shared(cmd_buffer, sub_cmd);
@@ -8292,7 +8303,7 @@ pvr_cmd_dispatch_cs(struct pvr_cmd_buffer *cmd_buffer,
    }
 
    state->compute_pipeline = saved_pipeline;
-   state->pds_compute_descriptor_data_offset = saved_desc_offset;
+   state->pds_compute_descriptor = saved_desc;
 
    return result;
 }
@@ -8390,7 +8401,7 @@ static void pvr_cmd_dispatch(
          PVR_STAGE_ALLOCATION_COMPUTE,
          &compute_pipeline->descriptor_state,
          NULL,
-         &state->pds_compute_descriptor_data_offset);
+         &state->pds_compute_descriptor);
       if (result != VK_SUCCESS)
          goto end_cmd_dispatch;
    }
@@ -8616,11 +8627,14 @@ static uint32_t pvr_calc_shared_regs_count(
 static void
 pvr_emit_dirty_pds_state(const struct pvr_cmd_buffer *const cmd_buffer,
                          struct pvr_sub_cmd_gfx *const sub_cmd,
-                         const uint32_t pds_vertex_descriptor_data_offset)
+                         const struct pvr_pds_descriptor_data *descriptor)
 {
    const struct pvr_cmd_buffer_state *const state = &cmd_buffer->state;
    const pco_data *const vs_data = &state->gfx_pipeline->vs_data;
    struct pvr_csb *const csb = &sub_cmd->control_stream;
+
+   if (descriptor->data_offset == PVR_PDS_DESCRIPTOR_DATA_NONE)
+      return;
 
    pvr_csb_set_relocation_mark(csb);
 
@@ -8633,17 +8647,17 @@ pvr_emit_dirty_pds_state(const struct pvr_cmd_buffer *const cmd_buffer,
 
       state0.pds_data_size =
          DIV_ROUND_UP(pdsc_program_data_size(
-                         cmd_buffer->device->pdsc_precomp_programs.descriptor),
+                         descriptor->variant->p),
                       ROGUE_VDMCTRL_PDS_STATE0_PDS_DATA_SIZE_UNIT_SIZE);
 
       state0.pds_temp_size =
          DIV_ROUND_UP(pdsc_program_temps_used(
-                         cmd_buffer->device->pdsc_precomp_programs.descriptor),
+                         descriptor->variant->p),
                       ROGUE_VDMCTRL_PDS_STATE0_PDS_TEMP_SIZE_UNIT_SIZE);
    }
 
    pvr_csb_emit (csb, VDMCTRL_PDS_STATE1, state1) {
-      state1.pds_data_addr = PVR_DEV_ADDR(pds_vertex_descriptor_data_offset);
+      state1.pds_data_addr = PVR_DEV_ADDR(descriptor->data_offset);
       if (state->xfb_state.is_active) {
          state1.sd_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
          state1.sd_next_type = ROGUE_VDMCTRL_SD_TYPE_PDS;
@@ -8654,7 +8668,7 @@ pvr_emit_dirty_pds_state(const struct pvr_cmd_buffer *const cmd_buffer,
 
    pvr_csb_emit (csb, VDMCTRL_PDS_STATE2, state2) {
       state2.pds_code_addr = PVR_DEV_ADDR(
-         cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset);
+         descriptor->variant->code.code_offset);
    }
 
    pvr_csb_clear_relocation_mark(csb);
@@ -9503,6 +9517,10 @@ setup_pds_coeff_program(struct pvr_cmd_buffer *const cmd_buffer,
    const struct pvr_varying_state *varying_state =
       &fragment_shader_state->varyings;
 
+   /* GX6250 locks up on a PDS task that issues nothing: no program then. */
+   if (!varying_state->num_iterations)
+      return VK_SUCCESS;
+
    for (unsigned i = 0; i < varying_state->num_iterations; i++) {
       struct pdsc_douti_src0 *douti = &doutis[i];
       *douti = varying_state->douti[i];
@@ -9567,12 +9585,19 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
    struct ROGUE_TA_STATE_HEADER *const header = &state->emit_header;
    struct pvr_ppp_state *const ppp_state = &state->ppp_state;
 
-   pdsc_program *descriptor_program =
-      cmd_buffer->device->pdsc_precomp_programs.descriptor;
+   const struct pvr_pds_descriptor_variant *descriptor_variant =
+      state->pds_fragment_descriptor.variant;
+
+   const bool has_descriptors = state->pds_fragment_descriptor.data_offset !=
+                                   PVR_PDS_DESCRIPTOR_DATA_NONE &&
+                                descriptor_variant;
 
    const uint32_t pds_uniform_size =
-      DIV_ROUND_UP(pdsc_program_data_size(descriptor_program) / sizeof(uint32_t),
-                   ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_UNIFORMSIZE_UNIT_SIZE);
+      has_descriptors
+         ? DIV_ROUND_UP(pdsc_program_data_size(descriptor_variant->p) /
+                           sizeof(uint32_t),
+                        ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_UNIFORMSIZE_UNIT_SIZE)
+         : 0;
 
    const uint32_t pds_varying_state_size =
       DIV_ROUND_UP(pds_coeff_program.data_size,
@@ -9583,8 +9608,10 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
                    ROGUE_TA_STATE_PDS_SIZEINFO1_USC_VARYINGSIZE_UNIT_SIZE);
 
    const uint32_t pds_temp_size =
-      DIV_ROUND_UP(pdsc_program_temps_used(descriptor_program),
-                   ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEMPSIZE_UNIT_SIZE);
+      has_descriptors
+         ? DIV_ROUND_UP(pdsc_program_temps_used(descriptor_variant->p),
+                        ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEMPSIZE_UNIT_SIZE)
+         : 0;
 
    const uint32_t usc_shared_size =
       DIV_ROUND_UP(counts ? fragment_shader_state->count.shareds
@@ -9610,11 +9637,14 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
       shader_base.addr = PVR_DEV_ADDR(pds_fragment_program.data_offset);
    }
 
-   pvr_csb_pack (&ppp_state->pds.texture_uniform_code_base,
-                 TA_STATE_PDS_TEXUNICODEBASE,
-                 tex_base) {
-      tex_base.addr = PVR_DEV_ADDR(
-         cmd_buffer->device->pdsc_precomp_programs.descriptor_code.code_offset);
+   if (has_descriptors) {
+      pvr_csb_pack (&ppp_state->pds.texture_uniform_code_base,
+                    TA_STATE_PDS_TEXUNICODEBASE,
+                    tex_base) {
+         tex_base.addr = PVR_DEV_ADDR(descriptor_variant->code.code_offset);
+      }
+   } else {
+      ppp_state->pds.texture_uniform_code_base = 0U;
    }
 
    pvr_csb_pack (&ppp_state->pds.size_info1, TA_STATE_PDS_SIZEINFO1, info1) {
@@ -9652,7 +9682,8 @@ pvr_setup_fragment_state_pointers(struct pvr_cmd_buffer *const cmd_buffer,
    pvr_csb_pack (&ppp_state->pds.uniform_state_data_base,
                  TA_STATE_PDS_UNIFORMDATABASE,
                  base) {
-      base.addr = PVR_DEV_ADDR(state->pds_fragment_descriptor_data_offset);
+      base.addr = PVR_DEV_ADDR(
+         has_descriptors ? state->pds_fragment_descriptor.data_offset : 0);
    }
 
    header->pres_pds_state_ptr0 = true;
@@ -11074,7 +11105,7 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
          pvr_cmd_fs_counts(state) ? &fs_state->count.descriptor_state
                                   : &fs_state->descriptor_state,
          NULL,
-         &state->pds_fragment_descriptor_data_offset);
+         &state->pds_fragment_descriptor);
       if (result != VK_SUCCESS) {
          mesa_loge("Could not setup fragment descriptor mappings.");
          return result;
@@ -11082,22 +11113,20 @@ static VkResult pvr_validate_draw_state(struct pvr_cmd_buffer *cmd_buffer)
    }
 
    if (state->dirty.vertex_descriptors) {
-      uint32_t pds_vertex_descriptor_data_offset;
+      struct pvr_pds_descriptor_data pds_vertex_descriptor;
 
       result = pvr_setup_descriptor_mappings(
          cmd_buffer,
          PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY,
          &state->gfx_pipeline->shader_state.vertex.descriptor_state,
          NULL,
-         &pds_vertex_descriptor_data_offset);
+         &pds_vertex_descriptor);
       if (result != VK_SUCCESS) {
          mesa_loge("Could not setup vertex descriptor mappings.");
          return result;
       }
 
-      pvr_emit_dirty_pds_state(cmd_buffer,
-                               sub_cmd,
-                               pds_vertex_descriptor_data_offset);
+      pvr_emit_dirty_pds_state(cmd_buffer, sub_cmd, &pds_vertex_descriptor);
    }
 
    pvr_emit_dirty_ppp_state(cmd_buffer, sub_cmd);

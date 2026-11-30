@@ -520,6 +520,17 @@ struct pvr_stats_fold {
    VkQueryPipelineStatisticFlags result_stats;
 };
 
+#define PVR_PDS_DESCRIPTOR_DATA_NONE UINT32_MAX
+
+struct pvr_pds_descriptor_variant;
+
+/* A stage's descriptor program: the variant run and its data. */
+struct pvr_pds_descriptor_data {
+   /* PVR_PDS_DESCRIPTOR_DATA_NONE: the stage has no descriptor program. */
+   uint32_t data_offset;
+   const struct pvr_pds_descriptor_variant *variant;
+};
+
 struct pvr_cmd_buffer_draw_state {
    uint32_t base_instance;
    uint32_t base_vertex;
@@ -793,8 +804,8 @@ struct pvr_cmd_buffer_state {
    /* Address of data segment for vertex attrib upload program. */
    uint32_t pds_vertex_attrib_offset;
 
-   uint32_t pds_fragment_descriptor_data_offset;
-   uint32_t pds_compute_descriptor_data_offset;
+   struct pvr_pds_descriptor_data pds_fragment_descriptor;
+   struct pvr_pds_descriptor_data pds_compute_descriptor;
 };
 
 /* Do not change this. This is the format used for the depth_bias_array
