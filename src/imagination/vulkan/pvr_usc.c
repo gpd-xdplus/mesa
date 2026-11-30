@@ -1540,42 +1540,74 @@ pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props)
    nir_def *valid_mask = nir_load_savmsk_vm_pco(&b);
    nir_intrinsic_instr *smp;
 
-   /* Emit tile buffer sample + writes. */
+   /* Emit tile buffer sample + writes. Multisampled, sample 0's instance
+    * writes every sample: a pixel-rate task that follows is ordered behind
+    * that instance only, so another instance's writes could land after its.
+    */
    /* TODO: emit nir_store_outputs instead, needs backend to handle
     * discontiguous tile buffer locations.
     */
-   for (unsigned buffer = 0; buffer < props->tile_buffer_count; ++buffer) {
-      unsigned tex_base = pvr_uscgen_spm_buffer_data(buffer, false);
-      params.tex_state =
-         nir_load_preamble(&b, ROGUE_NUM_TEXSTATE_DWORDS, 32, .base = tex_base);
-      params.sample_components = 4;
-      spm_load_layer_addr(&b, &params, layer_offset);
-
-      smp = pco_emit_nir_smp(&b, &params);
-
-      unsigned tile_addr_base = pvr_uscgen_spm_buffer_data(buffer, true);
-      nir_def *tile_addr_lo =
-         nir_load_preamble(&b, 1, 32, .base = tile_addr_base);
-      nir_def *tile_addr_hi =
-         nir_load_preamble(&b, 1, 32, .base = tile_addr_base + 1);
-
-      for (unsigned u = 0; u < params.sample_components; ++u) {
-         nir_def *tiled_offset = nir_load_tiled_offset_pco(&b, .component = u);
-
-         nir_def *addr =
-            nir_uadd64_32(&b, tile_addr_lo, tile_addr_hi, tiled_offset);
-
-         nir_def *data = nir_channel(&b, &smp->def, u);
-
-         nir_def *addr_data = nir_vec3(&b,
-                                       nir_channel(&b, addr, 0),
-                                       nir_channel(&b, addr, 1),
-                                       data);
-
-         nir_dma_st_tiled_pco(&b, addr_data, valid_mask);
-      }
+   nir_def *sample_count = NULL;
+   if (pvr_uscgen_spm_has_sample_count_data(props)) {
+      sample_count =
+         nir_load_preamble(&b,
+                           1,
+                           32,
+                           .base = pvr_uscgen_spm_sample_count_data(props));
+      nir_push_if(&b, nir_ieq_imm(&b, ms_index, 0));
    }
 
+   for (unsigned s = 0; s < (sample_count ? VK_SAMPLE_COUNT_8_BIT : 1); ++s) {
+      nir_def *store_mask = valid_mask;
+      if (sample_count) {
+         params.ms_index = nir_imm_int(&b, s);
+         store_mask = nir_imm_int(&b, BITFIELD_BIT(s));
+         nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, s), sample_count));
+      }
+
+      for (unsigned buffer = 0; buffer < props->tile_buffer_count; ++buffer) {
+         unsigned tex_base = pvr_uscgen_spm_buffer_data(buffer, false);
+         params.tex_state = nir_load_preamble(&b,
+                                              ROGUE_NUM_TEXSTATE_DWORDS,
+                                              32,
+                                              .base = tex_base);
+         params.sample_components = 4;
+         spm_load_layer_addr(&b, &params, layer_offset);
+
+         smp = pco_emit_nir_smp(&b, &params);
+
+         unsigned tile_addr_base = pvr_uscgen_spm_buffer_data(buffer, true);
+         nir_def *tile_addr_lo =
+            nir_load_preamble(&b, 1, 32, .base = tile_addr_base);
+         nir_def *tile_addr_hi =
+            nir_load_preamble(&b, 1, 32, .base = tile_addr_base + 1);
+
+         for (unsigned u = 0; u < params.sample_components; ++u) {
+            nir_def *tiled_offset =
+               nir_load_tiled_offset_pco(&b, .component = u);
+
+            nir_def *addr =
+               nir_uadd64_32(&b, tile_addr_lo, tile_addr_hi, tiled_offset);
+
+            nir_def *data = nir_channel(&b, &smp->def, u);
+
+            nir_def *addr_data = nir_vec3(&b,
+                                          nir_channel(&b, addr, 0),
+                                          nir_channel(&b, addr, 1),
+                                          data);
+
+            nir_dma_st_tiled_pco(&b, addr_data, store_mask);
+         }
+      }
+
+      if (sample_count)
+         nir_pop_if(&b, NULL);
+   }
+
+   if (sample_count) {
+      nir_pop_if(&b, NULL);
+      params.ms_index = ms_index;
+   }
    /* Emit output reg sample + write. */
    switch (props->output_reg_count) {
    case 1:
