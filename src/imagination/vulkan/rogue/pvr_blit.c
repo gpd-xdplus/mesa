@@ -2608,10 +2608,13 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          }
 
          if (vs_has_rt_id_output) {
+            /* The multi-layer shader writes the render target index. */
             result = pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
                cmd_buffer->device,
-               cmd_buffer->device->static_clear_state->usc_vertex_shader_bo,
+               cmd_buffer->device->static_clear_state
+                  ->usc_multi_layer_vertex_shader_bo,
                vertices_bo,
+               clear_rect->baseArrayLayer,
                &pds_program_upload);
          } else {
             result = pvr_pds_clear_vertex_shader_program_create_and_upload(

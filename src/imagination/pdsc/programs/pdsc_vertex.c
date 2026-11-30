@@ -84,6 +84,7 @@ void pdsc_patch_vertex_shader(pdsc_program *p,
                               uint32_t stride,
                               bool writeout,
                               uint16_t reg,
+                              uint32_t instance_id_modifier,
                               uint32_t temps,
                               uint64_t addr,
                               uint32_t *const_buffer)
@@ -130,6 +131,10 @@ void pdsc_patch_vertex_shader(pdsc_program *p,
       {
          .patch_id = PVR_VERTEX_SHADER_ID_DOUTU,
          .value = pdsc_doutu_src0_pack(p, &doutu),
+      },
+      {
+         .patch_id = PVR_VERTEX_SHADER_ID_INSTANCE_ID_MODIFIER,
+         .value = instance_id_modifier,
       },
    };
 
