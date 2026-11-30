@@ -598,6 +598,17 @@ pvr_device_finish_pdsc_precomp_programs(struct pvr_device *device)
    finish(fence_terminate);
    finish(fence);
    finish(descriptor);
+
+   for (unsigned n = 0; n < ARRAY_SIZE(device->pds_descriptor_variants); n++) {
+      for (unsigned sec = 0; sec < 2; sec++) {
+         struct pvr_pds_descriptor_variant *v =
+            &device->pds_descriptor_variants[n][sec];
+
+         pvr_bo_suballoc_free(v->code.pvr_bo);
+         ralloc_free(v->p);
+         *v = (struct pvr_pds_descriptor_variant){ 0 };
+      }
+   }
    finish(compute_shader);
 
    pvr_bo_suballoc_free(
@@ -694,6 +705,33 @@ static VkResult pvr_device_init_pdsc_precomp_programs(struct pvr_device *device)
 
    upload(compute_shader);
    upload(descriptor);
+
+   for (unsigned n = 0; n < ARRAY_SIZE(device->pds_descriptor_variants); n++) {
+      for (unsigned sec = 0; sec < 2; sec++) {
+         struct pvr_pds_descriptor_variant *v =
+            &device->pds_descriptor_variants[n][sec];
+
+         if (!n && !sec)
+            continue;
+
+         v->p = pdsc_descriptor_linear(NULL,
+                                       device->pdevice->pdsc_features,
+                                       n,
+                                       sec);
+         result = pvr_gpu_upload_pds(device,
+                                     NULL,
+                                     0,
+                                     0,
+                                     pdsc_program_code(v->p),
+                                     pdsc_program_code_size(v->p) /
+                                        sizeof(uint32_t),
+                                     16,
+                                     16,
+                                     &v->code);
+         if (result != VK_SUCCESS)
+            goto err_pvr_finish_pdsc_precomp_programs;
+      }
+   }
    upload(fence);
    /* The terminate waits on every cluster: built for this device's count. */
    device->pdsc_precomp_programs.fence_terminate =

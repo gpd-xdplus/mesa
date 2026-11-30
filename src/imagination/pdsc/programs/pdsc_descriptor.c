@@ -12,6 +12,7 @@
 
 #include "common/pvr_iface.h"
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -125,3 +126,82 @@ void pdsc_patch_descriptor(pdsc_program *p,
    pdsc_patch_program(p, patch, patches, const_buffer);
 }
 
+/* The same transfers as a straight-line program over exactly buffer_count
+ * buffers, with the secondary kick when there is one: no temps and no
+ * branches. The last DOUT carries END, which is how GX6250 ends the task.
+ */
+pdsc_program *pdsc_descriptor_linear(void *mem_ctx,
+                                     enum pdsc_feature features,
+                                     unsigned buffer_count,
+                                     bool secondary)
+{
+   pdsc_program *p = pdsc_program_create(mem_ctx, features, "descriptor_linear");
+
+   assert(buffer_count <= PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS);
+   assert(buffer_count || secondary);
+
+   for (unsigned i = 0; i < buffer_count; i++) {
+      pdsc_doutd(p,
+                 PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC0(i),
+                 PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC1(i),
+                 false,
+                 .mods.end = !secondary && i == buffer_count - 1);
+   }
+
+   if (secondary)
+      pdsc_doutu(p, PVR_DESCRIPTOR_PATCH_ID_SEC_DOUTU, false, .mods.end = true);
+
+   pdsc_halt(p);
+
+   pdsc_finalize_program(p);
+   pdsc_validate_program(p);
+   pdsc_encode_program(p);
+
+   return p;
+}
+
+void pdsc_patch_descriptor_linear(pdsc_program *p,
+                                  const struct pdsc_descriptor_arguments *args,
+                                  unsigned buffer_count,
+                                  uint32_t *const_buffer)
+{
+   pdsc_patch patches[2 * PDSC_DESCRIPTOR_PROGRAM_MAX_BUFFERS + 1] = {};
+   unsigned patch = 0;
+
+   for (unsigned i = 0; i < buffer_count; i++) {
+      struct pdsc_doutd_src0 src0 = {
+         .sbase = args->buffer[i].addr,
+      };
+      patches[patch++] = (pdsc_patch){
+         .patch_id = PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC0(i),
+         .value = pdsc_doutd_src0_pack(p, &src0),
+      };
+
+      struct pdsc_doutd_src1 src1 = {
+         .ao = args->buffer[i].start,
+         .last_issue = i == buffer_count - 1,
+         .store_dest = PDSC_STORE_DEST_COMMON,
+         .bsize = args->buffer[i].count,
+      };
+      patches[patch++] = (pdsc_patch){
+         .patch_id = PVR_DESCRIPTOR_PATCH_ID_BUFFER_SRC1(i),
+         .value = pdsc_doutd_src1_pack(p, &src1),
+      };
+   }
+
+   if (args->sec_shader_addr) {
+      struct pdsc_doutu_src0 sec_doutu = {
+         .dual_phase = false,
+         .temps = args->sec_shader_temps,
+         .sample_rate = PDSC_DOUTU_SAMPLE_RATE_INSTANCE,
+         .exe_off = args->sec_shader_addr,
+      };
+
+      patches[patch++] = (pdsc_patch){
+         .patch_id = PVR_DESCRIPTOR_PATCH_ID_SEC_DOUTU,
+         .value = pdsc_doutu_src0_pack(p, &sec_doutu),
+      };
+   }
+
+   pdsc_patch_program(p, patch, patches, const_buffer);
+}
