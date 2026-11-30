@@ -211,7 +211,8 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
          pdsc_instr_t doutu = pdsc_doutu(p,
                                          PVR_COMPUTE_SHADER_ID_CCS_DOUTU,
                                          false,
-                                         .mods.cc = true);
+                                         .mods.cc = true,
+                                         .mods.end = true);
          pdsc_src_set(p, mov, 0, pdsc_src_get(p, doutu, 0));
       }
       pdsc_branch_pop(p, not_p0);
@@ -323,7 +324,12 @@ pdsc_program *pdsc_compute_shader_gen(void *mem_ctx, enum pdsc_feature features)
       {
          /* Only doutu if if0 is set (last in task). */
          pdsc_setc(p, PDSC_PRED_IF0);
-         pdsc_doutu(p, PVR_COMPUTE_SHADER_ID_CS_DOUTU, false, .mods.cc = true);
+         /* GX6250 ends the task on the DOUTU, not on the halt. */
+         pdsc_doutu(p,
+                    PVR_COMPUTE_SHADER_ID_CS_DOUTU,
+                    false,
+                    .mods.cc = true,
+                    .mods.end = true);
       }
       pdsc_branch_pop(p, not_p0);
 
