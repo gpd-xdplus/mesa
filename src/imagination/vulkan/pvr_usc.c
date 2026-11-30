@@ -1308,9 +1308,12 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
           * the texture address to the required layer.
           */
          nir_def *addr_override = NULL;
-         if (load_op->clears_loads_state.rta_load_clear &&
-             !(load_op->clears_loads_state.rt_2d_view_3d_mask &
-               BITFIELD_BIT(rt_idx))) {
+         const bool layered =
+            load_op->clears_loads_state.rta_load_clear ||
+            (load_op->clears_loads_state.rt_layered_mask & BITFIELD_BIT(rt_idx));
+         /* Render pass objects mark layered loads in rt_layered_mask only. */
+         if (layered && !(load_op->clears_loads_state.rt_2d_view_3d_mask &
+                          BITFIELD_BIT(rt_idx))) {
             nir_def *array_index = nir_load_layer_id(&b);
             nir_def *array_stride =
                nir_channel(&b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
