@@ -19,6 +19,10 @@ void pdsc_patch_fence(pdsc_program *p, uint32_t *const_buffer);
 pdsc_program *pdsc_fence_terminate_gen(void *mem_ctx,
                                        enum pdsc_feature features);
 
+pdsc_program *pdsc_fence_terminate_clusters_gen(void *mem_ctx,
+                                                enum pdsc_feature features,
+                                                unsigned num_clusters);
+
 void pdsc_patch_fence_terminate(pdsc_program *p, uint32_t *const_buffer);
 
 struct pdsc_shared_storing_arguments {

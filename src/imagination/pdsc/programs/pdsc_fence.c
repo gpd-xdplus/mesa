@@ -58,8 +58,12 @@ void pdsc_patch_fence(pdsc_program *p, uint32_t *const_buffer)
 
 #define SW_FENCE true
 
-pdsc_program *pdsc_fence_terminate_gen(void *mem_ctx,
-                                       enum pdsc_feature features)
+/* Every USC cluster's task adds one to the fence: the terminate waits for
+ * all of them, num_clusters, before it ends.
+ */
+pdsc_program *pdsc_fence_terminate_clusters_gen(void *mem_ctx,
+                                                enum pdsc_feature features,
+                                                unsigned num_clusters)
 {
    pdsc_program *p = pdsc_program_create(mem_ctx, features, "fence_terminate");
 
@@ -74,7 +78,8 @@ pdsc_program *pdsc_fence_terminate_gen(void *mem_ctx,
       pdsc_lock(p);
       pdsc_add64(p, fence_ptemp, fence_ptemp, one);
       pdsc_release(p);
-      pdsc_instr_t target = pdsc_cmp(p, fence_ptemp, pdsc_ref_imm(1));
+      pdsc_instr_t target =
+         pdsc_cmp(p, fence_ptemp, pdsc_ref_imm(num_clusters));
       pdsc_bra(p, target, .neg = true);
    }
 
@@ -82,6 +87,12 @@ pdsc_program *pdsc_fence_terminate_gen(void *mem_ctx,
    pdsc_halt(p);
 
    return p;
+}
+
+pdsc_program *pdsc_fence_terminate_gen(void *mem_ctx,
+                                       enum pdsc_feature features)
+{
+   return pdsc_fence_terminate_clusters_gen(mem_ctx, features, 1);
 }
 
 void pdsc_patch_fence_terminate(pdsc_program *p, uint32_t *const_buffer)
