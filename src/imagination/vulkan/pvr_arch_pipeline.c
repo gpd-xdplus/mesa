@@ -5701,8 +5701,15 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
             goto err_free_vertex_bo;
          }
 
-         memcpy(code, prologue->code, prologue->size);
-         memcpy(code + prologue->size, fs->binary, fs->size);
+         /* The prologue falls through into the entry point: insert it there,
+          * behind the preamble.
+          */
+         const uint32_t entry = fs->data.common.entry_offset;
+         memcpy(code, fs->binary, entry);
+         memcpy(code + entry, prologue->code, prologue->size);
+         memcpy(code + entry + prologue->size,
+                (const uint8_t *)fs->binary + entry,
+                fs->size - entry);
          result = pvr_gpu_upload_usc(device,
                                      code,
                                      prologue->size + fs->size,
@@ -5710,7 +5717,7 @@ pvr_graphics_pipeline_instantiate(struct pvr_device *const device,
                                      &fragment_state->shader_bo);
          vk_free(&device->vk.alloc, code);
 
-         gfx_pipeline->fs_data.common.entry_offset = prologue->size;
+         gfx_pipeline->fs_data.common.entry_offset = entry + prologue->size;
       } else {
          result = pvr_gpu_upload_usc(device,
                                      fs->binary,
