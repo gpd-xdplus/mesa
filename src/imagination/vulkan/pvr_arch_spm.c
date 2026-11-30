@@ -897,6 +897,11 @@ VkResult pvr_arch_spm_init_bgobj_state(
          rstate->spm_layer_stride;
    }
 
+   if (pvr_uscgen_spm_has_sample_count_data(&props)) {
+      mem_ptr[pvr_uscgen_spm_sample_count_data(&props)] =
+         hw_render->sample_count;
+   }
+
    for (unsigned u = 0; u < hw_render->tile_buffers_count; ++u) {
       unsigned tile_buffer_addr_location = pvr_uscgen_spm_buffer_data(u, true);
       pvr_dev_addr_t tile_buffer_addr =

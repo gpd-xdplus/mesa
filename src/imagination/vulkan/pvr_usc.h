@@ -256,10 +256,24 @@ pvr_uscgen_spm_layer_stride_data(const struct pvr_spm_load_props *props)
                                       (sizeof(uint64_t) / sizeof(uint32_t)));
 }
 
+/* A multisampled load with tile buffers takes the sample count next. */
+static inline bool
+pvr_uscgen_spm_has_sample_count_data(const struct pvr_spm_load_props *props)
+{
+   return props->is_multisampled && props->tile_buffer_count;
+}
+
+static inline unsigned
+pvr_uscgen_spm_sample_count_data(const struct pvr_spm_load_props *props)
+{
+   return pvr_uscgen_spm_layer_stride_data(props) + (props->layered ? 1 : 0);
+}
+
 static inline unsigned
 pvr_uscgen_spm_load_data_size(struct pvr_spm_load_props *props)
 {
-   return pvr_uscgen_spm_layer_stride_data(props) + (props->layered ? 1 : 0);
+   return pvr_uscgen_spm_sample_count_data(props) +
+          (pvr_uscgen_spm_has_sample_count_data(props) ? 1 : 0);
 }
 
 pco_shader *pvr_uscgen_spm_load(pco_ctx *ctx, struct pvr_spm_load_props *props);
