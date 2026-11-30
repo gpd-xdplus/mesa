@@ -41,9 +41,14 @@ pdsc_program *pdsc_fence_gen(void *mem_ctx, enum pdsc_feature features)
    DECL_PTEMP64(p, fence_ptemp, PVR_CDM_PTEMP_FENCE);
    ALLOC_VAL_CONST64(p, zero, 0);
 
-   pdsc_instr_t branch = pdsc_branch_push(p, PDSC_PRED_IF1, true);
+   /* As the legacy fence kernel: the coefficient task halts, the instance
+    * task clears the fence and issues the one DOUTC.
+    */
+   pdsc_bra(p, 1, .srcc = PDSC_PRED_IF0, .setc = PDSC_PRED_IF1);
+   pdsc_halt(p, .cc = true);
+   pdsc_bra(p, 3, .srcc = PDSC_PRED_IF0, .setc = PDSC_PRED_IF0);
+
    pdsc_add64(p, fence_ptemp, zero, zero);
-   pdsc_branch_pop(p, branch);
 
    pdsc_doutc(p, .end = false);
    pdsc_halt(p);
