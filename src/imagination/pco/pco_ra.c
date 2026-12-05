@@ -1563,7 +1563,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    /* An asynchronous instruction (sample, load) reads its sources after
-    * issue: keep them live until the wait on its data return counter.
+    * issue: keep them live until the wait on its data return counter. Its
+    * result lands by then too, so an unread one keeps its registers as long.
     */
    {
       pco_instr *pending[_PCO_DRC_COUNT][32];
@@ -1584,6 +1585,15 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                pco_foreach_instr_src_vreg (psrc, pending[drc][i]) {
                   unsigned v = psrc->val + num_ssas;
                   live_ranges[v].end = MAX2(live_ranges[v].end, instr->index);
+               }
+               pco_foreach_instr_dest_ssa (pdest, pending[drc][i]) {
+                  pco_ref dest = *pdest;
+                  const struct coalesce_cand *override =
+                     plan_get(&plan, dest.val);
+                  if (override)
+                     dest = override->root;
+                  live_ranges[dest.val].end =
+                     MAX2(live_ranges[dest.val].end, instr->index);
                }
             }
             num_pending[drc] = 0;
