@@ -2491,6 +2491,31 @@ nir_remove_non_entrypoints_or_preamble(nir_shader *nir)
    }
 }
 
+/* A store to a colour output that has no attachment writes nothing. Output 0
+ * stays while alpha to coverage reads its alpha.
+ */
+static bool drop_unattached_store(UNUSED nir_builder *b,
+                                  nir_intrinsic_instr *intr,
+                                  void *cb_data)
+{
+   const pco_fs_data *fs = cb_data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   gl_frag_result location = nir_intrinsic_io_semantics(intr).location;
+   if (location < FRAG_RESULT_DATA0 ||
+       fs->output_formats[location] != PIPE_FORMAT_NONE) {
+      return false;
+   }
+
+   if (location == FRAG_RESULT_DATA0 && fs->uses.alpha_to_coverage)
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 /**
  * \brief Lowers a NIR shader.
  *
@@ -2818,6 +2843,17 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                                     ? nir_var_shader_out
                                     : nir_var_shader_in;
    NIR_PASS(_, nir, nir_lower_io_to_scalar, vec_modes, NULL, NULL);
+
+   /* Before texture lowering, while what feeds the stores can still go. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !internal) {
+      NIR_PASS(_,
+               nir,
+               nir_shader_intrinsics_pass,
+               drop_unattached_store,
+               nir_metadata_control_flow,
+               &data->fs);
+   }
+
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_opt_cse);
