@@ -1,6 +1,6 @@
 # Mesa for the GPD XD+
 
-Mesa's PowerVR Vulkan driver (`imagination`) and Zink for the GPD XD+ (MT8176, PowerVR Rogue GX6250), as shipped by the [GPD XD+ LineageOS port](https://github.com/Keyaku/gpd-xdplus-customrom): Vulkan 1.3, and OpenGL ES 3.2 through Zink, on the upstream `powervr` kernel driver.
+Mesa's PowerVR Vulkan driver (`imagination`) and Zink for the GPD XD+ (MT8176, PowerVR Rogue GX6250), as shipped by the [GPD XD+ LineageOS port](https://github.com/gpd-xdplus/gpd-xdplus-customrom): Vulkan 1.3, and OpenGL ES 3.2 through Zink, on the upstream `powervr` kernel driver.
 
 **The code is on the [`xdplus-main`](../../tree/xdplus-main) branch:** upstream Mesa `main` plus this port's patch series (about 550 commits, mostly in `src/imagination`). This `main` branch holds only this page. The branch is rebased onto upstream from time to time, so expect force-pushes; the series is the unit to follow, not the hashes.
 
