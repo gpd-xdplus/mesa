@@ -933,6 +933,7 @@ static void pvr_frag_state_stream_init(struct pvr_render_ctx *ctx,
                                   job->pixel_output_width,
                                   false,
                                   job->max_tiles_in_flight,
+                                  job->one_usc_tile,
                                   &isp_ctl,
                                   &pixel_ctl);
 

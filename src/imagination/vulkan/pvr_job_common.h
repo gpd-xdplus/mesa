@@ -143,6 +143,7 @@ void PVR_PER_ARCH(setup_tiles_in_flight)(
    uint32_t pixel_width,
    bool paired_tiles,
    uint32_t max_tiles_in_flight,
+   bool one_usc_tile,
    uint32_t *const isp_ctl_out,
    uint32_t *const pixel_ctl_out);
 

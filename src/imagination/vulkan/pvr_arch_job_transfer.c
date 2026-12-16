@@ -1331,6 +1331,7 @@ static VkResult pvr_isp_tiles(const struct pvr_device *device,
                                   state->usc_pixel_width,
                                   state->pair_tiles != PVR_PAIRED_TILES_NONE,
                                   0,
+                                  false,
                                   &isp_tiles_in_flight,
                                   &state->regs.usc_pixel_output_ctrl);
 
