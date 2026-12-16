@@ -1962,9 +1962,7 @@ static void pvr_drop_fs_masked_outputs(const pco_data *data,
  * not: an attachment it leaves alone gets an output the compiler writes back
  * from the tile.
  */
-static void pvr_init_fs_unwritten_outputs(pco_data *data,
-                                          nir_shader *nir,
-                                          bool hides_tile_buffers)
+static void pvr_init_fs_unwritten_outputs(pco_data *data, nir_shader *nir)
 {
    for (unsigned u = 0; u < PVR_MAX_COLOR_ATTACHMENTS; ++u) {
       gl_frag_result location = FRAG_RESULT_DATA0 + u;
@@ -1977,8 +1975,7 @@ static void pvr_init_fs_unwritten_outputs(pco_data *data,
        * write-back, but the fragments under this one must still be shaded.
        */
       if (data->fs.output_tile_buffers & BITFIELD_BIT(u)) {
-         if (!hides_tile_buffers)
-            data->fs.unwritten_tile_buffers |= BITFIELD_BIT(u);
+         data->fs.unwritten_tile_buffers |= BITFIELD_BIT(u);
          continue;
       }
 
@@ -2483,16 +2480,7 @@ pvr_preprocess_shader_data(pco_data *data,
 
       pvr_init_fs_blend(data, state->cb);
       pvr_drop_fs_masked_outputs(data, nir, state->cb);
-      /* At 8 samples an ordered pass over tile buffers locks the fragment
-       * data master up: such a draw stays opaque and may hide writes to them.
-       */
-      pvr_init_fs_unwritten_outputs(
-         data,
-         nir,
-         state->ms &&
-            !BITSET_TEST(state->dynamic,
-                         MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
-            state->ms->rasterization_samples == VK_SAMPLE_COUNT_8_BIT);
+      pvr_init_fs_unwritten_outputs(data, nir);
       pvr_init_fs_tile_buffers(data);
 
       data->fs.uses.alpha_to_coverage = false;

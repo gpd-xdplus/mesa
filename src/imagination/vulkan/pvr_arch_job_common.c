@@ -308,6 +308,7 @@ void pvr_arch_setup_tiles_in_flight(
    uint32_t pixel_width,
    bool paired_tiles,
    uint32_t max_tiles_in_flight,
+   bool one_usc_tile,
    uint32_t *const isp_ctl_out,
    uint32_t *const pixel_ctl_out)
 {
@@ -385,6 +386,10 @@ void pvr_arch_setup_tiles_in_flight(
     */
    partitions_available =
       MIN2(max_partitions, usable_partition_size / partition_size);
+
+   /* The firmware runs one USC tile per two partitions. */
+   if (one_usc_tile)
+      partitions_available = MIN2(partitions_available, 2U);
 
    if (PVR_HAS_FEATURE(dev_info, xt_top_infrastructure))
       max_phantoms = dev_runtime_info->num_phantoms;

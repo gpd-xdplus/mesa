@@ -2263,6 +2263,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->max_tiles_in_flight = sub_cmd->max_tiles_in_flight;
    }
 
+   /* At 8 samples, two USC tiles in flight over tile buffers can lock the
+    * fragment stage up; one at a time cannot.
+    */
+   job->one_usc_tile = job->samples == 8 && hw_render->tile_buffers_count;
+
    job->frag_uses_atomic_ops = sub_cmd->frag_uses_atomic_ops;
    job->disable_compute_overlap = false;
    job->max_shared_registers = cmd_buffer->state.max_shared_regs;
@@ -2711,6 +2716,7 @@ pvr_sub_cmd_gfx_geom_only_job_init(struct pvr_cmd_buffer *cmd_buffer,
 
    job->samples = VK_SAMPLE_COUNT_1_BIT;
    job->max_tiles_in_flight = 0U;
+   job->one_usc_tile = false;
    job->frag_uses_atomic_ops = sub_cmd->frag_uses_atomic_ops;
    job->disable_compute_overlap = false;
    job->disable_pixel_merging = true;

@@ -135,6 +135,9 @@ struct pvr_render_job {
     */
    uint32_t max_tiles_in_flight;
 
+   /* Run one USC tile at a time: 8 samples over tile buffers. */
+   bool one_usc_tile;
+
    uint64_t pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
                          [ROGUE_NUM_PBESTATE_REG_WORDS];
    uint64_t pr_pbe_reg_words[PVR_MAX_COLOR_ATTACHMENTS]
